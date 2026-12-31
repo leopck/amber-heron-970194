@@ -1214,9 +1214,9 @@ fn agenthubs_own_shortcut_is_never_injected_by_an_agent_or_a_viewer() {
     let setup = setup(Answer::Allow);
     setup
         .host
-        .set_reserved_shortcuts(&[KeyCombo::parse("cmd+shift+space").unwrap()]);
+        .set_reserved_shortcuts(&[KeyCombo::parse("win+shift+space").unwrap()]);
     let agent = setup.act(vec![Action::Key {
-        keys: "cmd+shift+space".into(),
+        keys: "win+shift+space".into(),
     }]);
     assert!(
         matches!(agent, Err(agenthub_core::Error::Refused(_))),

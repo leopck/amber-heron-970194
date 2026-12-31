@@ -47,6 +47,8 @@ struct SignInView: View {
                     .accessibilityIdentifier("sign-in")
                 }
             }
+            .frame(maxWidth: 560) // a readable form on iPad and in wide windows
+            .frame(maxWidth: .infinity)
             .navigationTitle("AgentHub")
             .onAppear { server = hub.server?.absoluteString ?? server }
         }

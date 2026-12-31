@@ -103,9 +103,9 @@ mod imp {
 #[cfg(target_os = "windows")]
 mod imp {
     use std::time::Duration;
-    use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, GetThreadTimes};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
+    use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
 
     /// Rust's allocator on Windows uses the process heap.
     pub fn heap_bytes() -> Option<u64> {
@@ -117,17 +117,32 @@ mod imp {
         (ok != 0).then_some(summary.cbAllocated as u64)
     }
 
-    fn filetime_100ns(t: FILETIME) -> u64 {
-        ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64
+    /// How long the cycle counter is watched against the clock to learn its rate.
+    const CALIBRATION: Duration = Duration::from_millis(20);
+
+    fn thread_cycles() -> u64 {
+        let mut cycles = 0u64;
+        // SAFETY: the out pointer is valid; GetCurrentThread returns a pseudo handle that needs no closing.
+        let ok = unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
+        assert_ne!(ok, 0, "QueryThreadCycleTime failed");
+        cycles
     }
 
+    /// Cycles of the thread's counter per nanosecond, measured once by spinning on the first thread that asks: the
+    /// counter runs at a fixed rate on current processors, so cycles spent by a thread convert to its CPU time.
+    static CYCLES_PER_NS: std::sync::LazyLock<f64> = std::sync::LazyLock::new(|| {
+        let (start, cycles) = (std::time::Instant::now(), thread_cycles());
+        while start.elapsed() < CALIBRATION {
+            std::hint::spin_loop();
+        }
+        let spent = thread_cycles() - cycles;
+        spent as f64 / start.elapsed().as_nanos() as f64
+    });
+
+    /// The thread's CPU time from its cycle count. `GetThreadTimes` only advances in scheduler ticks of 15.6 ms,
+    /// far too coarse for 8 ms frames.
     pub fn thread_cpu_time() -> Duration {
-        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
-        // SAFETY: all four out pointers are valid; GetCurrentThread returns a pseudo handle that needs no closing.
-        let ok = unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
-        assert_ne!(ok, 0, "GetThreadTimes failed");
-        Duration::from_nanos((filetime_100ns(kernel) + filetime_100ns(user)) * 100)
+        Duration::from_nanos((thread_cycles() as f64 / *CYCLES_PER_NS) as u64)
     }
 
     pub fn process_memory_bytes() -> u64 {

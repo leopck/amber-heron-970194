@@ -29,6 +29,13 @@ final class ScreenshotTests: XCTestCase {
         XCTAssertTrue(element("question-card").waitForExistence(timeout: 15),
                       "the conversation with a question shows the question card")
         snapshot("2-question")
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            XCUIDevice.shared.orientation = .landscapeLeft
+            sleep(1)
+            snapshot("2-question-landscape")
+            XCUIDevice.shared.orientation = .portrait
+            sleep(1)
+        }
 
         goBackToConversations()
         element("Long conversation").tap()
