@@ -8,7 +8,9 @@ fn build(alpn: &[&[u8]]) -> ClientConfig {
     // four platforms without a C toolchain per target. The classical key exchanges it offers are the same as before.
     #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
-    let roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    let roots = RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
     let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .expect("ring supports the default TLS versions")

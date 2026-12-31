@@ -149,7 +149,8 @@ fn parse_args(
                 parsed.tour.scenario = match args.next().as_deref() {
                     Some("repository") => app::tour::Scenario::Repository,
                     Some("standin") => app::tour::Scenario::Standin,
-                    _ => return Err(ArgsError::Missing("--tour-scenario repository|standin")),
+                    Some("standin-app-key") => app::tour::Scenario::StandinAppKey,
+                    _ => return Err(ArgsError::Missing("--tour-scenario repository|standin|standin-app-key")),
                 }
             }
             other => return Err(ArgsError::Unknown(other.to_owned())),
@@ -163,7 +164,8 @@ fn parse_args(
 fn take_tour(mut parsed: Parsed) -> Result<Result<Command, Parsed>, ArgsError> {
     let Some(pictures) = parsed.tour.pictures.take() else { return Ok(Err(parsed)) };
     let data_dir = parsed.app.data_dir.clone().ok_or(ArgsError::Missing("--tour needs --data-dir"))?;
-    let sign_in = parsed.app.sign_in.clone().ok_or(ArgsError::Missing("--tour needs --sign-in"))?;
+    // The tour signs in itself, as each scenario needs.
+    let sign_in = parsed.app.sign_in.take().ok_or(ArgsError::Missing("--tour needs --sign-in"))?;
     let TourArgs { mode, scenario, .. } = parsed.tour;
     let options = app::tour::TourOptions { pictures: pictures.clone(), mode, scenario, data_dir, sign_in };
     match pictures {

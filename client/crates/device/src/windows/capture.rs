@@ -243,7 +243,9 @@ fn open_first(stop: &AtomicBool) -> Result<Box<dyn FrameSource>, CaptureError> {
     loop {
         match open_source() {
             Ok(source) => return Ok(source),
-            Err(error) if started.elapsed() >= OPEN_RETRY || stop.load(Ordering::Relaxed) => return Err(error),
+            Err(error) if started.elapsed() >= OPEN_RETRY || stop.load(Ordering::Relaxed) => {
+                return Err(error);
+            }
             Err(_) => std::thread::sleep(REOPEN_PAUSE),
         }
     }

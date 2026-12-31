@@ -7,7 +7,11 @@
 //! at the top left for about 30 seconds; leave the Mac alone meanwhile.
 //!
 //! `stop_sharing_ends_the_capture`: does macOS's own Stop Sharing end AgentHub's capture? It starts the capture as a
-//! watching viewer would and asks the person to stop it from the menu bar within a minute.
+//! watching viewer would and asks the person to stop it from the menu bar within a minute; it also prints the error
+//! code macOS sent, which must be -3817.
+//!
+//! `losing_screen_recording_ends_viewing`: the same, but the person switches Screen Recording off for the terminal;
+//! viewing must end without macOS asking for the permission again. Switch it back on afterwards.
 //!
 //!   AGENTHUB_HAND_CHECK=this-mac \
 //!     cargo test -p agenthub-device --lib mac::hand_check::<name> -- --ignored --nocapture
@@ -93,34 +97,49 @@ const QUIET_AFTER_STOP: Duration = Duration::from_secs(3);
 #[test]
 #[ignore = "run by hand, once, by the person at this Mac; see the module documentation"]
 fn stop_sharing_ends_the_capture() {
+    check_capture_end(
+        "click the screen sharing icon in the menu bar (top right) and choose Stop Sharing for this terminal",
+        CaptureEnded::StoppedByPerson,
+    );
+}
+
+#[test]
+#[ignore = "run by hand, once, by the person at this Mac; see the module documentation"]
+fn losing_screen_recording_ends_viewing() {
+    check_capture_end(
+        "open System Settings > Privacy & Security > Screen & System Audio Recording and switch this terminal off",
+        CaptureEnded::Lost,
+    );
+}
+
+/// Starts the capture as a watching viewer would, asks the person to end it with `instruction`, and tells whether
+/// it ended as `expected` and then nothing captured, ran or asked any more.
+fn check_capture_end(instruction: &str, expected: CaptureEnded) {
     require_consent();
     describe_this_mac();
     let platform: Arc<dyn Platform> =
         Arc::new(MacPlatform::new(Box::new(Vec::new), Box::new(Vec::new)));
     let feed = ScreenFeed::new(platform);
-    let (stopped, stop) = mpsc::channel();
-    feed.when_capture_ended(move |ended| {
-        if ended == CaptureEnded::StoppedByPerson {
-            stopped.send(()).ok();
-        }
+    let (ended, end) = mpsc::channel();
+    feed.when_capture_ended(move |how| {
+        ended.send(how).ok();
     });
     feed.start_viewer(FrameSink::from_fn(|_| {}))
         .expect("the capture starts (does this terminal have Screen Recording?)");
     println!(
-        "Now click the screen sharing icon in the menu bar (top right) and choose Stop Sharing for this terminal, \
-         within {} seconds.",
+        "Now {instruction}, within {} seconds.",
         STOP_WITHIN.as_secs()
     );
-    let noticed = stop.recv_timeout(STOP_WITHIN).is_ok();
+    let how = end.recv_timeout(STOP_WITHIN).ok();
     println!(
-        "the stream's last stop error code: {} (Stop Sharing should be {})",
+        "ended: {how:?}; the stream's last stop error code: {} (Stop Sharing should be {})",
         LAST_STOP_CODE.load(Ordering::Relaxed),
         SCStreamErrorCode::UserStopped.0
     );
-    if !noticed {
+    if how != Some(expected) {
         feed.stop_viewer();
         println!(
-            "NO: AgentHub did not notice a Stop Sharing within {} seconds",
+            "NO: AgentHub did not see the capture end as {expected:?} within {} seconds",
             STOP_WITHIN.as_secs()
         );
         return;
@@ -134,9 +153,9 @@ fn stop_sharing_ends_the_capture() {
     println!(
         "{}",
         if quiet {
-            "YES: Stop Sharing ended AgentHub's capture: no frame, no picture, nothing left running"
+            "YES: the capture ended for good: no frame, no picture, nothing left running (and macOS asked nothing)"
         } else {
-            "NO: AgentHub noticed Stop Sharing, but something still captured or ran afterwards"
+            "NO: AgentHub saw the end, but something still captured or ran afterwards"
         }
     );
 }

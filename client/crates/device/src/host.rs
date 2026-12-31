@@ -1,3 +1,4 @@
+use std::mem;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,7 @@ use crate::error::{DeviceError, Result, StopReason};
 use crate::feed::{CaptureEnded, ScreenFeed};
 use crate::gate::InputGate;
 use crate::geometry::{Display, PxPoint};
+use crate::held::Held;
 use crate::keys::{KeyCode, KeyCombo, TextPiece, text_pieces};
 use crate::overlay::Overlay;
 use crate::person::PersonMonitor;
@@ -27,7 +29,8 @@ pub struct DesktopHost {
     gate: Arc<InputGate>,
     clicks: Mutex<ClickCounter>,
     /// Keys a viewer holds down, for recognising AgentHub's own shortcuts.
-    viewer_keys: Mutex<Vec<KeyCode>>,
+    /// What a viewer's input left pressed: released when their next input is refused or they leave.
+    viewer_held: Mutex<Held>,
 }
 
 impl DesktopHost {
@@ -89,7 +92,7 @@ impl DesktopHost {
             calls,
             gate,
             clicks: Mutex::default(),
-            viewer_keys: Mutex::default(),
+            viewer_held: Mutex::default(),
         }
     }
 
@@ -112,6 +115,20 @@ impl DesktopHost {
     /// How the screen is captured right now, for the permissions view; `None` when nothing is captured.
     pub fn capture_method(&self) -> Option<CaptureMethod> {
         self.feed.capture_method()
+    }
+
+    /// Releases what the viewer's input left pressed, where it was pressed.
+    fn release_viewer_input(&self) {
+        let held = mem::take(
+            &mut *self
+                .viewer_held
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        if !held.is_empty() {
+            // Nothing more can be done when a release fails; the person's own input releases it then.
+            self.platform.inject(&held.releases()).ok();
+        }
     }
 
     fn require(&self, permission: Permission) -> Result<()> {
@@ -195,31 +212,36 @@ impl DeviceHost for DesktopHost {
     }
 
     fn stop_capture(&self) {
+        self.release_viewer_input();
         self.feed.stop_viewer();
     }
 
+    /// A batch whose display is not the one the viewer sees, or that came after the viewing ended, is dropped whole,
+    /// never held back and replayed: its positions belong to a picture the viewer no longer has. What their earlier
+    /// input left pressed is released.
     fn input(&self, events: &[InputEvent]) -> agenthub_core::Result<()> {
         self.require(Permission::Control)?;
-        let display = self.feed.display_for_input()?;
+        let display = match self.feed.display_for_input() {
+            Ok(display) => display,
+            Err(refused) => {
+                self.release_viewer_input();
+                return Err(refused.into());
+            }
+        };
         let mut inputs = Vec::with_capacity(events.len());
         for event in events {
             self.os_input(&display, event, &mut inputs)?;
         }
         // One event at a time, each through the gate: a question may open in the middle of a batch.
         let mut held = self
-            .viewer_keys
+            .viewer_held
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         for input in &inputs {
-            self.gate.admit(input, &held)?;
+            self.gate.admit(input, &held.keys)?;
             self.feed.input_injected();
             self.platform.inject(std::slice::from_ref(input))?;
-            if let OsInput::Key { key, down } = *input {
-                held.retain(|&k| k != key);
-                if down {
-                    held.push(key);
-                }
-            }
+            held.note(input);
         }
         Ok(())
     }

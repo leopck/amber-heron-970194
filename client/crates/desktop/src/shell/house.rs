@@ -1,6 +1,7 @@
 //! The House (`<server>/house/`) in its own window with the login cookie, offered only when the server has one. The
-//! web view exists only while the window is open and shows only pages below `/house/` of the server; other links
-//! open in the browser.
+//! web view exists only while the window is open and shows only pages below `/house/` of the server, plus what
+//! Cloudflare's browser check needs if the server sits behind it (its `/cdn-cgi/` pages and challenges.cloudflare.com,
+//! which macOS asks about even for frames); other links open in the browser.
 
 use std::sync::Arc;
 
@@ -21,10 +22,16 @@ impl Global for HouseWindow {}
 
 /// The House path on the server.
 const HOUSE_PATH: &str = "/house/";
+/// Cloudflare's own paths on every site it fronts (browser check, Access).
+const CLOUDFLARE_PATH: &str = "/cdn-cgi/";
+/// Where Cloudflare's browser check loads its frame from.
+const CLOUDFLARE_CHALLENGES: &str = "challenges.cloudflare.com";
 
-/// Whether the House window may show `url`: a page below `/house/` of the server's own origin.
+/// Whether the House window may show `url`: a page below `/house/` or Cloudflare's paths of the server's own origin,
+/// or Cloudflare's browser check.
 pub fn is_house_page(url: &url::Url, server: &url::Url) -> bool {
-    same_origin(url, server) && url.path().starts_with(HOUSE_PATH)
+    let on_server = same_origin(url, server) && (url.path().starts_with(HOUSE_PATH) || url.path().starts_with(CLOUDFLARE_PATH));
+    on_server || (url.scheme() == "https" && url.host_str() == Some(CLOUDFLARE_CHALLENGES))
 }
 
 /// Whether the signed-in server has a House.
@@ -95,6 +102,10 @@ mod tests {
         assert!(shows("https://hub.example.invalid/house/kitchen?v=2"));
         assert!(!shows("https://hub.example.invalid/"), "the rest of the website opens in the browser");
         assert!(!shows("https://hub.example.invalid/housekeeping"));
+        assert!(shows("https://hub.example.invalid/cdn-cgi/challenge-platform/h/b/orchestrate"), "the browser check on the server");
+        assert!(shows("https://challenges.cloudflare.com/cdn-cgi/challenge-platform/turnstile"), "the browser check's frame");
+        assert!(!shows("http://challenges.cloudflare.com/"));
+        assert!(!shows("https://other.example.invalid/cdn-cgi/"));
         assert!(!shows("https://other.example.invalid/house/"));
         assert!(!shows("http://hub.example.invalid/house/"));
     }

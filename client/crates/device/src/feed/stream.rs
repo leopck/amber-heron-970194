@@ -75,14 +75,18 @@ impl ScreenFeed {
         }
     }
 
-    /// The display a viewer's input refers to. Refuses input with [`DeviceError::NotShared`] while no viewer watches a
-    /// running capture (input on its way when the session ended must not start one), and with
+    /// The display a viewer's input refers to. Refuses input with [`DeviceError::NotShared`] while no viewer watches
+    /// (input on its way when the session ended must not start a capture), and with
     /// [`DeviceError::DisplayChanged`] when the display changed (the capture then restarts on it) and until the first
     /// picture of a started capture is out.
     pub(crate) fn display_for_input(&self) -> Result<Display> {
         let mut capture = self.lock();
-        if capture.viewers == 0 || capture.stream.is_none() {
+        if capture.viewers == 0 {
             return Err(DeviceError::NotShared);
+        }
+        if capture.stream.is_none() {
+            // The capture is being started again for this viewer (`restore_for_viewer`); a start here would race it.
+            return Err(DeviceError::DisplayChanged);
         }
         let (display, changed) = self.ensure_stream(&mut capture)?;
         if changed || self.waiting() == Waiting::ForNewPicture {
@@ -189,8 +193,8 @@ impl ScreenFeed {
             if capture.starts_for_viewer >= STARTS_FOR_VIEWER {
                 self.forget_viewers(&mut capture);
                 Some(CaptureEnded::Lost)
-            } else if let Some(lost) = self.lose_without_permission(&mut capture) {
-                Some(lost)
+            } else if !self.platform.permissions().screen_capture {
+                self.lose_without_permission(&mut capture)
             } else {
                 capture.starts_for_viewer += 1;
                 // A start that fails again is tried after the next pause.
@@ -208,8 +212,8 @@ impl ScreenFeed {
         if !capture.in_use(self.linger) || capture.restarted_after_failure {
             return None;
         }
-        if let Some(lost) = self.lose_without_permission(capture) {
-            return Some(lost);
+        if !self.platform.permissions().screen_capture {
+            return self.lose_without_permission(capture);
         }
         capture.restarted_after_failure = true;
         // A stream that cannot start again leaves no capture; a watching viewer's glances try again.
@@ -220,9 +224,9 @@ impl ScreenFeed {
     }
 
     /// Without the permission to capture, starting again would make the system ask, which only the person may
-    /// cause: the viewers lose the capture instead.
+    /// cause: nothing starts, and watching viewers lose the capture. Returns how they lost it, when there were any.
     fn lose_without_permission(&self, capture: &mut Capture) -> Option<CaptureEnded> {
-        if self.platform.permissions().screen_capture || capture.viewers == 0 {
+        if capture.viewers == 0 {
             return None;
         }
         self.forget_viewers(capture);

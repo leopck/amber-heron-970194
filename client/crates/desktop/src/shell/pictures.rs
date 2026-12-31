@@ -55,6 +55,14 @@ fn take_pictures(cx: &mut HeadlessAppContext, data_dir: &Path, dir: &Path) -> Re
             view.update(cx, |view, cx| view.fill_for_pictures("http://192.168.77.20:3000", "sam", window, cx));
             view.into()
         })?;
+        snap(cx, (560., 760.), &dir.join(format!("shell-sign-in-app-key-{suffix}.png")), |window, cx| {
+            let view = cx.new(|cx| SignInView::new(window, cx));
+            view.update(cx, |view, cx| {
+                view.fill_for_pictures("https://agenthub.example.invalid", "sam", window, cx);
+                view.show_challenge_for_pictures(cx);
+            });
+            view.into()
+        })?;
         let phase = session::Phase::MustChangePassword { client: client.clone(), user: user(true) };
         cx.update(|cx| Session::show_for_pictures(phase, 0, cx));
         snap(cx, (560., 620.), &dir.join(format!("shell-new-password-{suffix}.png")), |window, cx| {

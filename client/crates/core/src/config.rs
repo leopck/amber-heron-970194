@@ -22,7 +22,13 @@ pub struct ClientConfig {
 
 impl ClientConfig {
     pub fn new(server: Url, data_dir: PathBuf, device: DeviceInfo) -> Self {
-        Self { server, data_dir, device, secrets: None, notification_poll: PollIntervals::default() }
+        Self {
+            server,
+            data_dir,
+            device,
+            secrets: None,
+            notification_poll: PollIntervals::default(),
+        }
     }
 }
 
@@ -36,7 +42,10 @@ pub struct PollIntervals {
 
 impl Default for PollIntervals {
     fn default() -> Self {
-        Self { normal: Duration::from_secs(60), power_saving: Duration::from_secs(5 * 60) }
+        Self {
+            normal: Duration::from_secs(60),
+            power_saving: Duration::from_secs(5 * 60),
+        }
     }
 }
 

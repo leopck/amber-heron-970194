@@ -8,13 +8,14 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::api::{
-    Account, AccountChoice, Attachment, Download, Conversation, Device, Image, Meta, NotificationFilter, NotificationList, Part, PixelFormat, Project,
-    Notification, SearchHit, Turn, TurnIndex, TurnPage, TurnSummary, User,
+    Account, AccountChoice, Attachment, Conversation, Device, Download, Image, Meta, Notification,
+    NotificationFilter, NotificationList, Part, PixelFormat, Project, SearchHit, Turn, TurnIndex,
+    TurnPage, TurnSummary, User,
 };
 use crate::config::{ClientConfig, PushRegistration};
-use crate::device::{AgentStopper, RemoteScreen};
 use crate::device::protocol::{device, notification};
 use crate::device::socket::DeviceSocket;
+use crate::device::{AgentStopper, RemoteScreen};
 use crate::error::{Error, Result};
 use crate::event::{ConversationChange, Event};
 use crate::host::{DeviceHost, SessionInfo};
@@ -22,13 +23,13 @@ use crate::images::Images;
 use crate::live::{self, Following, LiveContext};
 use crate::net::credentials::{Credentials, WebCookie};
 use crate::net::http::{EventSink, Http};
-use crate::secret::{FileSecretStore, SecretStore};
+use crate::notifications::Poller;
 use crate::revision;
+use crate::secret::{FileSecretStore, SecretStore};
 use crate::store::Store;
 use crate::turns::{self, LiveTurn, turns_from_json};
-use crate::notifications::Poller;
-use crate::{download, notifications, upload};
 use crate::wire;
+use crate::{download, notifications, upload};
 
 /// Turns per page, as the web reads them.
 const PAGE: usize = 30;
@@ -72,13 +73,22 @@ impl Shared {
     /// Follows the turns that are still running.
     fn follow_running(&self, turns: &[Arc<Turn>]) {
         for turn in turns.iter().filter(|t| !t.status.is_finished()) {
-            live::follow(self.live.clone(), turn.conversation_id.clone(), turn.id.clone());
+            live::follow(
+                self.live.clone(),
+                turn.conversation_id.clone(),
+                turn.id.clone(),
+            );
         }
     }
 
-    async fn on_blocking<T: Send + 'static>(&self, work: impl FnOnce(Store) -> Result<T> + Send + 'static) -> Result<T> {
+    async fn on_blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(Store) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let store = self.store().clone();
-        tokio::task::spawn_blocking(move || work(store)).await.map_err(|e| Error::Store(e.to_string()))?
+        tokio::task::spawn_blocking(move || work(store))
+            .await
+            .map_err(|e| Error::Store(e.to_string()))?
     }
 }
 
@@ -96,22 +106,40 @@ fn account_fields(accounts: &[AccountChoice]) -> Value {
     let options: serde_json::Map<String, Value> = accounts
         .iter()
         .filter(|a| a.model.is_some() || a.effort.is_some())
-        .map(|a| (a.account.clone(), json!({"model": a.model, "effort": a.effort})))
+        .map(|a| {
+            (
+                a.account.clone(),
+                json!({"model": a.model, "effort": a.effort}),
+            )
+        })
         .collect();
-    let mode = if accounts.len() > 1 { "compare" } else { "single" };
+    let mode = if accounts.len() > 1 {
+        "compare"
+    } else {
+        "single"
+    };
     json!({"accounts": ids, "mode": mode, "options": options})
 }
 
 fn array(value: &Value, key: &str) -> Vec<Value> {
-    value.get(key).and_then(Value::as_array).cloned().unwrap_or_default()
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
 }
 
 impl Client {
     /// Restores the saved login and connects. Sync. `events` is called on the client's threads.
-    pub fn new(config: ClientConfig, events: impl Fn(Event) + Send + Sync + 'static) -> Result<Self> {
+    pub fn new(
+        config: ClientConfig,
+        events: impl Fn(Event) + Send + Sync + 'static,
+    ) -> Result<Self> {
         std::fs::create_dir_all(&config.data_dir)?;
-        let secrets: Arc<dyn SecretStore> =
-            config.secrets.clone().unwrap_or_else(|| Arc::new(FileSecretStore::new(config.data_dir.join("secrets"))));
+        let secrets: Arc<dyn SecretStore> = config
+            .secrets
+            .clone()
+            .unwrap_or_else(|| Arc::new(FileSecretStore::new(config.data_dir.join("secrets"))));
         let credentials = Arc::new(Credentials::load(secrets)?);
         let app_events: EventSink = Arc::new(events);
         let poller_slot = Arc::new(std::sync::OnceLock::new());
@@ -123,17 +151,46 @@ impl Client {
             .build()?;
         let http = Http::new(config.server.clone(), credentials.clone(), events.clone())?;
         let store = Store::open(&config.data_dir.join("store.sqlite"))?;
-        let socket = DeviceSocket::start(config.server, config.device, credentials, events.clone(), runtime.handle().clone());
+        let socket = DeviceSocket::start(
+            config.server,
+            config.device,
+            credentials,
+            events.clone(),
+            runtime.handle().clone(),
+        );
         let images = Images::new(http.clone(), config.data_dir.join("images"));
-        let poller = Poller::new(http.clone(), store.clone(), app_events.clone(), config.notification_poll);
+        let poller = Poller::new(
+            http.clone(),
+            store.clone(),
+            app_events.clone(),
+            config.notification_poll,
+        );
         let _ = poller_slot.set(poller.clone());
         runtime.spawn(poller.clone().run());
-        let live = Arc::new(LiveContext { http, store, events: app_events, following: Following::default() });
-        let shared = Arc::new(Shared { live, socket, images, poller });
-        Ok(Self { inner: Arc::new(Inner { runtime: Some(runtime), shared }) })
+        let live = Arc::new(LiveContext {
+            http,
+            store,
+            events: app_events,
+            following: Following::default(),
+        });
+        let shared = Arc::new(Shared {
+            live,
+            socket,
+            images,
+            poller,
+        });
+        Ok(Self {
+            inner: Arc::new(Inner {
+                runtime: Some(runtime),
+                shared,
+            }),
+        })
     }
 
-    async fn spawn<T: Send + 'static>(&self, work: impl Future<Output = Result<T>> + Send + 'static) -> Result<T> {
+    async fn spawn<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = Result<T>> + Send + 'static,
+    ) -> Result<T> {
         let runtime = self.inner.runtime.as_ref().ok_or(Error::Closed)?;
         runtime.spawn(work).await.map_err(|_| Error::Closed)?
     }
@@ -177,7 +234,10 @@ impl Client {
             let answer: Value = shared.http().post("/api/auth/login", &body).await?;
             let user = wire::user(&answer)?;
             let id = user.id.clone();
-            if shared.on_blocking(move |store| store.belongs_to(&id)).await? {
+            if shared
+                .on_blocking(move |store| store.belongs_to(&id))
+                .await?
+            {
                 shared.images.clear().await?;
             }
             Ok(user)
@@ -189,7 +249,15 @@ impl Client {
     pub async fn change_password(&self, current: Option<&str>, new: &str) -> Result<User> {
         let body = json!({"currentPassword": current, "newPassword": new});
         let shared = self.shared();
-        self.spawn(async move { wire::user(&shared.http().json(Method::PATCH, "/api/me", Some(&body)).await?) }).await
+        self.spawn(async move {
+            wire::user(
+                &shared
+                    .http()
+                    .json(Method::PATCH, "/api/me", Some(&body))
+                    .await?,
+            )
+        })
+        .await
     }
 
     /// Tells the server to send no more pushes here, signs out, and forgets everything of this login kept here:
@@ -199,9 +267,16 @@ impl Client {
         self.spawn(async move {
             // The device connects once more with this login to say `push: null`, now or as soon as it can.
             if let Some(session) = shared.http().credentials().session_value() {
-                shared.http().credentials().set_pending_push_clear(Some(&session))?;
+                shared
+                    .http()
+                    .credentials()
+                    .set_pending_push_clear(Some(&session))?;
             }
-            if let Err(e) = shared.http().post::<Value>("/api/auth/logout", &json!({})).await {
+            if let Err(e) = shared
+                .http()
+                .post::<Value>("/api/auth/logout", &json!({}))
+                .await
+            {
                 log::info!("the server did not hear the logout: {e}");
             }
             shared.http().sign_out_locally()?;
@@ -211,21 +286,43 @@ impl Client {
         .await
     }
 
+    /// The app key for this server (`None` forgets it): a long random value its owner set up in a Cloudflare rule so
+    /// the app skips Cloudflare's browser check. Kept with the login, sent as `X-AgentHub-App-Key` only to the
+    /// server's own origin and only over https (or to this computer). AgentHub's own login is still needed.
+    /// Ask for it when [`Error::CloudflareChallenge`] or [`crate::ConnectionState::CloudflareChallenge`] arrives.
+    pub async fn set_app_key(&self, key: Option<&str>) -> Result<()> {
+        let key = key
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(str::to_string);
+        let shared = self.shared();
+        self.spawn(async move { shared.http().credentials().set_app_key(key.as_deref()) })
+            .await
+    }
+
+    /// Sync. Whether an app key is kept for this server (the key itself is never handed out).
+    pub fn has_app_key(&self) -> bool {
+        self.inner.shared.http().credentials().has_app_key()
+    }
+
     /// The `CF_Authorization` cookie from the Cloudflare Access login in a web view.
     pub async fn set_access_cookie(&self, value: &str) -> Result<()> {
         let value = value.to_string();
         let shared = self.shared();
-        self.spawn(async move { shared.http().credentials().set_access(Some(&value)) }).await
+        self.spawn(async move { shared.http().credentials().set_access(Some(&value)) })
+            .await
     }
 
     pub async fn me(&self) -> Result<User> {
         let shared = self.shared();
-        self.spawn(async move { wire::user(&shared.http().get::<Value>("/api/me").await?) }).await
+        self.spawn(async move { wire::user(&shared.http().get::<Value>("/api/me").await?) })
+            .await
     }
 
     pub async fn meta(&self) -> Result<Meta> {
         let shared = self.shared();
-        self.spawn(async move { wire::meta(&shared.http().get::<Value>("/api/meta").await?) }).await
+        self.spawn(async move { wire::meta(&shared.http().get::<Value>("/api/meta").await?) })
+            .await
     }
 
     pub async fn accounts(&self) -> Result<Vec<Account>> {
@@ -241,10 +338,14 @@ impl Client {
             let list = match answer {
                 Ok(list) => {
                     let rows = list.as_array().cloned().unwrap_or_default();
-                    shared.on_blocking(move |store| store.save_projects(&rows)).await?;
+                    shared
+                        .on_blocking(move |store| store.save_projects(&rows))
+                        .await?;
                     list
                 }
-                Err(e) => offline_fallback(Err(e), || Ok(Value::Array(shared.store().projects()?)))?,
+                Err(e) => {
+                    offline_fallback(Err(e), || Ok(Value::Array(shared.store().projects()?)))?
+                }
             };
             wire::projects(&list)
         })
@@ -254,36 +355,52 @@ impl Client {
     pub async fn create_project(&self, name: &str) -> Result<Project> {
         let body = json!({"name": name});
         let shared = self.shared();
-        self.spawn(async move { wire::project(&shared.http().post::<Value>("/api/projects", &body).await?) }).await
+        self.spawn(async move {
+            wire::project(&shared.http().post::<Value>("/api/projects", &body).await?)
+        })
+        .await
     }
 
     pub async fn conversations(&self, project: &str) -> Result<Vec<Conversation>> {
         let project = project.to_string();
         let shared = self.shared();
         self.spawn(async move {
-            let answer = shared.http().get::<Value>(&format!("/api/projects/{project}/conversations")).await;
+            let answer = shared
+                .http()
+                .get::<Value>(&format!("/api/projects/{project}/conversations"))
+                .await;
             let list = match answer {
                 Ok(list) => {
                     let rows = list.as_array().cloned().unwrap_or_default();
                     let id = project.clone();
-                    shared.on_blocking(move |store| store.save_conversations(&id, &rows)).await?;
+                    shared
+                        .on_blocking(move |store| store.save_conversations(&id, &rows))
+                        .await?;
                     list
                 }
-                Err(e) => offline_fallback(Err(e), || Ok(Value::Array(shared.store().conversations(&project)?)))?,
+                Err(e) => offline_fallback(Err(e), || {
+                    Ok(Value::Array(shared.store().conversations(&project)?))
+                })?,
             };
             wire::conversations(&list)
         })
         .await
     }
 
-    pub async fn create_conversation(&self, project: &str, title: Option<&str>) -> Result<Conversation> {
+    pub async fn create_conversation(
+        &self,
+        project: &str,
+        title: Option<&str>,
+    ) -> Result<Conversation> {
         let path = format!("/api/projects/{project}/conversations");
         let body = json!({"title": title});
         let shared = self.shared();
         self.spawn(async move {
             let answer: Value = shared.http().post(&path, &body).await?;
             let row = answer.clone();
-            shared.on_blocking(move |store| store.save_conversation(&row)).await?;
+            shared
+                .on_blocking(move |store| store.save_conversation(&row))
+                .await?;
             wire::conversation(&answer)
         })
         .await
@@ -294,9 +411,14 @@ impl Client {
         let body = json!({"title": title});
         let shared = self.shared();
         self.spawn(async move {
-            let answer: Value = shared.http().json(Method::PATCH, &path, Some(&body)).await?;
+            let answer: Value = shared
+                .http()
+                .json(Method::PATCH, &path, Some(&body))
+                .await?;
             let row = answer.clone();
-            shared.on_blocking(move |store| store.save_conversation(&row)).await?;
+            shared
+                .on_blocking(move |store| store.save_conversation(&row))
+                .await?;
             wire::conversation(&answer)
         })
         .await
@@ -307,8 +429,17 @@ impl Client {
         let id = id.to_string();
         let shared = self.shared();
         self.spawn(async move {
-            shared.http().json::<Value>(Method::DELETE, &format!("/api/conversations/{id}"), None::<&()>).await?;
-            shared.on_blocking(move |store| store.delete_conversation(&id)).await
+            shared
+                .http()
+                .json::<Value>(
+                    Method::DELETE,
+                    &format!("/api/conversations/{id}"),
+                    None::<&()>,
+                )
+                .await?;
+            shared
+                .on_blocking(move |store| store.delete_conversation(&id))
+                .await
         })
         .await
     }
@@ -319,7 +450,10 @@ impl Client {
         let shared = self.shared();
         self.spawn(async move {
             let answer: Value = shared.http().get(&path).await?;
-            let all = answer.as_array().map(|list| list.iter().map(turns::attachment).collect::<Vec<_>>()).unwrap_or_default();
+            let all = answer
+                .as_array()
+                .map(|list| list.iter().map(turns::attachment).collect::<Vec<_>>())
+                .unwrap_or_default();
             Ok(all.into_iter().filter(|a| a.turn_id.is_none()).collect())
         })
         .await
@@ -329,7 +463,14 @@ impl Client {
     pub async fn delete_attachment(&self, id: &str) -> Result<()> {
         let path = format!("/api/attachments/{id}");
         let shared = self.shared();
-        self.spawn(async move { shared.http().json::<Value>(Method::DELETE, &path, None::<&()>).await.map(drop) }).await
+        self.spawn(async move {
+            shared
+                .http()
+                .json::<Value>(Method::DELETE, &path, None::<&()>)
+                .await
+                .map(drop)
+        })
+        .await
     }
 
     // ------------------------------------------------------------------------------------------ turns
@@ -343,9 +484,18 @@ impl Client {
             // Before the server is asked: its page, read later, always has a higher revision.
             let revision = revision::next();
             let local_id = id.clone();
-            let stored = shared.on_blocking(move |store| store.turns(&local_id, None, PAGE)).await?;
-            let turns = shared.live.following.newest(turns_from_json(&stored.turns, revision));
-            let page = TurnPage { turns, has_more: stored.has_older, revision };
+            let stored = shared
+                .on_blocking(move |store| store.turns(&local_id, None, PAGE))
+                .await?;
+            let turns = shared
+                .live
+                .following
+                .newest(turns_from_json(&stored.turns, revision));
+            let page = TurnPage {
+                turns,
+                has_more: stored.has_older,
+                revision,
+            };
             tokio::spawn(refresh_conversation(shared.clone(), id));
             Ok(page)
         })
@@ -358,23 +508,42 @@ impl Client {
         let shared = self.shared();
         self.spawn(async move {
             let revision = revision::next();
-            let path = format!("/api/conversations/{conversation}/turns?before={before}&limit={PAGE}");
+            let path =
+                format!("/api/conversations/{conversation}/turns?before={before}&limit={PAGE}");
             match shared.http().get::<Value>(&path).await {
                 Ok(answer) => {
                     let rows = array(&answer, "turns");
                     let saved = rows.clone();
-                    shared.on_blocking(move |store| store.save_turns(&saved)).await?;
-                    let turns = shared.live.following.newest(turns_from_json(&rows, revision));
-                    let page = TurnPage { turns, has_more: answer["hasMore"].as_bool().unwrap_or(false), revision };
+                    shared
+                        .on_blocking(move |store| store.save_turns(&saved))
+                        .await?;
+                    let turns = shared
+                        .live
+                        .following
+                        .newest(turns_from_json(&rows, revision));
+                    let page = TurnPage {
+                        turns,
+                        has_more: answer["hasMore"].as_bool().unwrap_or(false),
+                        revision,
+                    };
                     shared.follow_running(&page.turns);
                     Ok(page)
                 }
                 Err(e @ Error::Network(_)) => {
-                    let stored = shared.on_blocking(move |store| store.turns(&conversation, Some(&before), PAGE)).await;
+                    let stored = shared
+                        .on_blocking(move |store| store.turns(&conversation, Some(&before), PAGE))
+                        .await;
                     match stored {
                         Ok(stored) if !stored.turns.is_empty() => {
-                            let turns = shared.live.following.newest(turns_from_json(&stored.turns, revision));
-                            Ok(TurnPage { turns, has_more: stored.has_older, revision })
+                            let turns = shared
+                                .live
+                                .following
+                                .newest(turns_from_json(&stored.turns, revision));
+                            Ok(TurnPage {
+                                turns,
+                                has_more: stored.has_older,
+                                revision,
+                            })
                         }
                         _ => Err(e),
                     }
@@ -397,7 +566,12 @@ impl Client {
             tokio::spawn(fetch_history(shared.clone(), conversation));
             let turns = rows
                 .into_iter()
-                .map(|r| TurnSummary { id: r.id, created_at: r.created_at, weight: r.weight, status: turns::status(&r.status) })
+                .map(|r| TurnSummary {
+                    id: r.id,
+                    created_at: r.created_at,
+                    weight: r.weight,
+                    status: turns::status(&r.status),
+                })
                 .collect();
             Ok(TurnIndex { turns, revision })
         })
@@ -411,19 +585,36 @@ impl Client {
         self.spawn(async move {
             let revision = revision::next();
             let wanted = ids.clone();
-            let mut found = shared.on_blocking(move |store| store.turns_by_id(&wanted)).await?;
-            let missing: Vec<&String> = ids.iter().filter(|id| !found.iter().any(|t| t["id"].as_str() == Some(id.as_str()))).collect();
+            let mut found = shared
+                .on_blocking(move |store| store.turns_by_id(&wanted))
+                .await?;
+            let missing: Vec<&String> = ids
+                .iter()
+                .filter(|id| !found.iter().any(|t| t["id"].as_str() == Some(id.as_str())))
+                .collect();
             let mut fetched = Vec::new();
             for id in missing {
-                fetched.push(shared.http().get::<Value>(&format!("/api/turns/{id}")).await?);
+                fetched.push(
+                    shared
+                        .http()
+                        .get::<Value>(&format!("/api/turns/{id}"))
+                        .await?,
+                );
             }
             if !fetched.is_empty() {
                 let saved = fetched.clone();
-                shared.on_blocking(move |store| store.save_turns(&saved)).await?;
+                shared
+                    .on_blocking(move |store| store.save_turns(&saved))
+                    .await?;
                 found.extend(fetched);
             }
-            let parsed = tokio::task::spawn_blocking(move || turns_from_json(&found, revision)).await.map_err(|e| Error::Store(e.to_string()))?;
-            let ordered: Vec<Arc<Turn>> = ids.iter().filter_map(|id| parsed.iter().find(|t| t.id == *id).cloned()).collect();
+            let parsed = tokio::task::spawn_blocking(move || turns_from_json(&found, revision))
+                .await
+                .map_err(|e| Error::Store(e.to_string()))?;
+            let ordered: Vec<Arc<Turn>> = ids
+                .iter()
+                .filter_map(|id| parsed.iter().find(|t| t.id == *id).cloned())
+                .collect();
             let ordered = shared.live.following.newest(ordered);
             shared.follow_running(&ordered);
             Ok(ordered)
@@ -433,16 +624,27 @@ impl Client {
 
     /// Sends a message on `accounts` (none: the person's first account) with uploaded `attachments`. The new turn
     /// is followed live; while another turn runs it waits with [`crate::api::Status::Queued`].
-    pub async fn send(&self, conversation: &str, prompt: &str, accounts: &[AccountChoice], attachments: &[String]) -> Result<Arc<Turn>> {
+    pub async fn send(
+        &self,
+        conversation: &str,
+        prompt: &str,
+        accounts: &[AccountChoice],
+        attachments: &[String],
+    ) -> Result<Arc<Turn>> {
         let mut body = account_fields(accounts);
         body["prompt"] = json!(prompt);
         body["attachmentIds"] = json!(attachments);
-        self.start_turn(format!("/api/conversations/{conversation}/turns"), body).await
+        self.start_turn(format!("/api/conversations/{conversation}/turns"), body)
+            .await
     }
 
     /// Finishes an interrupted turn in a new turn (as the web's "Continue"), on `accounts` or the original's.
     pub async fn continue_turn(&self, turn: &str, accounts: &[AccountChoice]) -> Result<Arc<Turn>> {
-        self.start_turn(format!("/api/turns/{turn}/continue"), account_fields(accounts)).await
+        self.start_turn(
+            format!("/api/turns/{turn}/continue"),
+            account_fields(accounts),
+        )
+        .await
     }
 
     async fn start_turn(&self, path: String, body: Value) -> Result<Arc<Turn>> {
@@ -450,10 +652,16 @@ impl Client {
         self.spawn(async move {
             let answer: Value = shared.http().post(&path, &body).await?;
             let turn = LiveTurn::from_json(&answer)?.turn().clone();
-            shared.on_blocking(move |store| store.save_turns(&[answer])).await?;
+            shared
+                .on_blocking(move |store| store.save_turns(&[answer]))
+                .await?;
             shared.follow_running(std::slice::from_ref(&turn));
             // A message answers the conversation's open questions: the app hears they changed.
-            notifications::spawn_catch_up(shared.http().clone(), shared.store().clone(), shared.live.events.clone());
+            notifications::spawn_catch_up(
+                shared.http().clone(),
+                shared.store().clone(),
+                shared.live.events.clone(),
+            );
             Ok(turn)
         })
         .await
@@ -462,14 +670,22 @@ impl Client {
     pub async fn cancel(&self, turn: &str) -> Result<()> {
         let path = format!("/api/turns/{turn}/cancel");
         let shared = self.shared();
-        self.spawn(async move { shared.http().post::<Value>(&path, &json!({})).await.map(drop) }).await
+        self.spawn(async move {
+            shared
+                .http()
+                .post::<Value>(&path, &json!({}))
+                .await
+                .map(drop)
+        })
+        .await
     }
 
     /// The complete part behind a preview (a long tool output).
     pub async fn full_part(&self, turn: &str, part: &str) -> Result<Part> {
         let path = format!("/api/turns/{turn}/parts/{part}");
         let shared = self.shared();
-        self.spawn(async move { Ok(turns::part(&shared.http().get::<Value>(&path).await?)) }).await
+        self.spawn(async move { Ok(turns::part(&shared.http().get::<Value>(&path).await?)) })
+            .await
     }
 
     // ------------------------------------------------------------------------------------------ the rest of the API
@@ -482,9 +698,22 @@ impl Client {
         let shared = self.shared();
         self.spawn(async move {
             let revision = revision::next();
-            let answer: Value = shared.http().get(&format!("/api/notifications?status={status}")).await?;
-            let items = array(&answer, "items").iter().map(|n| Notification { revision, ..notification(n) }).collect();
-            Ok(NotificationList { items, unread: answer["unread"].as_u64().unwrap_or(0) as u32, revision })
+            let answer: Value = shared
+                .http()
+                .get(&format!("/api/notifications?status={status}"))
+                .await?;
+            let items = array(&answer, "items")
+                .iter()
+                .map(|n| Notification {
+                    revision,
+                    ..notification(n)
+                })
+                .collect();
+            Ok(NotificationList {
+                items,
+                unread: answer["unread"].as_u64().unwrap_or(0) as u32,
+                revision,
+            })
         })
         .await
     }
@@ -502,11 +731,13 @@ impl Client {
     }
 
     pub async fn read_notification(&self, id: &str) -> Result<()> {
-        self.post_empty(format!("/api/notifications/{id}/read")).await
+        self.post_empty(format!("/api/notifications/{id}/read"))
+            .await
     }
 
     pub async fn dismiss_notification(&self, id: &str) -> Result<()> {
-        self.post_empty(format!("/api/notifications/{id}/dismiss")).await
+        self.post_empty(format!("/api/notifications/{id}/dismiss"))
+            .await
     }
 
     pub async fn read_all_notifications(&self) -> Result<()> {
@@ -515,7 +746,14 @@ impl Client {
 
     async fn post_empty(&self, path: String) -> Result<()> {
         let shared = self.shared();
-        self.spawn(async move { shared.http().post::<Value>(&path, &json!({})).await.map(drop) }).await
+        self.spawn(async move {
+            shared
+                .http()
+                .post::<Value>(&path, &json!({}))
+                .await
+                .map(drop)
+        })
+        .await
     }
 
     pub async fn search(&self, query: &str) -> Result<Vec<SearchHit>> {
@@ -533,10 +771,18 @@ impl Client {
     }
 
     /// Uploads a file for the next message; `progress` gets the bytes the server has.
-    pub async fn upload(&self, conversation: &str, path: &Path, progress: impl Fn(u64) + Send + Sync + 'static) -> Result<Attachment> {
+    pub async fn upload(
+        &self,
+        conversation: &str,
+        path: &Path,
+        progress: impl Fn(u64) + Send + Sync + 'static,
+    ) -> Result<Attachment> {
         let (conversation, path) = (conversation.to_string(), path.to_path_buf());
         let shared = self.shared();
-        self.spawn(async move { upload::upload(shared.http(), &conversation, &path, &progress).await }).await
+        self.spawn(
+            async move { upload::upload(shared.http(), &conversation, &path, &progress).await },
+        )
+        .await
     }
 
     /// Saves a server path (a project file, a turn's files.zip, an attachment's `url`) to `dest` with the login,
@@ -552,14 +798,18 @@ impl Client {
     ) -> Result<Download> {
         let (path, dest) = (path.to_string(), dest.to_path_buf());
         let shared = self.shared();
-        self.spawn(async move { download::download(shared.http(), &path, &dest, &progress, &mark).await }).await
+        self.spawn(async move {
+            download::download(shared.http(), &path, &dest, &progress, &mark).await
+        })
+        .await
     }
 
     /// A picture (an address on the server or elsewhere), decoded and scaled so its longest side is at most `max_px`.
     pub async fn image(&self, url: &str, max_px: u32, format: PixelFormat) -> Result<Arc<Image>> {
         let url = url.to_string();
         let shared = self.shared();
-        self.spawn(async move { shared.images.image(&url, max_px, format).await }).await
+        self.spawn(async move { shared.images.image(&url, max_px, format).await })
+            .await
     }
 
     // ------------------------------------------------------------------------------------------ devices
@@ -568,7 +818,10 @@ impl Client {
         let shared = self.shared();
         self.spawn(async move {
             let answer: Value = shared.http().get("/api/devices").await?;
-            Ok(answer.as_array().map(|list| list.iter().filter_map(device).collect()).unwrap_or_default())
+            Ok(answer
+                .as_array()
+                .map(|list| list.iter().filter_map(device).collect())
+                .unwrap_or_default())
         })
         .await
     }
@@ -587,7 +840,14 @@ impl Client {
     pub async fn remove_device(&self, id: &str) -> Result<()> {
         let path = format!("/api/devices/{id}");
         let shared = self.shared();
-        self.spawn(async move { shared.http().json::<Value>(Method::DELETE, &path, None::<&()>).await.map(drop) }).await
+        self.spawn(async move {
+            shared
+                .http()
+                .json::<Value>(Method::DELETE, &path, None::<&()>)
+                .await
+                .map(drop)
+        })
+        .await
     }
 
     /// Sync. This device's two switches; turning control off ends the sessions on it.
@@ -600,7 +860,10 @@ impl Client {
 
     /// Sync. This device's name as the person's other devices see it; says `hello` again.
     pub fn set_device_name(&self, name: &str) {
-        self.inner.shared.socket.update_device(|device| device.name = name.to_string());
+        self.inner
+            .shared
+            .socket
+            .update_device(|device| device.name = name.to_string());
     }
 
     /// Sync. The person stopped the agents (Stop, Esc twice): calls under way end, every run approved or waiting
@@ -617,7 +880,10 @@ impl Client {
 
     /// Sync. Sends the push registration with the next `hello` (now, when connected).
     pub fn set_push(&self, push: PushRegistration) {
-        self.inner.shared.socket.update_device(|device| device.push = push);
+        self.inner
+            .shared
+            .socket
+            .update_device(|device| device.push = push);
     }
 
     /// Sync. `false` disconnects the device socket until `true` (another process speaks for this device).
@@ -652,14 +918,32 @@ impl Client {
     pub async fn open_device(&self, id: &str, control: bool) -> Result<RemoteScreen> {
         let id = id.to_string();
         let shared = self.shared();
-        self.spawn(async move { shared.socket.open(&id, control).await }).await
+        self.spawn(async move { shared.socket.open(&id, control).await })
+            .await
     }
 
     /// Starts the live assistant on a device. Returns its id; its events arrive as [`Event::Assist`].
-    pub async fn assist_start(&self, device: &str, account: Option<&str>, model: Option<&str>, text: &str) -> Result<String> {
-        let (device, account, model, text) = (device.to_string(), account.map(str::to_string), model.map(str::to_string), text.to_string());
+    pub async fn assist_start(
+        &self,
+        device: &str,
+        account: Option<&str>,
+        model: Option<&str>,
+        text: &str,
+    ) -> Result<String> {
+        let (device, account, model, text) = (
+            device.to_string(),
+            account.map(str::to_string),
+            model.map(str::to_string),
+            text.to_string(),
+        );
         let shared = self.shared();
-        self.spawn(async move { shared.socket.assist_start(&device, account.as_deref(), model.as_deref(), &text).await }).await
+        self.spawn(async move {
+            shared
+                .socket
+                .assist_start(&device, account.as_deref(), model.as_deref(), &text)
+                .await
+        })
+        .await
     }
 
     /// Sync.
@@ -685,27 +969,51 @@ async fn fetch_history(shared: Arc<Shared>, id: String) {
 }
 
 async fn fetch_history_pages(shared: &Arc<Shared>, id: &str) -> Result<()> {
-    let complete_before = { let id = id.to_string(); shared.on_blocking(move |store| store.is_history_complete(&id)).await? };
+    let complete_before = {
+        let id = id.to_string();
+        shared
+            .on_blocking(move |store| store.is_history_complete(&id))
+            .await?
+    };
     let mut before: Option<String> = None;
     let mut grew = false;
     loop {
-        let anchor = before.as_ref().map(|b| format!("&before={b}")).unwrap_or_default();
-        let answer: Value = shared.http().get(&format!("/api/conversations/{id}/turns?limit={HISTORY_PAGE}{anchor}")).await?;
+        let anchor = before
+            .as_ref()
+            .map(|b| format!("&before={b}"))
+            .unwrap_or_default();
+        let answer: Value = shared
+            .http()
+            .get(&format!(
+                "/api/conversations/{id}/turns?limit={HISTORY_PAGE}{anchor}"
+            ))
+            .await?;
         let rows = array(&answer, "turns");
         let has_more = answer["hasMore"].as_bool().unwrap_or(false);
-        let first = rows.first().and_then(|t| t["id"].as_str()).map(str::to_string);
+        let first = rows
+            .first()
+            .and_then(|t| t["id"].as_str())
+            .map(str::to_string);
         let saved = rows.clone();
         let (new_rows, reached_stored) = shared
             .on_blocking(move |store| {
-                let known: Vec<bool> = saved.iter().map(|t| store.has_turn(t["id"].as_str().unwrap_or_default())).collect::<Result<_>>()?;
+                let known: Vec<bool> = saved
+                    .iter()
+                    .map(|t| store.has_turn(t["id"].as_str().unwrap_or_default()))
+                    .collect::<Result<_>>()?;
                 store.save_turns(&saved)?;
-                Ok((known.iter().filter(|k| !**k).count(), known.iter().any(|k| *k)))
+                Ok((
+                    known.iter().filter(|k| !**k).count(),
+                    known.iter().any(|k| *k),
+                ))
             })
             .await?;
         grew |= new_rows > 0;
         if !has_more {
             let id = id.to_string();
-            shared.on_blocking(move |store| store.mark_history_complete(&id)).await?;
+            shared
+                .on_blocking(move |store| store.mark_history_complete(&id))
+                .await?;
             break;
         }
         if (complete_before && reached_stored) || first.is_none() {
@@ -714,14 +1022,20 @@ async fn fetch_history_pages(shared: &Arc<Shared>, id: &str) -> Result<()> {
         before = first;
     }
     if grew {
-        shared.live.events.as_ref()(Event::Conversation { id: id.to_string(), change: ConversationChange::IndexGrew });
+        shared.live.events.as_ref()(Event::Conversation {
+            id: id.to_string(),
+            change: ConversationChange::IndexGrew,
+        });
     }
     Ok(())
 }
 
 /// Fetches a conversation's newest turns, keeps them, tells the app, and follows the running ones.
 async fn refresh_conversation(shared: Arc<Shared>, id: String) {
-    let answer = shared.http().get::<Value>(&format!("/api/conversations/{id}?limit={PAGE}")).await;
+    let answer = shared
+        .http()
+        .get::<Value>(&format!("/api/conversations/{id}?limit={PAGE}"))
+        .await;
     let answer = match answer {
         Ok(answer) => answer,
         Err(e) => return log::info!("conversation {id} could not be refreshed: {e}"),
@@ -740,8 +1054,18 @@ async fn refresh_conversation(shared: Arc<Shared>, id: String) {
     if let Err(e) = stored.await {
         log::warn!("conversation {id} could not be kept: {e}");
     }
-    let turns = shared.live.following.newest(turns_from_json(&rows, revision));
-    let page = TurnPage { turns, has_more: answer["hasMore"].as_bool().unwrap_or(false), revision };
+    let turns = shared
+        .live
+        .following
+        .newest(turns_from_json(&rows, revision));
+    let page = TurnPage {
+        turns,
+        has_more: answer["hasMore"].as_bool().unwrap_or(false),
+        revision,
+    };
     shared.follow_running(&page.turns);
-    shared.live.events.as_ref()(Event::Conversation { id, change: ConversationChange::Newest(page) });
+    shared.live.events.as_ref()(Event::Conversation {
+        id,
+        change: ConversationChange::Newest(page),
+    });
 }

@@ -34,7 +34,7 @@ use url::Url;
 
 use login::LoginError;
 use preferences::{DevicePreferences, Preferences};
-pub use session::Session;
+pub use session::{Session, SignInAttempt};
 use session::ClientId;
 use tray::TrayAction;
 
@@ -180,17 +180,17 @@ pub fn update_preferences(cx: &mut App, change: impl FnOnce(&mut Preferences)) {
         .detach();
 }
 
-/// Signs in to `server`. When Cloudflare Access stands in front of it, its login opens first and the sign-in is
-/// tried once more afterwards.
-pub fn sign_in(server: Url, username: String, password: String, cx: &mut App) -> Task<Result<(), LoginError>> {
-    let first = session::sign_in(server.clone(), username.clone(), password.clone(), on_event, cx);
+/// Signs in. When Cloudflare Access stands in front of the server, its login opens first and the sign-in is tried
+/// once more afterwards.
+pub fn sign_in(attempt: SignInAttempt, cx: &mut App) -> Task<Result<(), LoginError>> {
+    let first = session::sign_in(attempt.clone(), on_event, cx);
     cx.spawn(async move |cx: &mut AsyncApp| {
         let (client, login_url) = match first.await {
             Err(session::SignInFailure { client: Some(client), error: LoginError::NeedsAccessLogin(url) }) => (client, url),
             other => return other.map_err(|failure| failure.error),
         };
         cx.update(|cx| access::log_in(client, login_url, cx)).await.map_err(|e| LoginError::Refused(e.to_string()))?;
-        cx.update(|cx| session::sign_in(server, username, password, on_event, cx)).await.map_err(|failure| failure.error)
+        cx.update(|cx| session::sign_in(attempt, on_event, cx)).await.map_err(|failure| failure.error)
     })
 }
 
@@ -265,7 +265,13 @@ fn on_event(id: ClientId, event: Event, cx: &mut App) {
     crate::chat::on_event(&event, cx);
     match &event {
         Event::SignedOut => session::ended_by_server(cx),
-        Event::Connection(ConnectionState::Online) => session::refresh_meta(cx),
+        Event::Connection(ConnectionState::Online) => {
+            Session::set_cloudflare_challenge(None, cx);
+            session::refresh_meta(cx);
+        }
+        Event::Connection(ConnectionState::CloudflareChallenge { app_key_sent }) => {
+            Session::set_cloudflare_challenge(Some(*app_key_sent), cx)
+        }
         Event::Connection(ConnectionState::NeedsAccessLogin { url }) => access_login_needed(url.clone(), cx),
         Event::Notification(notification) => notifications::arrived(notification, cx),
         Event::Turn { turn, change: TurnChange::Finished(status), .. } => notifications::turn_finished(turn, status, cx),

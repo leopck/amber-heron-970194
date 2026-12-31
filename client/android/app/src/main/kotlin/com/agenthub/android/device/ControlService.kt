@@ -17,6 +17,7 @@ import com.agenthub.kit.control.DeviceStep
 import com.agenthub.kit.control.DisplayPoint
 import com.agenthub.kit.control.ForegroundApp
 import com.agenthub.kit.control.GlobalAction
+import com.agenthub.kit.control.HostingIndicator
 import com.agenthub.kit.control.HumanTouchGuard
 import com.agenthub.kit.control.NodeFacts
 import com.agenthub.kit.control.PixelRect
@@ -25,10 +26,23 @@ import com.agenthub.kit.control.Stroke
 import com.agenthub.kit.control.StrokeSegment
 import com.agenthub.kit.control.WindowKind
 import com.agenthub.kit.control.WindowKinds
+import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 class ControlUnavailableException(message: String) : Exception(message)
+
+/**
+ * The nodes of the windows on the screen, parents before children, and the app in front (unknown when its window
+ * was not read). `isComplete` is false when reading stopped early: at [ControlService.READ_NODES_MS], since an app
+ * that does not answer keeps each node request waiting up to 5 s, or at the node limit.
+ */
+class ScreenNodes(val facts: List<NodeFacts>, val isComplete: Boolean, val app: ForegroundApp)
 
 /**
  * The accessibility service through which the owner's other devices and agents use this phone: gestures, system
@@ -40,6 +54,12 @@ class ControlService : AccessibilityService() {
     val touchGuard = HumanTouchGuard()
     private lateinit var overlay: ControlOverlay
     private var heldStroke: GestureDescription.StrokeDescription? = null
+
+    /**
+     * Node requests run on these threads, not the caller's: Android waits up to 5 s for an app that does not answer
+     * one, and the caller stops waiting at its own deadline.
+     */
+    private val nodeReaders: ExecutorService = Executors.newCachedThreadPool { task -> Thread(task, "agenthub-nodes").apply { isDaemon = true } }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -53,6 +73,11 @@ class ControlService : AccessibilityService() {
         instance = null
         overlay.hide()
         return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        nodeReaders.shutdown()
+        super.onDestroy()
     }
 
     /** When the screen's content last changed, for waiting until it has settled after an action. */
@@ -79,7 +104,7 @@ class ControlService : AccessibilityService() {
 
     private val main by lazy { ContextCompat.getMainExecutor(this) }
 
-    fun updateOverlay() = main.execute { overlay.show(app().connection.hosting.value) }
+    fun updateOverlay(hosting: HostingIndicator) = main.execute { overlay.show(hosting) }
 
     // ------------------------------------------------------------ doing things (on a worker thread)
 
@@ -165,21 +190,86 @@ class ControlService : AccessibilityService() {
 
     // ------------------------------------------------------------ reading the screen
 
-    /** Every node of the interactive windows, parents before children, with the live nodes for acting on them. */
-    fun readNodes(): Pair<List<NodeFacts>, List<AccessibilityNodeInfo>> {
-        val facts = ArrayList<NodeFacts>()
-        val nodes = ArrayList<AccessibilityNodeInfo>()
-        val roots = windows.filter { it.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY }.mapNotNull { it.root }
-            .ifEmpty { listOfNotNull(rootInActiveWindow) }
-        for (root in roots) collect(root, -1, facts, nodes)
-        return facts to nodes
+    /**
+     * Every node of the interactive windows and the app in front, as far as they could be read within
+     * [READ_NODES_MS]; a request an app has not answered by then is left waiting on its own thread.
+     */
+    fun readNodes(): ScreenNodes {
+        val reading = NodeReading(SystemClock.uptimeMillis() + READ_NODES_MS)
+        awaitRead(nodeReaders.submit(Callable { reading.readAll() }), READ_NODES_MS)
+        return reading.snapshot()
     }
 
-    private fun collect(node: AccessibilityNodeInfo, parent: Int, facts: MutableList<NodeFacts>, nodes: MutableList<AccessibilityNodeInfo>) {
-        if (facts.size >= MAX_NODES) return
+    /** The app in front, for confirmations; unknown when its window does not answer within [FOREGROUND_MS]. */
+    fun foregroundApp(): ForegroundApp =
+        awaitRead(nodeReaders.submit(Callable { foregroundAppOf(rootInActiveWindow) }), FOREGROUND_MS) ?: UNKNOWN_APP
+
+    /** What `read` gave within `timeoutMs`, or null while it still waits for an app; its failure is rethrown here. */
+    private fun <T> awaitRead(read: Future<T>, timeoutMs: Long): T? = try {
+        read.get(timeoutMs, TimeUnit.MILLISECONDS)
+    } catch (_: TimeoutException) {
+        null
+    } catch (e: ExecutionException) {
+        throw e.cause ?: e
+    }
+
+    /**
+     * One reading of the screen's nodes on a node-reading thread. Its caller takes what it has at the deadline (a
+     * prefix of the nodes, parents still before children) while it may still wait for an app; it stops at its next
+     * node.
+     */
+    private inner class NodeReading(private val deadlineMs: Long) {
+        private val found = ArrayList<NodeFacts>()
+        private var app = UNKNOWN_APP
+        private var isComplete = false
+
+        fun readAll() {
+            val shown = windows.filter { it.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY }
+            if (shown.isEmpty()) {
+                val root = rootInActiveWindow
+                if (root == null || readWindow(root, isActive = true)) markComplete()
+                return
+            }
+            for (window in shown) {
+                if (isOver()) return
+                val root = window.root ?: continue
+                if (!readWindow(root, window.isActive)) return
+            }
+            markComplete()
+        }
+
+        fun snapshot(): ScreenNodes = synchronized(this) { ScreenNodes(found.toList(), isComplete, app) }
+
+        private fun markComplete() = synchronized(this) { isComplete = true }
+
+        /** Reads one window from its root; false when it stopped early. */
+        private fun readWindow(root: AccessibilityNodeInfo, isActive: Boolean): Boolean {
+            if (isActive) foregroundAppOf(root).let { front -> synchronized(this) { app = front } }
+            return collect(root, -1)
+        }
+
+        private fun isOver() = SystemClock.uptimeMillis() >= deadlineMs
+
+        /** Adds `node` and its descendants; false when it stopped early (time or node limit). */
+        private fun collect(node: AccessibilityNodeInfo, parent: Int): Boolean {
+            if (isOver()) return false
+            val facts = factsOf(node, parent)
+            val index = synchronized(this) {
+                if (found.size >= MAX_NODES) return false
+                found += facts
+                found.size - 1
+            }
+            for (i in 0 until node.childCount) {
+                val child = node.getChild(i) ?: continue
+                if (!collect(child, index)) return false
+            }
+            return true
+        }
+    }
+
+    private fun factsOf(node: AccessibilityNodeInfo, parent: Int): NodeFacts {
         val bounds = Rect().also(node::getBoundsInScreen)
-        val index = facts.size
-        facts += NodeFacts(
+        return NodeFacts(
             parent = parent,
             className = node.className?.toString().orEmpty(),
             // A password field's text is never read, not even into memory here.
@@ -198,8 +288,6 @@ class ControlService : AccessibilityService() {
             isFocused = node.isFocused,
             isPassword = node.isPassword,
         )
-        nodes += node
-        for (i in 0 until node.childCount) node.getChild(i)?.let { collect(it, index, facts, nodes) }
     }
 
     /** The windows on the screen and whose they are. */
@@ -224,12 +312,17 @@ class ControlService : AccessibilityService() {
     private fun settingsPackage(): String =
         packageManager.resolveActivity(Intent(android.provider.Settings.ACTION_SETTINGS), 0)?.activityInfo?.packageName ?: AOSP_SETTINGS
 
-    /** Whether a window's text names AgentHub, as its own pages in the system settings do. */
+    /**
+     * Whether a window's text names AgentHub, as its own pages in the system settings do. A page that cannot be read
+     * within [READ_NODES_MS] counts as naming it, so nothing is touched there blind.
+     */
     private fun namesThisApp(root: AccessibilityNodeInfo): Boolean {
         val label = applicationInfo.loadLabel(packageManager).toString()
+        val deadlineMs = SystemClock.uptimeMillis() + READ_NODES_MS
         val pending = ArrayDeque(listOf(root))
         var visited = 0
         while (pending.isNotEmpty() && visited++ < MAX_NODES) {
+            if (SystemClock.uptimeMillis() >= deadlineMs) return true
             val node = pending.removeFirst()
             val words = listOfNotNull(node.text, node.contentDescription).map { it.toString().trim() }
             if (words.any { it == label || it.contains(packageName) }) return true
@@ -238,9 +331,9 @@ class ControlService : AccessibilityService() {
         return false
     }
 
-    /** The app in front, for the agent and for confirmations. */
-    fun foregroundApp(): ForegroundApp {
-        val pkg = rootInActiveWindow?.packageName?.toString() ?: return ForegroundApp(null, null)
+    /** The app a window's root belongs to; asks the package manager only, not the app. */
+    private fun foregroundAppOf(root: AccessibilityNodeInfo?): ForegroundApp {
+        val pkg = root?.packageName?.toString() ?: return UNKNOWN_APP
         val name = try {
             packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
         } catch (_: android.content.pm.PackageManager.NameNotFoundException) {
@@ -269,6 +362,11 @@ class ControlService : AccessibilityService() {
         private const val GESTURE_TIMEOUT_S = 70L
         /** Enough for any real screen; a runaway tree is cut off. */
         private const val MAX_NODES = 4000
+        /** How long reading the screen may take; an agent's look and the checks before a press wait for it. */
+        const val READ_NODES_MS = 3_000L
+        /** How long the checks before a key wait for the app in front. */
+        private const val FOREGROUND_MS = 1_000L
+        private val UNKNOWN_APP = ForegroundApp(null, null)
         private const val DIALOG_POSITIVE_BUTTON = "android:id/button1"
         private const val AOSP_SETTINGS = "com.android.settings"
 

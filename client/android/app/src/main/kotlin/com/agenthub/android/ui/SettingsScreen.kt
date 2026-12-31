@@ -11,10 +11,12 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -28,13 +30,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.agenthub.android.app
 import com.agenthub.android.device.ControlService
 import com.agenthub.android.device.DeviceConnectionService
+import com.agenthub.kit.CloudflareCheck
 import com.agenthub.kit.CoreApi
 import com.agenthub.kit.CoreException
+import com.agenthub.kit.model.ConnectionState
 import com.agenthub.kit.control.Prompts
 import kotlinx.coroutines.launch
 
@@ -104,6 +111,9 @@ fun SettingsScreen(core: CoreApi, navigation: Navigation) {
             }
             HorizontalDivider()
 
+            AppKeySection(core)
+            HorizontalDivider()
+
             OutlinedButton(
                 onClick = {
                     scope.launch {
@@ -119,6 +129,52 @@ fun SettingsScreen(core: CoreApi, navigation: Navigation) {
                 modifier = Modifier.testTag("sign-out"),
             ) { Text("Sign out") }
         }
+    }
+}
+
+/**
+ * The server's app key, which lets the app through Cloudflare's browser check when the server's Cloudflare rule asks
+ * for it. Typed here, kept by the core; never shown again.
+ */
+@Composable
+private fun AppKeySection(core: CoreApi) {
+    val scope = rememberCoroutineScope()
+    val state by LocalContext.current.app.connection.state.collectAsStateWithLifecycle()
+    var kept by remember { mutableStateOf(core.hasAppKey()) }
+    var key by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    fun store(value: String?) {
+        scope.launch {
+            try {
+                core.setAppKey(value)
+                kept = value != null
+                key = ""
+                error = null
+            } catch (e: CoreException) {
+                error = e.message
+            }
+        }
+    }
+
+    Text("App key", style = MaterialTheme.typography.titleMedium)
+    Text(
+        if (kept) "Kept on this phone and sent only to your server." else "None. Only needed when Cloudflare's browser check stands in front of your server.",
+        modifier = Modifier.testTag("app-key-status"),
+    )
+    (state as? ConnectionState.CloudflareChallenge)?.let {
+        Text(CloudflareCheck.explanation(it.appKeySent), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+    }
+    OutlinedTextField(
+        key, { key = it }, Modifier.fillMaxWidth().testTag("settings-app-key"),
+        label = { Text(if (kept) "New app key" else "App key") }, singleLine = true,
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+    )
+    error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(onClick = { store(key.trim()) }, enabled = key.isNotBlank()) { Text("Save key") }
+        if (kept) OutlinedButton(onClick = { store(null) }) { Text("Forget key") }
     }
 }
 

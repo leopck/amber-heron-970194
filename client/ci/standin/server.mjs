@@ -6,7 +6,8 @@
 //   node client/ci/standin/server.mjs
 //
 // Environment: STANDIN_PORT (8787), STANDIN_HOST (127.0.0.1), STANDIN_USERNAME (person), STANDIN_PASSWORD
-// (standin-password), STANDIN_LONG_TURNS (300, turns of the "Long conversation").
+// (standin-password), STANDIN_LONG_TURNS (300, turns of the "Long conversation"), STANDIN_APP_KEY (none: when set,
+// the stand-in plays Cloudflare's browser check, see appKeyMissing).
 //
 // Prompts may carry directives: `chunks=N delay=MS` streams N numbered words ("w001 w002 …") one every MS ms;
 // `question` ends the answer with a question card and sends a notification; `fail` ends it with an error.
@@ -53,6 +54,14 @@ class HttpError extends Error {
 
 const cookieOf = (req) => (req.headers.cookie || '').split(/;\s*/).map((c) => c.split('=')).find(([k]) => k === COOKIE)?.[1];
 const signedIn = (req) => store.sessions.has(cookieOf(req));
+// Cloudflare's browser check stops apps with a 403 and `cf-mitigated: challenge`; a rule on the server's zone lets a
+// request through when it carries the app key. Checked before anything else, for HTTP and the WebSocket upgrade.
+const APP_KEY = process.env.STANDIN_APP_KEY || '';
+const APP_KEY_HEADER = 'x-agenthub-app-key';
+const CHALLENGE_PAGE = '<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>Checking your browser</body></html>';
+const appKeyMissing = (req) => APP_KEY !== '' && req.headers[APP_KEY_HEADER] !== APP_KEY;
+const challengeHead = (length) => ({ 'Content-Type': 'text/html; charset=utf-8', 'cf-mitigated': 'challenge', 'Content-Length': length });
+
 const isLoopback = (req) => ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
 
 function json(res, status, body, headers = {}) {
@@ -375,6 +384,10 @@ async function handle(req, res) {
 }
 
 const server = http.createServer((req, res) => {
+  if (appKeyMissing(req)) {
+    res.writeHead(403, challengeHead(Buffer.byteLength(CHALLENGE_PAGE)));
+    return res.end(CHALLENGE_PAGE);
+  }
   handle(req, res).catch((e) => {
     if (res.headersSent) return res.destroy();
     json(res, e.status || 500, { error: e.message });
@@ -382,6 +395,11 @@ const server = http.createServer((req, res) => {
 });
 
 server.on('upgrade', (req, socket) => {
+  if (appKeyMissing(req)) {
+    const head = challengeHead(Buffer.byteLength(CHALLENGE_PAGE));
+    const lines = Object.entries(head).map(([k, v]) => `${k}: ${v}\r\n`).join('');
+    return socket.end(`HTTP/1.1 403 Forbidden\r\n${lines}Connection: close\r\n\r\n${CHALLENGE_PAGE}`);
+  }
   const url = new URL(req.url, 'http://standin');
   if (url.pathname !== '/device/ws' || req.headers.upgrade?.toLowerCase() !== 'websocket') return refuseUpgrade(socket, 404, 'Not Found');
   if (!signedIn(req)) return refuseUpgrade(socket, 401, 'Unauthorized');

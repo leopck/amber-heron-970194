@@ -273,6 +273,12 @@ fn connection_line(connection: &ConnectionState) -> Option<String> {
         // The page shows its own notice instead of the list.
         ConnectionState::Unavailable { .. } => None,
         ConnectionState::NeedsAccessLogin { .. } => Some("The server wants a Cloudflare Access login first.".into()),
+        ConnectionState::CloudflareChallenge { app_key_sent: false } => {
+            Some("Cloudflare's browser check stops this app; set the app key in Settings.".into())
+        }
+        ConnectionState::CloudflareChallenge { app_key_sent: true } => {
+            Some("Cloudflare's browser check stops this app although the app key was sent; check the app key in Settings.".into())
+        }
         ConnectionState::Replaced => Some("Another AgentHub on this computer took over this device.".into()),
         ConnectionState::Refused { reason } => Some(format!("The server refused this computer: {reason}")),
         ConnectionState::Disabled => Some("Not connected.".into()),

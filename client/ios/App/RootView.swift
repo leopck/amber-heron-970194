@@ -140,7 +140,7 @@ private struct HouseScreen: View {
     private func open() -> Result<(url: URL, cookies: [HTTPCookie]), Error>? {
         guard let client = hub.client else { return nil }
         return Result {
-            guard let url = URL(string: try client.houseUrl()) else { throw CoreError.Failed(message: "The House has no address.") }
+            guard let url = URL(string: try client.houseUrl()) else { throw CoreError.Failed(reason: "The House has no address.") }
             return (url, client.webCookies().compactMap(HTTPCookie.init))
         }
     }

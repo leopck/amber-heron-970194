@@ -148,6 +148,9 @@ fun ConnectionLine() {
         ConnectionState.Connecting -> "Connecting…"
         is ConnectionState.Offline -> "Offline: ${s.reason}. Trying again."
         is ConnectionState.NeedsAccessLogin -> "The server needs a Cloudflare Access login."
+        is ConnectionState.CloudflareChallenge ->
+            if (s.appKeySent) "Cloudflare does not accept the app key; check it in Settings."
+            else "Cloudflare's browser check stops this app. Enter the server's app key in Settings."
         ConnectionState.Replaced -> "This phone's connection was taken over by another one."
         is ConnectionState.Refused -> "The server refused this phone: ${s.reason}"
         is ConnectionState.Unavailable -> "Chat works. Your devices and live notifications need a newer AgentHub server."

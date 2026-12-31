@@ -3,18 +3,16 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use agenthub_core::host::{
-    Action, Call, CallAnswer, CancelToken, Mark, MouseButton, ScreenAnswer, ScreenSize,
-};
+use agenthub_core::host::{Action, Call, CallAnswer, CancelToken, Mark, ScreenAnswer, ScreenSize};
 use agenthub_core::screen::{DEFAULT_QUALITY, encode_picture};
 
 use crate::elements::{ElementTable, MAX_ELEMENTS};
 use crate::error::{DeviceError, Result};
 use crate::feed::{ScreenFeed, SettleRule, Settled};
 use crate::gate::InputGate;
-use crate::geometry::{Display, OsPoint, PxRect};
+use crate::geometry::{Display, PxRect};
+use crate::held::Held;
 use crate::interrupt::Interrupt;
-use crate::keys::KeyCode;
 use crate::overlay::{ConfirmReply, Overlay, Question};
 use crate::person::Guard;
 use crate::person::PersonMonitor;
@@ -400,52 +398,5 @@ impl Calls {
         } else {
             Err(DeviceError::PermissionMissing(permission))
         }
-    }
-}
-
-/// Keys and buttons that were pressed and not yet released.
-#[derive(Default)]
-struct Held {
-    keys: Vec<KeyCode>,
-    buttons: Vec<(MouseButton, OsPoint)>,
-}
-
-impl Held {
-    fn note(&mut self, input: &OsInput) {
-        match *input {
-            OsInput::Key { key, down: true } => self.keys.push(key),
-            OsInput::Key { key, down: false } => self.keys.retain(|&k| k != key),
-            OsInput::Button {
-                at,
-                button,
-                down: true,
-                ..
-            } => self.buttons.push((button, at)),
-            OsInput::Button {
-                button,
-                down: false,
-                ..
-            } => self.buttons.retain(|&(b, _)| b != button),
-            OsInput::Move(_) | OsInput::Wheel { .. } | OsInput::Text(_) => {}
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.keys.is_empty() && self.buttons.is_empty()
-    }
-
-    fn releases(&self) -> Vec<OsInput> {
-        let buttons = self.buttons.iter().map(|&(button, at)| OsInput::Button {
-            at,
-            button,
-            down: false,
-            clicks: 1,
-        });
-        let keys = self
-            .keys
-            .iter()
-            .rev()
-            .map(|&key| OsInput::Key { key, down: false });
-        buttons.chain(keys).collect()
     }
 }

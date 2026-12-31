@@ -2492,12 +2492,132 @@ fn a_capture_failing_without_its_permission_ends_viewing_without_trying_again() 
     setup
         .platform
         .end_stream(StreamEnd::Failed("not allowed".into()));
-    // Three tries half a second apart, then the viewers are told.
-    thread::sleep(Duration::from_millis(2600));
-    assert_eq!(setup.overlay.viewers_lost.load(Ordering::SeqCst), 1);
+    wait_until("the viewers were told", || {
+        setup.overlay.viewers_lost.load(Ordering::SeqCst) == 1
+    });
+    // Longer than the pause between two starts for a viewer.
+    thread::sleep(Duration::from_millis(600));
     assert_eq!(
         setup.platform.lock().start_attempts,
         1,
         "never started again"
+    );
+}
+
+// ---------------------------------------------------------------- viewer input aimed at a picture that is gone
+
+#[test]
+fn input_aimed_at_the_old_display_is_dropped_and_what_it_held_is_released() {
+    use agenthub_core::host::InputEvent;
+    let setup = viewing(Answer::Allow);
+    let (x, y, button) = (20, 10, MouseButton::Left);
+    setup
+        .host
+        .input(&[
+            InputEvent::Key {
+                code: "ShiftLeft".into(),
+                down: true,
+            },
+            InputEvent::Down { x, y, button },
+        ])
+        .unwrap();
+    let before = setup.platform.injected().len();
+    *setup.platform.display.lock().unwrap() = other_display();
+    let aimed_at_old = [
+        InputEvent::Move { x: 30, y: 10 },
+        InputEvent::Up {
+            x: 30,
+            y: 10,
+            button,
+        },
+        InputEvent::Key {
+            code: "ShiftLeft".into(),
+            down: false,
+        },
+    ];
+    assert!(setup.host.input(&aimed_at_old).is_err());
+    let pressed_at = OsPoint { x: 10.0, y: 5.0 };
+    assert_eq!(
+        setup.platform.injected()[before..],
+        [
+            OsInput::Button {
+                at: pressed_at,
+                button,
+                down: false,
+                clicks: 1
+            },
+            OsInput::Key {
+                key: KeyCode::ShiftLeft,
+                down: false
+            },
+        ],
+        "only the releases, where the button was pressed; nothing of the dropped batch"
+    );
+}
+
+#[test]
+fn input_while_a_lost_capture_restarts_is_dropped_not_replayed() {
+    use agenthub_core::host::InputEvent;
+    let setup = viewing(Answer::Allow);
+    setup.platform.lock().failing_starts = 2;
+    setup
+        .platform
+        .end_stream(StreamEnd::Failed("the display went away".into()));
+    wait_until("the restart failed", || {
+        setup.platform.lock().start_attempts == 2
+    });
+    assert!(
+        setup
+            .host
+            .input(&[InputEvent::Move { x: 5, y: 5 }])
+            .is_err()
+    );
+    wait_until("the capture is back", || setup.platform.is_capturing());
+    thread::sleep(Duration::from_millis(100));
+    assert!(
+        setup.platform.injected().is_empty(),
+        "the dropped move is not replayed"
+    );
+}
+
+#[test]
+fn a_viewer_who_leaves_holding_a_key_has_it_released() {
+    use agenthub_core::host::InputEvent;
+    let setup = viewing(Answer::Allow);
+    setup
+        .host
+        .input(&[InputEvent::Key {
+            code: "KeyA".into(),
+            down: true,
+        }])
+        .unwrap();
+    setup.host.stop_capture();
+    assert_eq!(
+        setup.platform.injected().last(),
+        Some(&OsInput::Key {
+            key: KeyCode::KeyA,
+            down: false
+        })
+    );
+}
+
+#[test]
+fn a_failed_capture_used_only_by_an_agent_is_not_started_without_permission() {
+    let setup = setup(Answer::Allow);
+    setup.look();
+    setup.platform.permissions.lock().unwrap().screen_capture = false;
+    setup
+        .platform
+        .end_stream(StreamEnd::Failed("not allowed".into()));
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        setup.platform.lock().start_attempts,
+        1,
+        "never started again"
+    );
+    assert_eq!(
+        setup.overlay.viewers_lost.load(Ordering::SeqCst),
+        0,
+        "no viewer to tell"
     );
 }
