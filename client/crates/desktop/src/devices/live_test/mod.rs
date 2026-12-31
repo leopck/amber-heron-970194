@@ -14,6 +14,7 @@ mod os;
 use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -28,7 +29,7 @@ use gpui::{
 
 use super::hosting::question::{ARM_DELAY, Answer};
 use super::hosting::windows::{self as overlay_windows, WindowNumbers};
-use super::hosting::{DesktopOverlay, OverlayState, QuestionButtons};
+use super::hosting::{self, DesktopOverlay, OverlayState, QuestionButtons};
 use super::state::{DevicesState, HostState};
 use super::{DeviceSettings, assistant};
 use crate::theme::Mode;
@@ -235,7 +236,7 @@ impl Desk {
         // Shown again, so the frames are surely on the screen while the capture starts (a `show` ends after 6 s).
         self.overlay.update(cx, |overlay, cx| overlay.show("Overlay live test".into(), vec![mark], cx));
         cx.background_executor().timer(SETTLE).await;
-        checks.push(self.not_captured(cx, "the frames of show are not in the captured picture", &[edge]).await);
+        checks.push(self.not_captured(cx, "the frames of show are not in the captured picture", "overlay-capture-frames", &[edge]).await);
         checks
     }
 
@@ -267,7 +268,8 @@ impl Desk {
         ));
         checks.push(self.keyboard_stays(cx, "clicking the question and the indicator leaves the keyboard with the window in front"));
         let points = [places.question_middle, places.indicator_middle];
-        checks.push(self.not_captured(cx, "the question and the indicator are not in the captured picture", &points).await);
+        let name = "the question and the indicator are not in the captured picture";
+        checks.push(self.not_captured(cx, name, "overlay-capture-question", &points).await);
         checks.push(Check::new("clicks beside the buttons leave the question open", answer.given().is_none(), || {
             format!("the question got {:?}", answer.given())
         }));
@@ -427,17 +429,21 @@ impl Desk {
         })
     }
 
-    async fn not_captured(&self, cx: &mut AsyncApp, name: &'static str, points: &[Point<Pixels>]) -> Check {
-        let colors = self.captured_colors(cx, &[&[self.places.control], points].concat()).await;
-        let outcome = colors.and_then(|colors| match colors.iter().all(|&color| near(color, TARGET_COLOR)) {
-            true => Ok(()),
-            false => Err(format!("the capture shows {colors:06x?} where the test window is {TARGET_COLOR:06x}")),
+    /// Checks that the capture shows the test window at `points`; when it does not, saves the picture as `file`.
+    async fn not_captured(&self, cx: &mut AsyncApp, name: &'static str, file: &str, points: &[Point<Pixels>]) -> Check {
+        let captured = self.captured_colors(cx, &[&[self.places.control], points].concat()).await;
+        let outcome = captured.and_then(|(colors, picture)| {
+            if colors.iter().all(|&color| near(color, TARGET_COLOR)) {
+                return Ok(());
+            }
+            let saved = save_for_ci(&picture, file).map_or_else(|e| format!("; the picture was not saved: {e}"), |path| format!("; picture: {path}"));
+            Err(format!("the capture shows {colors:06x?} at {points:?} where the test window is {TARGET_COLOR:06x}{saved}"))
         });
         Check { name, outcome }
     }
 
     /// The colours this computer's capture sends at `points`, from its first picture.
-    async fn captured_colors(&self, cx: &mut AsyncApp, points: &[Point<Pixels>]) -> Result<Vec<u32>, String> {
+    async fn captured_colors(&self, cx: &mut AsyncApp, points: &[Point<Pixels>]) -> Result<(Vec<u32>, Picture), String> {
         let display = self.places.display;
         let shares: Vec<(f32, f32)> = points
             .iter()
@@ -449,8 +455,12 @@ impl Desk {
             })
             .collect();
         let (sender, received) = async_channel::unbounded();
+        let kept = AtomicBool::new(false);
         let sink = FrameSink::from_fn(move |frame| {
-            let _ = sender.try_send(shares.iter().map(|&(x, y)| pixel(frame, x, y)).collect::<Vec<u32>>());
+            let colors: Vec<u32> = shares.iter().map(|&(x, y)| pixel(frame, x, y)).collect();
+            // Only the first picture that shows the test window is kept: it is the one the check reads.
+            let picture = (near(colors[0], TARGET_COLOR) && !kept.swap(true, Ordering::SeqCst)).then(|| Picture::of(frame));
+            let _ = sender.try_send((colors, picture));
         });
         self.host.start_capture(sink).map_err(|e| format!("the capture did not start: {e}"))?;
         let colors = first_picture_with_target(&received, cx).await;
@@ -526,14 +536,17 @@ impl Answer for RecordedAnswer {
 
 /// The colours at the asked points of the first picture whose first point (the control point) shows the test window:
 /// the first pictures of a capture may still show the screen from before it.
-async fn first_picture_with_target(pictures: &async_channel::Receiver<Vec<u32>>, cx: &mut AsyncApp) -> Result<Vec<u32>, String> {
+async fn first_picture_with_target(
+    pictures: &async_channel::Receiver<(Vec<u32>, Option<Picture>)>,
+    cx: &mut AsyncApp,
+) -> Result<(Vec<u32>, Picture), String> {
     let deadline = Instant::now() + CAPTURE_WAIT;
     let mut control = None;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         match pictures.recv().with_timeout(left, cx.background_executor()).await {
-            Ok(Ok(colors)) if near(colors[0], TARGET_COLOR) => return Ok(colors[1..].to_vec()),
-            Ok(Ok(colors)) => control = Some(colors[0]),
+            Ok(Ok((colors, Some(picture)))) => return Ok((colors[1..].to_vec(), picture)),
+            Ok(Ok((colors, None))) => control = Some(colors[0]),
             Ok(Err(_)) | Err(_) => break,
         }
     }
@@ -565,12 +578,66 @@ fn open_overlay(data_dir: &std::path::Path, cx: &mut App) -> Result<OverlayUnder
     };
     let closed_port = CLOSED_PORT.parse().map_err(|e| format!("{e}"))?;
     let client = Client::new(ClientConfig::new(closed_port, data_dir.to_path_buf(), device), |_| {}).map_err(|e| e.to_string())?;
-    // Nobody reads the requests: the checks drive the overlay's state themselves.
-    let (desktop_overlay, _requests) = DesktopOverlay::new(client.agent_stopper(), numbers);
+    let (desktop_overlay, requests) = DesktopOverlay::new(client.agent_stopper(), numbers);
     let host = Arc::new(DesktopHost::new(Arc::new(desktop_overlay)).map_err(|e| format!("this computer's host did not start: {e}"))?);
     let settings = DeviceSettings { id: THIS_ID.into(), name: "Overlay live test".into(), allow_control: true, allow_agents: true };
     let devices = cx.new(|cx| DevicesState::new(client, settings, Rc::new(|_, _| {}), HostState::Ready(host.clone()), overlay.clone(), cx));
+    // As in the app: what the device crate tells the overlay (Esc twice) reaches it through the devices state.
+    hosting::forward_requests(requests, devices.downgrade(), cx);
     Ok(OverlayUnderTest { overlay, devices, host })
+}
+
+/// A captured picture, kept for the job's artifacts when a check fails.
+struct Picture {
+    width: u32,
+    height: u32,
+    /// BGRA rows, packed.
+    bgra: Vec<u8>,
+}
+
+impl Picture {
+    fn of(frame: &agenthub_core::screen::Frame<'_>) -> Self {
+        let row = frame.width as usize * 4;
+        let bgra = (0..frame.height as usize).flat_map(|y| &frame.bgra[y * frame.stride..y * frame.stride + row]).copied().collect();
+        Self { width: frame.width, height: frame.height, bgra }
+    }
+
+    /// An uncompressed 24-bit BMP, which needs no image encoder.
+    fn bmp(&self) -> Vec<u8> {
+        let (width, height) = (self.width as usize, self.height as usize);
+        let row = (width * 3).next_multiple_of(4);
+        let size = BMP_HEADER + row * height;
+        let mut file = Vec::with_capacity(size);
+        file.extend_from_slice(b"BM");
+        file.extend_from_slice(&(size as u32).to_le_bytes());
+        file.extend_from_slice(&[0; 4]);
+        file.extend_from_slice(&(BMP_HEADER as u32).to_le_bytes());
+        file.extend_from_slice(&40u32.to_le_bytes());
+        file.extend_from_slice(&(self.width as i32).to_le_bytes());
+        // Negative: the rows run from the top.
+        file.extend_from_slice(&(-(self.height as i32)).to_le_bytes());
+        file.extend_from_slice(&1u16.to_le_bytes());
+        file.extend_from_slice(&24u16.to_le_bytes());
+        file.extend_from_slice(&[0; 24]);
+        for pixels in self.bgra.chunks_exact(width * 4) {
+            let start = file.len();
+            file.extend(pixels.as_chunks::<4>().0.iter().flat_map(|&[blue, green, red, _]| [blue, green, red]));
+            file.resize(start + row, 0);
+        }
+        file
+    }
+}
+
+/// The BMP file header and the BITMAPINFOHEADER.
+const BMP_HEADER: usize = 54;
+
+/// Saves `picture` where the CI job uploads its pictures (`$RUNNER_TEMP/pictures`).
+fn save_for_ci(picture: &Picture, file: &str) -> Result<String, String> {
+    let dir = std::env::var_os("RUNNER_TEMP").map(|temp| PathBuf::from(temp).join("pictures")).ok_or("not on a CI runner")?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("{file}.bmp"));
+    std::fs::write(&path, picture.bmp()).map_err(|e| e.to_string())?;
+    Ok(path.display().to_string())
 }
 
 /// The colour (0xRRGGBB) at a share of the frame's width and height.

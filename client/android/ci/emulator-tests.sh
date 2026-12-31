@@ -68,8 +68,28 @@ install "$apks/agenthub-e2e.apk"
 # On this throwaway emulator the test turns AgentHub control on directly; on a phone the person does it in Settings.
 adb shell settings put secure enabled_accessibility_services "$APP/$APP.device.ControlService"
 adb shell settings put secure accessibility_enabled 1
-# The whole run once in the light theme and once in the dark one, each with its own screenshots.
+E2E_RUNNER="$APP.test/androidx.test.runner.AndroidJUnitRunner"
 shots="/sdcard/Android/data/$APP/files/screenshots"
+
+# The end-to-end tests in their order (EndToEndTest's names sort in it), listed without running them.
+e2e_tests() {
+  adb shell am instrument -w -r -e log true -e server "$SERVER" "$E2E_RUNNER" | tr -d '\r' |
+    awk -F= '/^INSTRUMENTATION_STATUS: class=/ { class = $2 } /^INSTRUMENTATION_STATUS: test=/ { print class "#" $2 }' | uniq
+}
+
+# Copies the screenshots taken so far, so a crash later in the run still leaves them.
+pull_screenshots() {
+  local dest=$1
+  mkdir -p "$dest"
+  for name in $(adb shell ls "$shots" 2>/dev/null | tr -d '\r'); do
+    [[ -f "$dest/$name" ]] || adb pull "$shots/$name" "$dest/$name" >/dev/null
+  done
+}
+
+# The whole run once in the light theme and once in the dark one, each test on its own so that its screenshots are
+# collected as soon as it ends.
+mapfile -t tests < <(e2e_tests)
+[[ ${#tests[@]} -gt 0 ]] || { echo "No end-to-end tests found" >&2; exit 1; }
 for theme in light dark; do
   night=no
   [[ $theme == dark ]] && night=yes
@@ -77,8 +97,10 @@ for theme in light dark; do
   adb shell cmd uimode night "$night"
   adb shell rm -rf "$shots"
   adb logcat -c
-  instrument "e2e-$theme" -e server "$SERVER" "${ACCOUNT[@]}" "$APP.test/androidx.test.runner.AndroidJUnitRunner" || status=1
-  adb pull "$shots" "$out/screenshots-$theme" || status=1
+  for test in "${tests[@]}"; do
+    instrument "e2e-$theme-${test#*#}" -e class "$test" -e server "$SERVER" "${ACCOUNT[@]}" "$E2E_RUNNER" || status=1
+    pull_screenshots "$out/screenshots-$theme" || status=1
+  done
   adb logcat -d >"$out/logcat-e2e-$theme.txt"
 done
 adb shell cmd uimode night no
