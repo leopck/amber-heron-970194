@@ -75,15 +75,16 @@ impl InputGate {
     }
 }
 
-/// Whether the modifiers held are those of a combination, left and right counting alike.
+/// Whether the modifiers held include all of a combination's, left and right counting alike. Extra modifiers do not
+/// make a reserved shortcut safe (AltGr arrives as Ctrl+Alt on Windows), so they count as a match too.
 fn same_modifiers(combo: &[KeyCode], held: &[KeyCode]) -> bool {
-    let family = |keys: &[KeyCode]| {
-        let mut families: Vec<u8> = keys.iter().filter_map(|&k| modifier_family(k)).collect();
-        families.sort_unstable();
-        families.dedup();
-        families
+    let families = |keys: &[KeyCode]| {
+        keys.iter()
+            .filter_map(|&k| modifier_family(k))
+            .collect::<Vec<u8>>()
     };
-    family(combo) == family(held)
+    let held = families(held);
+    !combo.is_empty() && families(combo).iter().all(|family| held.contains(family))
 }
 
 fn modifier_family(key: KeyCode) -> Option<u8> {

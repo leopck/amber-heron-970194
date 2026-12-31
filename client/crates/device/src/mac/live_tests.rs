@@ -29,7 +29,7 @@ use objc2_core_graphics::{
 };
 use serde_json::Value;
 
-use super::capture::{FrameCounts, MacCapture};
+use super::capture::{FrameCounts, MacCapture, StreamSettings};
 use super::display::main_display;
 use super::elements::{element_at, focus, foreground, system_wide_focus};
 use super::input::Injector;
@@ -232,10 +232,21 @@ struct Arrival {
 /// The probe pixel and the changed rectangles of one arrival.
 type ProbeTrace = (Option<[u8; 4]>, Option<Vec<Rect>>);
 
+/// What the recorder keeps of ScreenCaptureKit's buffers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Holding {
+    /// The newest frame, as the product's `ScreenFeed` does.
+    #[default]
+    Newest,
+    /// Nothing: every buffer goes back to ScreenCaptureKit as soon as its probe pixel was read.
+    Nothing,
+}
+
 #[derive(Default)]
 struct Recorder {
     arrivals: Mutex<Vec<Arrival>>,
     arrived: Condvar,
+    holding: Holding,
     newest: Mutex<Option<Arc<dyn CapturedFrame>>>,
     /// A pixel (x, y) whose colour every arrival records.
     probe: Mutex<Option<(u32, u32)>>,
@@ -248,15 +259,7 @@ impl FrameReceiver for Recorder {
             .probe
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .map(|(x, y)| {
-                let at = y as usize * view.stride + x as usize * 4;
-                [
-                    view.bgra[at],
-                    view.bgra[at + 1],
-                    view.bgra[at + 2],
-                    view.bgra[at + 3],
-                ]
-            });
+            .map(|(x, y)| pixel(&*frame, x, y));
         let arrival = Arrival {
             at: Instant::now(),
             displayed: frame.displayed_at(),
@@ -265,7 +268,9 @@ impl FrameReceiver for Recorder {
             height: view.height,
             probe,
         };
-        *self.newest.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&frame));
+        if self.holding == Holding::Newest {
+            *self.newest.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&frame));
+        }
         self.arrivals
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -274,7 +279,26 @@ impl FrameReceiver for Recorder {
     }
 }
 
+/// The BGRA pixel at (x, y).
+fn pixel(frame: &dyn CapturedFrame, x: u32, y: u32) -> [u8; 4] {
+    let view = frame.frame();
+    let at = y as usize * view.stride + x as usize * 4;
+    [
+        view.bgra[at],
+        view.bgra[at + 1],
+        view.bgra[at + 2],
+        view.bgra[at + 3],
+    ]
+}
+
 impl Recorder {
+    fn holding(holding: Holding) -> Self {
+        Self {
+            holding,
+            ..Self::default()
+        }
+    }
+
     fn count(&self) -> usize {
         self.arrivals
             .lock()
@@ -284,7 +308,17 @@ impl Recorder {
 
     /// The first frame after the first `skip` ones that `matches`.
     fn wait_for(&self, skip: usize, matches: impl Fn(&Arrival) -> bool) -> Option<Arrival> {
-        let deadline = Instant::now() + WAIT;
+        self.wait_for_within(skip, WAIT, matches)
+    }
+
+    /// As [`Recorder::wait_for`], waiting at most `within`.
+    fn wait_for_within(
+        &self,
+        skip: usize,
+        within: Duration,
+        matches: impl Fn(&Arrival) -> bool,
+    ) -> Option<Arrival> {
+        let deadline = Instant::now() + within;
         let mut arrivals = self.arrivals.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(found) = arrivals.iter().skip(skip).find(|a| matches(a)) {
@@ -592,13 +626,12 @@ fn processor_time_while_an_animation_plays_with_and_without_a_frame_limit() {
     const SECONDS: u64 = 5;
     for limit in [None, Some(60)] {
         let recorder = Arc::new(Recorder::default());
-        let capture = match limit {
-            None => MacCapture::start(&display, &[], Arc::clone(&recorder) as _),
-            Some(per_second) => {
-                MacCapture::start_limited(&display, &[], Arc::clone(&recorder) as _, per_second)
-            }
-        }
-        .expect("the capture starts");
+        let settings = StreamSettings {
+            frame_limit: limit,
+            ..StreamSettings::STANDARD
+        };
+        let capture = MacCapture::start_with(&display, &[], Arc::clone(&recorder) as _, settings)
+            .expect("the capture starts");
         recorder.wait_for(0, |_| true).expect("a first frame");
         window.command("animate");
         window.next("animating");
@@ -1051,8 +1084,9 @@ fn time_from_injected_click_to_changed_frame() {
             Some(arrival) => latencies.push(arrival.at - clicked_at),
             None => misses.push(format!(
                 "round {round}: the window reported {down} but no frame changed the pad's colour {colour:?}; frames since \
-                 the click: {:?}",
-                recorder.probes_since(before)
+                 the click: {:?}; macOS's own screenshot of that pixel (BGR): {:?}",
+                recorder.probes_since(before),
+                screenshot_pixel(pad.x + 10.0, pad.y + 10.0)
             )),
         }
     }
@@ -1080,9 +1114,9 @@ fn a_panel_can_have_the_keyboard_while_another_app_is_in_front() {
     thread::sleep(Duration::from_secs(1));
     window.command("panel");
     let panel = window.next("panel");
-    let frontmost = objc2_app_kit::NSWorkspace::sharedWorkspace()
-        .frontmostApplication()
-        .map(|app| app.processIdentifier());
+    // Asked through the window list rather than NSWorkspace: a test process runs no main run loop, so NSWorkspace
+    // would keep this answer for every later test.
+    let frontmost = frontmost_window_owner();
     report(format!(
         "non-activating panel: {panel}; frontmost app's process {frontmost:?}, the panel's {window_pid}"
     ));
@@ -1104,6 +1138,49 @@ fn a_panel_can_have_the_keyboard_while_another_app_is_in_front() {
         "text injected while another app was frontmost reached the panel: {typed}"
     ));
     assert_eq!(typed["value"], "hi");
+}
+
+/// The owner of the frontmost ordinary window (layer 0).
+fn frontmost_window_owner() -> Option<i32> {
+    use objc2_core_graphics::{
+        CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowLayer, kCGWindowOwnerPID,
+    };
+    let option =
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    let windows = CGWindowListCopyWindowInfo(option, 0)?;
+    (0..windows.count()).find_map(|i| {
+        // SAFETY: the window list holds one CFDictionary per window, keyed by CFStrings.
+        unsafe {
+            let window = windows
+                .value_at_index(i)
+                .cast::<objc2_core_foundation::CFDictionary>()
+                .as_ref()?;
+            let number = |key: &objc2_core_foundation::CFString| {
+                window
+                    .value((key as *const objc2_core_foundation::CFString).cast())
+                    .cast::<objc2_core_foundation::CFNumber>()
+                    .as_ref()?
+                    .as_i64()
+            };
+            (number(kCGWindowLayer)? == 0)
+                .then(|| number(kCGWindowOwnerPID).map(|pid| pid as i32))
+                .flatten()
+        }
+    })
+}
+
+/// One pixel as macOS's own screenshot tool sees it, to tell a capture problem from a window that did not draw.
+fn screenshot_pixel(x: f64, y: f64) -> Option<[u8; 3]> {
+    let file = std::env::temp_dir().join(format!("agenthub-probe-{}.bmp", std::process::id()));
+    let region = format!("{},{},1,1", x.round(), y.round());
+    let made = Command::new("screencapture")
+        .args(["-x", "-t", "bmp", "-R", &region])
+        .arg(&file)
+        .status()
+        .ok()?;
+    let bmp = std::fs::read(&file).ok().filter(|_| made.success())?;
+    let start = u32::from_le_bytes(bmp.get(10..14)?.try_into().ok()?) as usize;
+    bmp.get(start..start + 3).map(|p| [p[0], p[1], p[2]])
 }
 
 // ---------------------------------------------------------------- watching the person

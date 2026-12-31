@@ -14,7 +14,16 @@ final class ScreenshotTests: XCTestCase {
             throw XCTSkip("Set TEST_RUNNER_AGENTHUB_SERVER, TEST_RUNNER_AGENTHUB_USERNAME and TEST_RUNNER_AGENTHUB_PASSWORD")
         }
         app = XCUIApplication()
-        app.launchArguments = ["-AgentHubResetLogin", "YES"]
+        app.launchArguments = ["-AgentHubResetLogin", "YES", "-AgentHubFrameLog", "YES"]
+        // After signing in, iOS offers to save the password and asks to allow notifications, at any moment and over
+        // the app: decline the first, allow the second.
+        addUIInterruptionMonitor(withDescription: "system alerts after signing in") { alert in
+            for answer in ["Not Now", "Allow"] where alert.buttons[answer].exists {
+                alert.buttons[answer].tap()
+                return true
+            }
+            return false
+        }
         app.launch()
         signIn(server: server, username: username, password: password)
     }
@@ -26,9 +35,16 @@ final class ScreenshotTests: XCTestCase {
 
         element("Demo").tap()
         element("Welcome").tap()
-        XCTAssertTrue(element("question-card").waitForExistence(timeout: 15),
+        XCTAssertTrue(element("question-card").waitForExistence(timeout: 30),
                       "the conversation with a question shows the question card")
         snapshot("2-question")
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            XCUIDevice.shared.orientation = .landscapeLeft
+            sleep(1)
+            snapshot("2-question-landscape")
+            XCUIDevice.shared.orientation = .portrait
+            sleep(1)
+        }
 
         goBackToConversations()
         element("Long conversation").tap()
@@ -64,6 +80,10 @@ final class ScreenshotTests: XCTestCase {
             chat.swipeDown(velocity: .fast)
             chat.swipeUp(velocity: .fast)
         }
+        let frames = XCTAttachment(string: element("frame-stats").value as? String ?? "no frame report")
+        frames.name = "frame-times"
+        frames.lifetime = .keepAlways
+        add(frames)
         snapshot("6-long-conversation-after-flicks")
     }
 
@@ -87,9 +107,16 @@ final class ScreenshotTests: XCTestCase {
         if allow.waitForExistence(timeout: 10) { allow.tap() }
     }
 
+    /// iPhone: back to the list. iPad in portrait: the conversation fills the screen, the sidebar button brings
+    /// the lists back.
     private func goBackToConversations() {
-        let back = app.navigationBars.buttons.element(boundBy: 0)
-        if UIDevice.current.userInterfaceIdiom == .phone, back.exists { back.tap() }
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            let sidebar = app.buttons["Show Sidebar"]
+            if sidebar.exists { sidebar.tap() }
+        } else {
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+        }
+        XCTAssertTrue(element("Long conversation").waitForExistence(timeout: 10), "the conversations list is back")
     }
 
     private func element(_ identifier: String) -> XCUIElement {

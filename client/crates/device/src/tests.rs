@@ -1208,73 +1208,130 @@ fn keys_and_text_never_go_to_agenthub_when_it_has_the_keyboard() {
     );
 }
 
-#[test]
-fn agenthubs_own_shortcut_is_never_injected_by_an_agent_or_a_viewer() {
-    use agenthub_core::host::InputEvent;
+/// The key "cmd" means here: Command on a Mac, Ctrl on Windows; its left and right codes for a viewer.
+const COMMAND_KEYS: [&str; 2] = if cfg!(windows) {
+    ["ControlLeft", "ControlRight"]
+} else {
+    ["MetaLeft", "MetaRight"]
+};
+
+fn reserving_setup() -> Setup {
     let setup = setup(Answer::Allow);
     setup
         .host
         .set_reserved_shortcuts(&[KeyCombo::parse("cmd+shift+space").unwrap()]);
-    let agent = setup.act(vec![Action::Key {
-        keys: "cmd+shift+space".into(),
-    }]);
-    assert!(
-        matches!(agent, Err(agenthub_core::Error::Refused(_))),
-        "{agent:?}"
-    );
+    setup
+}
+
+fn space_pressed(setup: &Setup) -> bool {
+    setup.platform.injected().contains(&OsInput::Key {
+        key: KeyCode::Space,
+        down: true,
+    })
+}
+
+#[test]
+fn agenthubs_own_shortcut_is_never_pressed_for_an_agent() {
+    let alt = if cfg!(windows) {
+        "ctrl+alt+shift+space"
+    } else {
+        "cmd+alt+shift+space"
+    };
+    for keys in ["cmd+shift+space", "shift+cmd+space", alt] {
+        let setup = reserving_setup();
+        let agent = setup.act(vec![Action::Key { keys: keys.into() }]);
+        assert!(
+            matches!(agent, Err(agenthub_core::Error::Refused(_))),
+            "{keys}: {agent:?}"
+        );
+        assert!(!space_pressed(&setup), "{keys}");
+        let injected = setup.platform.injected();
+        let downs = injected
+            .iter()
+            .filter(|i| matches!(i, OsInput::Key { down: true, .. }))
+            .count();
+        let ups = injected
+            .iter()
+            .filter(|i| matches!(i, OsInput::Key { down: false, .. }))
+            .count();
+        assert_eq!(
+            downs, ups,
+            "{keys}: every modifier the agent pressed is released: {injected:?}"
+        );
+    }
+}
+
+#[test]
+fn agenthubs_own_shortcut_is_never_pressed_for_a_viewer() {
+    use agenthub_core::host::InputEvent;
     let key = |code: &str, down| InputEvent::Key {
         code: code.into(),
         down,
     };
-    let viewer = setup.host.input(&[
-        key("MetaRight", true),
+    for command in COMMAND_KEYS {
+        for shift in ["ShiftLeft", "ShiftRight"] {
+            for modifiers in [[command, shift], [shift, command]] {
+                let setup = reserving_setup();
+                let batch = [
+                    key(modifiers[0], true),
+                    key(modifiers[1], true),
+                    key("Space", true),
+                ];
+                let result = setup.host.input(&batch);
+                assert!(
+                    matches!(result, Err(agenthub_core::Error::Refused(_))),
+                    "{modifiers:?}: {result:?}"
+                );
+                assert!(!space_pressed(&setup), "{modifiers:?}");
+            }
+        }
+        let held_before = reserving_setup();
+        held_before.host.input(&[key(command, true)]).unwrap();
+        let later = held_before
+            .host
+            .input(&[key("ShiftLeft", true), key("Space", true)]);
+        assert!(
+            matches!(later, Err(agenthub_core::Error::Refused(_))),
+            "{command} held from an earlier batch"
+        );
+        assert!(!space_pressed(&held_before));
+    }
+    let alt_gr = reserving_setup();
+    let batch = [
+        key(COMMAND_KEYS[0], true),
+        key("AltRight", true),
         key("ShiftLeft", true),
         key("Space", true),
-    ]);
+    ];
     assert!(
-        matches!(viewer, Err(agenthub_core::Error::Refused(_))),
-        "{viewer:?}"
+        alt_gr.host.input(&batch).is_err(),
+        "AltGr (Ctrl+Alt) with Shift"
     );
-    let injected = setup.platform.injected();
-    assert!(
-        !injected.contains(&OsInput::Key {
-            key: KeyCode::Space,
-            down: true
-        }),
-        "{injected:?}"
-    );
-    let agent_releases = &injected[..4];
-    assert_eq!(
-        agent_releases,
-        [
-            OsInput::Key {
-                key: KeyCode::MetaLeft,
-                down: true
-            },
-            OsInput::Key {
-                key: KeyCode::ShiftLeft,
-                down: true
-            },
-            OsInput::Key {
-                key: KeyCode::ShiftLeft,
-                down: false
-            },
-            OsInput::Key {
-                key: KeyCode::MetaLeft,
-                down: false
-            },
-        ],
-        "the agent's modifiers are released after the refusal"
-    );
+    assert!(!space_pressed(&alt_gr));
+}
+
+#[test]
+fn space_alone_or_with_other_modifiers_still_goes_through() {
+    use agenthub_core::host::InputEvent;
+    let key = |code: &str, down| InputEvent::Key {
+        code: code.into(),
+        down,
+    };
+    let setup = reserving_setup();
+    setup
+        .host
+        .input(&[key("Space", true), key("Space", false)])
+        .unwrap();
     setup
         .host
         .input(&[
-            key("ShiftLeft", false),
-            key("MetaRight", false),
+            key("ShiftLeft", true),
             key("Space", true),
             key("Space", false),
+            key("ShiftLeft", false),
         ])
-        .expect("Space alone is fine");
+        .unwrap();
+    assert!(space_pressed(&setup));
 }
 
 #[test]

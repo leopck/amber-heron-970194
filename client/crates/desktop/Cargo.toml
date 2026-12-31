@@ -51,6 +51,11 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 windows = { version = "0.62", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications"] }
 
 [features]
+default = ["repository-tests"]
+# Tests that start the real AgentHub server through crates/testkit need the repository around client/ (server/,
+# tests/e2e/). They run by default here; CI of the public client repository builds with `--no-default-features`,
+# where they show as "ignored" with the reason instead of failing or passing silently.
+repository-tests = []
 # `--pictures <dir>`: the app saves pictures of its own window (rendered offscreen by gpui, no screen capture).
 window-pictures = ["gpui/test-support", "gpui_platform/test-support", "image/png"]
 
