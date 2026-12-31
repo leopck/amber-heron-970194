@@ -404,6 +404,12 @@ class EndToEndTest {
             scrollSettingsTo(By.text("Forget key")).click()
             find(By.text("Save key"))
             assertTrue("the key is forgotten", scrollSettingsTo(By.res("app-key-status")).text.startsWith("None"))
+            // The check stops the app again: Home keeps the stored projects, with the reason and Try again above them.
+            find(By.desc("Back")).click()
+            find(By.res("reach-notice").hasDescendant(By.textContains("asks for a browser check")), timeoutMs = 25_000)
+            find(By.res("reach-try-again"))
+            find(By.res("projects").hasDescendant(By.text("Demo")))
+            screenshot("25-projects-kept-behind-the-check")
         } finally {
             signOut()
             signIn(server)

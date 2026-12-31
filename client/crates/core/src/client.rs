@@ -92,10 +92,10 @@ impl Shared {
     }
 }
 
-/// Uses the server's answer, or the local copy when the server cannot be reached.
+/// Uses the server's answer, or the local copy while the server is out of reach.
 fn offline_fallback<T>(answer: Result<T>, local: impl FnOnce() -> Result<T>) -> Result<T> {
     match answer {
-        Err(e) if e.is_no_answer() => local(),
+        Err(e) if e.is_out_of_reach() => local(),
         other => other,
     }
 }
@@ -596,7 +596,7 @@ impl Client {
                     shared.follow_running(&page.turns);
                     Ok(page)
                 }
-                Err(e) if e.is_no_answer() => {
+                Err(e) if e.is_out_of_reach() => {
                     let stored = shared
                         .on_blocking(move |store| store.turns(&conversation, Some(&before), PAGE))
                         .await;

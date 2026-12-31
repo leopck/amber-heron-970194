@@ -42,6 +42,7 @@ import com.agenthub.kit.RemoteInput
 import com.agenthub.kit.RemoteScreen
 import com.agenthub.kit.ScreenPatch
 import com.agenthub.kit.ServerAddress
+import com.agenthub.kit.NoAnswerException
 import com.agenthub.kit.TimedOutException
 import com.agenthub.kit.WebCookie
 import com.agenthub.kit.model.Account
@@ -336,12 +337,13 @@ private fun HubTurnChange.toKit(): TurnChange = when (this) {
     is HubTurnChange.Finished -> TurnChange.Finished(status.toKit())
 }
 
-/** The core's error with its plain text (uniffi's `message` is "reason=…"), a Cloudflare check as its own kind. */
+/** The core's error with its plain text (uniffi's `message` is "reason=…"), a Cloudflare check and no answer as their own kinds. */
 private fun HubError.toKit(): CoreException = when (this) {
     is HubError.CloudflareChallenge -> CloudflareChallengeException(reason, appKeySent, this)
     is HubError.SignedOut -> CoreException(reason, this)
     is HubError.NeedsAccessLogin -> CoreException(reason, this)
     is HubError.Failed -> CoreException(reason, this)
+    is HubError.Unreachable -> NoAnswerException(reason, this)
     is HubError.TimedOut -> TimedOutException(reason, this)
 }
 
