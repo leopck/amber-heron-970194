@@ -6,9 +6,8 @@
 //! there Windows.Graphics.Capture takes over (`graphics_capture.rs`), which works through the compositor but reports no
 //! changed rectangles before Windows 11 24H2, so its frames are compared by the encoder instead.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -26,6 +25,7 @@ use super::duplication::Duplication;
 use super::frame_pool::SourceFrame;
 use super::geometry::PixelRect;
 use super::graphics_capture::GraphicsCapture;
+use crate::platform::CaptureMethod;
 
 /// The pause before capture is tried again after Windows took it away (a full-screen game, a mode change, the secure
 /// desktop of an administrator prompt or the lock screen).
@@ -76,6 +76,8 @@ pub(super) fn failed(step: &'static str) -> impl Fn(windows::core::Error) -> Cap
 pub(super) trait FrameSource {
     /// Waits briefly for a new frame and hands it to `on_frame` when its picture changed.
     fn next_frame(&mut self, on_frame: &mut dyn FnMut(&SourceFrame<'_>)) -> Result<(), CaptureError>;
+
+    fn method(&self) -> CaptureMethod;
 }
 
 /// Desktop duplication where Windows offers it, Windows.Graphics.Capture elsewhere.
@@ -94,6 +96,8 @@ fn open_source() -> Result<Box<dyn FrameSource>, CaptureError> {
 /// A running capture; frames arrive on its own thread until it is dropped.
 pub struct Capture {
     stop: Arc<AtomicBool>,
+    /// Set by the capture thread whenever it (re)opens: after an interruption it may land on the other method.
+    method: Arc<Mutex<CaptureMethod>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -108,12 +112,17 @@ impl Capture {
         let thread = std::thread::Builder::new()
             .name("agenthub-capture".into())
             .spawn(move || capture_thread(&thread_stop, opened_tx, on_frame))?;
-        let capture = Self { stop, thread: Some(thread) };
-        match opened_rx.recv() {
-            Ok(Ok(())) => Ok(capture),
-            Ok(Err(error)) => Err(error),
-            Err(mpsc::RecvError) => Err(CaptureError::Lost),
-        }
+        let (method, thread) = match opened_rx.recv() {
+            Ok(Ok(method)) => (method, Some(thread)),
+            Ok(Err(error)) => return Err(error),
+            Err(mpsc::RecvError) => return Err(CaptureError::Lost),
+        };
+        Ok(Self { stop, method, thread })
+    }
+
+    /// How the screen is captured now.
+    pub fn method(&self) -> CaptureMethod {
+        *self.method.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -127,7 +136,11 @@ impl Drop for Capture {
     }
 }
 
-fn capture_thread(stop: &AtomicBool, opened: mpsc::SyncSender<Result<(), CaptureError>>, mut on_frame: impl FnMut(&SourceFrame<'_>)) {
+fn capture_thread(
+    stop: &AtomicBool,
+    opened: mpsc::SyncSender<Result<Arc<Mutex<CaptureMethod>>, CaptureError>>,
+    mut on_frame: impl FnMut(&SourceFrame<'_>),
+) {
     // Windows.Graphics.Capture is a WinRT API and needs this thread in an apartment. This thread is the capture's own,
     // so it stays initialised until the thread ends.
     // SAFETY: initialises COM for this thread only.
@@ -139,8 +152,9 @@ fn capture_thread(stop: &AtomicBool, opened: mpsc::SyncSender<Result<(), Capture
             return;
         }
     };
+    let method = Arc::new(Mutex::new(source.method()));
     // The receiver waits in `Capture::start`; it can only be gone if that thread panicked.
-    let _ = opened.send(Ok(()));
+    let _ = opened.send(Ok(Arc::clone(&method)));
     while !stop.load(Ordering::Relaxed) {
         if let Err(error) = source.next_frame(&mut on_frame) {
             drop(source);
@@ -153,6 +167,7 @@ fn capture_thread(stop: &AtomicBool, opened: mpsc::SyncSender<Result<(), Capture
                 Some(reopened) => source = reopened,
                 None => return,
             }
+            *method.lock().unwrap_or_else(PoisonError::into_inner) = source.method();
         }
     }
 }

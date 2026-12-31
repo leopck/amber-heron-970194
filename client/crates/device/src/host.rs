@@ -13,7 +13,7 @@ use crate::geometry::{Display, PxPoint};
 use crate::keys::{KeyCode, TextPiece, text_pieces};
 use crate::overlay::Overlay;
 use crate::person::PersonMonitor;
-use crate::platform::{OsInput, Permission, Permissions, Platform};
+use crate::platform::{CaptureMethod, OsInput, Permission, Permissions, Platform};
 
 /// This computer as a device: its screen, input and elements for viewers and agents of its owner.
 pub struct DesktopHost {
@@ -28,8 +28,10 @@ pub struct DesktopHost {
 impl DesktopHost {
     #[cfg(target_os = "macos")]
     pub fn new(overlay: Arc<dyn Overlay>) -> Result<Self> {
+        let windows = Arc::clone(&overlay);
+        let platform = crate::mac::MacPlatform::new(Box::new(move || windows.excluded_windows()));
         Ok(Self::with_platform(
-            Arc::new(crate::mac::MacPlatform::new()),
+            Arc::new(platform),
             overlay,
             ScreenFeed::new,
             Timing::STANDARD,
@@ -82,6 +84,11 @@ impl DesktopHost {
     /// Shows the system's prompt or settings for `permission`; call it only when the person asked for it.
     pub fn request_permission(&self, permission: Permission) {
         self.platform.request_permission(permission);
+    }
+
+    /// How the screen is captured right now, for the permissions view; `None` when nothing is captured.
+    pub fn capture_method(&self) -> Option<CaptureMethod> {
+        self.feed.capture_method()
     }
 
     fn require(&self, permission: Permission) -> Result<()> {

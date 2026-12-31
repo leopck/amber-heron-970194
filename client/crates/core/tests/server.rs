@@ -53,7 +53,10 @@ async fn a_cut_live_stream_loses_and_repeats_nothing() {
     sign_in(&client).await;
     let project = client.create_project("Core test").await.unwrap();
     let conversation = client.create_conversation(&project.id, None).await.unwrap();
-    let turn = client.send(&conversation.id, "chunks=60 delay=40", &[], &[]).await.unwrap();
+    let account = client.accounts().await.unwrap().into_iter().find(|a| a.provider == "claude").expect("the mock account");
+    let choice = agenthub_core::api::AccountChoice { account: account.id.clone(), model: None, effort: None };
+    let turn = client.send(&conversation.id, "chunks=60 delay=40", &[choice], &[]).await.unwrap();
+    assert_eq!(turn.responses[0].account_id, account.id);
 
     let mut replaced = 0;
     let mut texts = Vec::new();
@@ -105,6 +108,11 @@ async fn a_conversation_opens_from_the_store_then_from_the_server() {
     }
     assert!(client.projects().await.unwrap().iter().any(|p| p.id == project.id));
     assert_eq!(client.conversations(&project.id).await.unwrap()[0].title, "Kept");
+    let doomed = client.create_conversation(&project.id, Some("Doomed")).await.unwrap();
+    assert_eq!(client.rename_conversation(&doomed.id, "Renamed").await.unwrap().title, "Renamed");
+    client.delete_conversation(&doomed.id).await.unwrap();
+    let left: Vec<String> = client.conversations(&project.id).await.unwrap().into_iter().map(|c| c.title).collect();
+    assert_eq!(left, ["Kept"]);
     drop(client);
 
     let (again, events) = client_in(&server, &data_dir, device("core-test-device-a", "A"));
@@ -157,11 +165,17 @@ async fn uploads_a_file_and_shows_its_picture() {
     assert_eq!((attachment.name.as_str(), attachment.size), ("picture.png", size));
     assert_eq!(seen.lock().unwrap().last(), Some(&size));
 
+    let drafts = client.draft_attachments(&conversation.id).await.unwrap();
+    assert_eq!(drafts.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), [attachment.id.as_str()]);
     let preview = attachment.preview_url.clone().expect("a PNG has a preview");
     let shown = client.image(&preview, 100, PixelFormat::Bgra).await.unwrap();
     assert_eq!((shown.width, shown.height, shown.pixels.len()), (100, 50, 100 * 50 * 4));
     let turn = client.send(&conversation.id, "chunks=2 delay=5", &[], std::slice::from_ref(&attachment.id)).await.unwrap();
     assert_eq!(turn.attachments.iter().map(|a| a.id.clone()).collect::<Vec<_>>(), [attachment.id]);
+    assert!(client.draft_attachments(&conversation.id).await.unwrap().is_empty(), "a sent file is no longer a draft");
+    let extra = client.upload(&conversation.id, &path, |_| {}).await.unwrap();
+    client.delete_attachment(&extra.id).await.unwrap();
+    assert!(client.draft_attachments(&conversation.id).await.unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

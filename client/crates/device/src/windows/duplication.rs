@@ -17,6 +17,7 @@ use super::capture::{CaptureError, FrameSource, Staging, failed};
 use super::display::{self, PhysicalPixels, pixel_rect};
 use super::frame_pool::SourceFrame;
 use super::geometry::PixelRect;
+use crate::platform::CaptureMethod;
 
 /// How long one wait for a new frame lasts; also the longest a stop request waits for the capture thread.
 const FRAME_WAIT_MS: u32 = 100;
@@ -175,6 +176,10 @@ impl FrameSource for Duplication {
             mapped?.deliver(&self.changed, on_frame);
         }
         released
+    }
+
+    fn method(&self) -> CaptureMethod {
+        CaptureMethod::DesktopDuplication
     }
 }
 

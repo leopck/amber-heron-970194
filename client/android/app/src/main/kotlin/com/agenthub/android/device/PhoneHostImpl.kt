@@ -40,7 +40,7 @@ class PhoneHostImpl(context: Context, private val settings: Settings) : PhoneHos
     init {
         PersonTookOver.listen { atMs ->
             agent.personTookOver(atMs)
-            endAgentSessions()
+            context.app.connection.core.value?.stopAgentCalls()
         }
     }
 
@@ -95,11 +95,6 @@ class PhoneHostImpl(context: Context, private val settings: Settings) : PhoneHos
         DeviceConnectionService.endProjection()
         val core = context.app.connection.core.value ?: return
         core.hostedSessions().filter { it.kind != SessionKind.Agent }.forEach { core.endHostedSession(it.id) }
-    }
-
-    private fun endAgentSessions() {
-        val core = context.app.connection.core.value ?: return
-        core.hostedSessions().filter { it.kind == SessionKind.Agent }.forEach { core.endHostedSession(it.id) }
     }
 
     /**

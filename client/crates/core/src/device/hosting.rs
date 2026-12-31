@@ -28,6 +28,7 @@ const MAX_MISSED_RECTS: usize = 64;
 /// The agent stays on the indicator this long after its last call, so it does not flicker between steps.
 const AGENT_LINGER: Duration = Duration::from_secs(8);
 const AGENT_NAME: &str = "Agent";
+const STOPPED_HERE: &str = "The person stopped the agent on the device";
 
 /// Only an explicit, timely "allowed" lets an agent in.
 fn approval(answer: Result<CallAnswer>, token: &CancelToken) -> CallAnswer {
@@ -364,6 +365,15 @@ impl Hosting {
                 this.answer(id, Ok(CallAnswer::Approval(false)));
             }
         });
+    }
+
+    /// The person stopped the agents on this device: every call under way ends with an error now.
+    pub(crate) fn stop_agent_calls(&self) {
+        let calls: Vec<(u32, CancelToken)> = lock(&self.inner.calls).drain().collect();
+        for (id, token) in calls {
+            token.cancel();
+            self.answer(id, Err(STOPPED_HERE.into()));
+        }
     }
 
     pub(crate) fn on_call_cancel(&self, id: u32) {

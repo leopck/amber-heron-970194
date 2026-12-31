@@ -54,7 +54,7 @@ mod platform {
     use crate::error::{DeviceError, Result};
     use crate::geometry::{Display, OsPoint, PxSize};
     use crate::platform::{
-        CaptureStream, Focus, Foreground, FrameReceiver, OpenTarget, OsInput, Permission, Permissions, PersonInput, PersonWatch, Platform,
+        CaptureMethod, CaptureStream, Focus, Foreground, FrameReceiver, OpenTarget, OsInput, Permission, Permissions, PersonInput, PersonWatch, Platform,
     };
 
     /// Pixels per OS unit: this process's threads work in physical pixels (per-monitor DPI awareness), so both are one.
@@ -70,7 +70,11 @@ mod platform {
         }
     }
 
-    impl CaptureStream for Capture {}
+    impl CaptureStream for Capture {
+        fn method(&self) -> CaptureMethod {
+            Capture::method(self)
+        }
+    }
 
     fn capture_error(error: CaptureError) -> DeviceError {
         match error {

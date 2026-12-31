@@ -66,9 +66,14 @@ impl DeviceHost for FakeHost {
         Ok(())
     }
 
-    fn call(&self, call: Call, _cancel: CancelToken) -> agenthub_core::Result<CallAnswer> {
+    fn call(&self, call: Call, cancel: CancelToken) -> agenthub_core::Result<CallAnswer> {
         self.calls.lock().unwrap().push(call.clone());
         match call {
+            // Runs until the person stops it.
+            Call::Act { .. } => {
+                cancel.wait_timeout(WAIT);
+                Err(Error::Cancelled)
+            }
             Call::Look { edge } => {
                 let pixels = picture(0);
                 let frame = Frame { width: SIZE.width, height: SIZE.height, stride: SIZE.width as usize * 4, bgra: &pixels, dirty: None };
@@ -78,7 +83,6 @@ impl DeviceHost for FakeHost {
             }
             Call::Show { .. } => Ok(CallAnswer::Shown),
             Call::Approve { .. } => Ok(CallAnswer::Approval(true)),
-            other => Err(Error::Unsupported(format!("{other:?}"))),
         }
     }
 
@@ -208,6 +212,28 @@ async fn an_agent_run_asks_once_then_looks_at_the_screen() {
     assert_eq!(status, 200);
     let calls = host.calls.lock().unwrap().clone();
     assert!(matches!(&calls[..], [Call::Approve { .. }, Call::Look { edge: 1280 }, Call::Look { .. }]), "{calls:?}");
+
+    // "Esc twice": the act under way ends at once, and Allow agents stays on.
+    let act_url = server.url().join("/api/automation/devices/core-test-shown/act").unwrap();
+    let token = run_token(&project.id, &response);
+    let act = tokio::spawn(async move {
+        let body = serde_json::json!({"actions": [{"type": "wait", "ms": 10}]});
+        let response = reqwest::Client::new().post(act_url).header("x-agenthub-project-token", token).json(&body).send().await.unwrap();
+        (response.status().as_u16(), response.text().await.unwrap())
+    });
+    for _ in 0..200 {
+        if host.calls.lock().unwrap().iter().any(|c| matches!(c, Call::Act { .. })) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let started = std::time::Instant::now();
+    shown.stop_agent_calls();
+    let (status, body) = act.await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(3), "the act ended at once");
+    assert_ne!(status, 200);
+    assert!(body.contains("stopped the agent"), "{body}");
+    assert!(shown.devices().await.unwrap().iter().any(|d| d.id == "core-test-shown" && d.allow_agents));
     shown.cancel(&turn.id).await.unwrap();
 }
 

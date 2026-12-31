@@ -286,6 +286,9 @@ jobs:
           # Read only: which programs the image already lets record the screen, control the computer or watch input.
           sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" \
             "SELECT client, service, auth_value FROM access WHERE service IN ('kTCCServiceScreenCapture', 'kTCCServiceAccessibility', 'kTCCServiceListenEvent', 'kTCCServicePostEvent')" || true
+          # The same for this user's own permission database, also read only: Input Monitoring may be granted here.
+          sqlite3 "$HOME/Library/Application Support/com.apple.TCC/TCC.db" \
+            "SELECT client, service, auth_value FROM access WHERE service IN ('kTCCServiceScreenCapture', 'kTCCServiceAccessibility', 'kTCCServiceListenEvent', 'kTCCServicePostEvent')" || true
       - name: Device tests on the real desktop (ScreenCaptureKit, CGEvent, event tap, Accessibility)
         env: { AGENTHUB_DEVICE_LIVE_TESTS: disposable-runner }
         run: cargo test -p agenthub-device --lib mac::live_tests -- --ignored --test-threads=1 --nocapture

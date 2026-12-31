@@ -10,13 +10,19 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.agenthub.android.app
 import com.agenthub.android.device.DeviceConnectionService
 import com.agenthub.android.device.Notifications
 import com.agenthub.android.ui.chat.ChatScreen
+import com.agenthub.android.ui.remote.RemoteDeviceScreen
 import com.agenthub.kit.AppRoute
 import com.agenthub.kit.model.ConnectionState
 
@@ -24,6 +30,7 @@ class MainActivity : ComponentActivity() {
     private val navigation: Navigation by viewModels()
     private val askNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
+    @OptIn(ExperimentalComposeUiApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -31,7 +38,12 @@ class MainActivity : ComponentActivity() {
             askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
         if (savedInstanceState == null) openFrom(intent)
-        setContent { AgentHubTheme { App(navigation) } }
+        setContent {
+            AgentHubTheme {
+                // Test tags double as resource ids, so the end-to-end tests and the benchmark find the same elements.
+                Box(Modifier.semantics { testTagsAsResourceId = true }) { App(navigation) }
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {

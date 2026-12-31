@@ -219,6 +219,16 @@ impl Store {
         Ok(found)
     }
 
+    pub(crate) fn delete_conversation(&self, id: &str) -> Result<()> {
+        let mut connection = lock(&self.connection);
+        let transaction = connection.transaction()?;
+        transaction.execute("DELETE FROM turns WHERE conversation_id = ?1", [id])?;
+        transaction.execute("DELETE FROM conversations WHERE id = ?1", [id])?;
+        transaction.execute("DELETE FROM histories WHERE conversation_id = ?1", [id])?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn has_turn(&self, id: &str) -> Result<bool> {
         let connection = lock(&self.connection);
         Ok(connection.query_row("SELECT 1 FROM turns WHERE id = ?1", [id], |_| Ok(())).optional()?.is_some())

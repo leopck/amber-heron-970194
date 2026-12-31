@@ -4,6 +4,7 @@
 // Reports: ready (with frames in global points, origin top left of the main display), down, up, rightdown, scroll,
 // key, text, send, field, flashed. Commands: flash, field, focus-field, focus-pad, quit.
 import AppKit
+import QuartzCore
 
 func emit(_ object: [String: Any]) {
     guard let data = try? JSONSerialization.data(withJSONObject: object), let line = String(data: data, encoding: .utf8) else { return }
@@ -120,7 +121,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 
     func ready() {
         emit([
-            "ev": "ready", "key": window.isKeyWindow, "active": NSApp.isActive, "scale": Double(window.backingScaleFactor),
+            "ev": "ready", "window": window.windowNumber, "key": window.isKeyWindow, "active": NSApp.isActive, "scale": Double(window.backingScaleFactor),
             "pad": globalFrame(of: pad), "strip": globalFrame(of: strip), "field": globalFrame(of: field),
             "password": globalFrame(of: password), "send": globalFrame(of: send),
         ])
@@ -143,7 +144,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             strip.on.toggle()
             strip.needsDisplay = true
             strip.displayIfNeeded()
-            emit(["ev": "flashed"])
+            CATransaction.flush()
+            // Host time, the clock ScreenCaptureKit's display times use too.
+            emit(["ev": "flashed", "drawn": CACurrentMediaTime()])
         case "field": emit(["ev": "field", "value": field.stringValue])
         case "focus-field": window.makeFirstResponder(field)
         case "focus-pad": window.makeFirstResponder(pad)

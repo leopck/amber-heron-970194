@@ -351,7 +351,7 @@ struct RecordedFrame {
 /// A running capture that keeps a record of every frame, for tests to look through.
 struct FrameRecorder {
     frames: Arc<Mutex<Vec<RecordedFrame>>>,
-    _capture: Capture,
+    capture: Capture,
 }
 
 impl FrameRecorder {
@@ -362,8 +362,9 @@ impl FrameRecorder {
             let recorded = RecordedFrame { arrived: Instant::now(), width: frame.width, height: frame.height, changed: frame.changed.to_vec() };
             sink.lock().unwrap_or_else(PoisonError::into_inner).push(recorded);
         })
-        .expect("desktop duplication opens");
-        let recorder = Self { frames, _capture: capture };
+        .expect("screen capture opens");
+        println!("capture method: {}", capture.method());
+        let recorder = Self { frames, capture };
         assert!(eventually(|| recorder.count() > 0), "no first frame");
         recorder
     }
@@ -453,8 +454,10 @@ fn latency_from_a_screen_change_and_from_input_to_the_captured_frame() {
         toggled.push(recorder.latency(check, || inject(&space).expect("Space is injected")));
         std::thread::sleep(SAMPLE_PAUSE);
     }
-    publish("screen change → captured frame (label redrawn by its app)", drawn);
-    publish("input → visible change in a captured frame (Space toggles a check box)", toggled);
+    // Figures from the fallback say nothing about desktop duplication, which a normal PC uses: label every row.
+    let method = recorder.capture.method();
+    publish(&format!("screen change → captured frame (label redrawn by its app), {method}"), drawn);
+    publish(&format!("input → visible change in a captured frame (Space toggles a check box), {method}"), toggled);
 }
 
 #[test]

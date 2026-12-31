@@ -49,6 +49,24 @@ final class ScreenshotTests: XCTestCase {
         snapshot("5-remote-screen")
     }
 
+    /// Flicks through the long conversation and records frame times and hitches (Xcode's scrolling metric). On a
+    /// simulator the numbers show the app's own work per frame, not what a real iPhone's display would show.
+    func testScrollingALongConversation() throws {
+        XCTAssertTrue(element("projects").waitForExistence(timeout: 20))
+        element("Demo").tap()
+        element("Long conversation").tap()
+        let chat = app.collectionViews["chat"]
+        XCTAssertTrue(chat.waitForExistence(timeout: 15))
+        let options = XCTMeasureOptions()
+        options.iterationCount = 3
+        measure(metrics: [XCTOSSignpostMetric.scrollingAndDecelerationMetric], options: options) {
+            chat.swipeDown(velocity: .fast)
+            chat.swipeDown(velocity: .fast)
+            chat.swipeUp(velocity: .fast)
+        }
+        snapshot("6-long-conversation-after-flicks")
+    }
+
     private func signIn(server: String, username: String, password: String) {
         let serverField = app.textFields["server"]
         XCTAssertTrue(serverField.waitForExistence(timeout: 20), "the sign-in screen appears")
@@ -80,7 +98,9 @@ final class ScreenshotTests: XCTestCase {
 
     private func snapshot(_ name: String) {
         let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        attachment.name = "\(UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone")-\(name)"
+        let idiom = UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
+        let appearance = ProcessInfo.processInfo.environment["AGENTHUB_APPEARANCE"] ?? "light"
+        attachment.name = "\(idiom)-\(appearance)-\(name)"
         attachment.lifetime = .keepAlways
         add(attachment)
     }

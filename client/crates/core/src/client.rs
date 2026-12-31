@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::api::{
-    Account, Attachment, Conversation, Device, Image, Meta, NotificationFilter, NotificationList, Part, PixelFormat, Project,
+    Account, AccountChoice, Attachment, Conversation, Device, Image, Meta, NotificationFilter, NotificationList, Part, PixelFormat, Project,
     SearchHit, Turn, TurnPage, TurnSummary, User,
 };
 use crate::config::{ClientConfig, PushRegistration};
@@ -88,6 +88,18 @@ fn offline_fallback<T>(answer: Result<T>, local: impl FnOnce() -> Result<T>) -> 
         Err(Error::Network(_)) => local(),
         other => other,
     }
+}
+
+/// `accounts`, `mode` and `options` of a new turn, as the web's AccountPicker sends them.
+fn account_fields(accounts: &[AccountChoice]) -> Value {
+    let ids: Vec<&str> = accounts.iter().map(|a| a.account.as_str()).collect();
+    let options: serde_json::Map<String, Value> = accounts
+        .iter()
+        .filter(|a| a.model.is_some() || a.effort.is_some())
+        .map(|a| (a.account.clone(), json!({"model": a.model, "effort": a.effort})))
+        .collect();
+    let mode = if accounts.len() > 1 { "compare" } else { "single" };
+    json!({"accounts": ids, "mode": mode, "options": options})
 }
 
 fn array(value: &Value, key: &str) -> Vec<Value> {
@@ -265,6 +277,49 @@ impl Client {
         .await
     }
 
+    pub async fn rename_conversation(&self, id: &str, title: &str) -> Result<Conversation> {
+        let path = format!("/api/conversations/{id}");
+        let body = json!({"title": title});
+        let shared = self.shared();
+        self.spawn(async move {
+            let answer: Value = shared.http().json(Method::PATCH, &path, Some(&body)).await?;
+            let row = answer.clone();
+            shared.on_blocking(move |store| store.save_conversation(&row)).await?;
+            wire::conversation(&answer)
+        })
+        .await
+    }
+
+    /// Deletes the conversation on the server and here. The server refuses while a turn of it runs.
+    pub async fn delete_conversation(&self, id: &str) -> Result<()> {
+        let id = id.to_string();
+        let shared = self.shared();
+        self.spawn(async move {
+            shared.http().json::<Value>(Method::DELETE, &format!("/api/conversations/{id}"), None::<&()>).await?;
+            shared.on_blocking(move |store| store.delete_conversation(&id)).await
+        })
+        .await
+    }
+
+    /// Files uploaded for the next message and not sent yet.
+    pub async fn draft_attachments(&self, conversation: &str) -> Result<Vec<Attachment>> {
+        let path = format!("/api/conversations/{conversation}/attachments");
+        let shared = self.shared();
+        self.spawn(async move {
+            let answer: Value = shared.http().get(&path).await?;
+            let all = answer.as_array().map(|list| list.iter().map(turns::attachment).collect::<Vec<_>>()).unwrap_or_default();
+            Ok(all.into_iter().filter(|a| a.turn_id.is_none()).collect())
+        })
+        .await
+    }
+
+    /// Removes an attachment that was not sent yet.
+    pub async fn delete_attachment(&self, id: &str) -> Result<()> {
+        let path = format!("/api/attachments/{id}");
+        let shared = self.shared();
+        self.spawn(async move { shared.http().json::<Value>(Method::DELETE, &path, None::<&()>).await.map(drop) }).await
+    }
+
     // ------------------------------------------------------------------------------------------ turns
 
     /// The newest turns from the local store at once; the server's arrive as [`ConversationChange::Newest`].
@@ -352,12 +407,21 @@ impl Client {
         .await
     }
 
-    /// Sends a message on `accounts` (account ids; none: the person's first account) with uploaded `attachments`.
-    /// The new turn is followed live.
-    pub async fn send(&self, conversation: &str, prompt: &str, accounts: &[String], attachments: &[String]) -> Result<Arc<Turn>> {
-        let mode = if accounts.len() > 1 { "compare" } else { "single" };
-        let body = json!({"prompt": prompt, "mode": mode, "accounts": accounts, "attachmentIds": attachments});
-        let path = format!("/api/conversations/{conversation}/turns");
+    /// Sends a message on `accounts` (none: the person's first account) with uploaded `attachments`. The new turn
+    /// is followed live; while another turn runs it waits with [`crate::api::Status::Queued`].
+    pub async fn send(&self, conversation: &str, prompt: &str, accounts: &[AccountChoice], attachments: &[String]) -> Result<Arc<Turn>> {
+        let mut body = account_fields(accounts);
+        body["prompt"] = json!(prompt);
+        body["attachmentIds"] = json!(attachments);
+        self.start_turn(format!("/api/conversations/{conversation}/turns"), body).await
+    }
+
+    /// Finishes an interrupted turn in a new turn (as the web's "Continue"), on `accounts` or the original's.
+    pub async fn continue_turn(&self, turn: &str, accounts: &[AccountChoice]) -> Result<Arc<Turn>> {
+        self.start_turn(format!("/api/turns/{turn}/continue"), account_fields(accounts)).await
+    }
+
+    async fn start_turn(&self, path: String, body: Value) -> Result<Arc<Turn>> {
         let shared = self.shared();
         self.spawn(async move {
             let answer: Value = shared.http().post(&path, &body).await?;
@@ -471,6 +535,16 @@ impl Client {
             device.allow_control = allow_control;
             device.allow_agents = allow_agents;
         });
+    }
+
+    /// Sync. This device's name as the person's other devices see it; says `hello` again.
+    pub fn set_device_name(&self, name: &str) {
+        self.inner.shared.socket.update_device(|device| device.name = name.to_string());
+    }
+
+    /// Sync. Ends every agent call under way on this device with an error, without turning Allow agents off.
+    pub fn stop_agent_calls(&self) {
+        self.inner.shared.socket.stop_agent_calls();
     }
 
     /// Sync. Sends the push registration with the next `hello` (now, when connected).

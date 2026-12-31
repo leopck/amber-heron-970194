@@ -161,7 +161,11 @@ final class ChatListController: UIViewController, UICollectionViewDelegate, UITe
         let note = UICollectionView.CellRegistration<NoteCell, ChatRowID> { [unowned self] cell, _, id in
             switch model.content(of: id) {
             case .footer(let text)?: cell.show(text, color: .systemRed)
-            case .files(let paths)?: cell.show(paths.map { "📄 \($0)" }.joined(separator: "\n"), color: .secondaryLabel)
+            case .files(let files)?:
+                let lines = files.map { file in
+                    "📄 \(file.path)" + (file.size.map { " · " + ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) } ?? "")
+                }
+                cell.show(lines.joined(separator: "\n"), color: .secondaryLabel)
             default: break
             }
         }
@@ -219,8 +223,14 @@ final class ChatListController: UIViewController, UICollectionViewDelegate, UITe
     }
 
     func collectionView(_ collectionView: UICollectionView, shouldSelectItemAt indexPath: IndexPath) -> Bool {
-        guard let id = dataSource.itemIdentifier(for: indexPath), case .detail = id else { return false }
-        Task { await model.toggle(id) }
+        switch dataSource.itemIdentifier(for: indexPath) {
+        case let id? where { if case .detail = id { true } else { false } }():
+            Task { await model.toggle(id) }
+        case .footer(let turn, let response)? where model.isInterrupted(turn: turn, response: response):
+            Task { await model.continueTurn(turn) }
+        default:
+            break
+        }
         return false
     }
 

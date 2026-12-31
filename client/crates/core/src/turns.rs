@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
-use crate::api::{Attachment, Part, Response, Status, ToolPart, Turn};
+use crate::api::{Attachment, GeneratedFile, Part, Response, Status, ToolPart, Turn};
 use crate::error::{Error, Result};
 use crate::event::{PartRef, TurnChange};
 use crate::markdown::Document;
@@ -50,9 +50,10 @@ pub(crate) fn attachment(value: &Value) -> Attachment {
     }
 }
 
-/// A file entry: a path string or an object with a `path`.
-fn file_path(value: &Value) -> Option<String> {
-    value.as_str().map(str::to_string).or_else(|| str_field(value, "path"))
+/// A file entry: a path string or an object with a `path` and `size`.
+fn generated_file(value: &Value) -> Option<GeneratedFile> {
+    let path = value.as_str().map(str::to_string).or_else(|| str_field(value, "path"))?;
+    Some(GeneratedFile { path, size: value.get("size").and_then(Value::as_u64) })
 }
 
 /// What a part holds besides its other fields.
@@ -136,14 +137,19 @@ impl LivePart {
         match &self.content {
             Content::Markdown(doc) => Part::Text { id, text: Arc::from(doc.text()), blocks: Arc::from(doc.blocks()) },
             Content::Plain(text) => Part::Thinking { id, text: Arc::from(text.as_str()) },
-            Content::Nothing if kind == "tool" => Part::Tool(ToolPart {
-                id,
-                name: string(&value, "name"),
-                input: text_or_json(value.get("input")),
-                output: text_or_json(value.get("output")),
-                status: status_field(&value, "status"),
-                truncated: value.get("outputTruncated").and_then(Value::as_bool).unwrap_or(false),
-            }),
+            Content::Nothing if kind == "tool" => {
+                let output = text_or_json(value.get("output"));
+                let shown_length = output.encode_utf16().count() as u64;
+                Part::Tool(ToolPart {
+                    id,
+                    name: string(&value, "name"),
+                    input: text_or_json(value.get("input")),
+                    output_length: value.get("outputLength").and_then(Value::as_u64).unwrap_or(shown_length),
+                    output,
+                    status: status_field(&value, "status"),
+                    truncated: value.get("outputTruncated").and_then(Value::as_bool).unwrap_or(false),
+                })
+            }
             Content::Nothing => Part::Other {
                 id,
                 kind: kind.to_string(),
@@ -212,7 +218,7 @@ impl LiveTurn {
             status: status_field(value, "status"),
             created_at: int(value, "created_at").unwrap_or(0),
             attachments: list("attachments").iter().map(attachment).collect(),
-            files: list("files").iter().filter_map(file_path).collect(),
+            files: list("files").iter().filter_map(generated_file).collect(),
             responses: responses.iter().map(|r| r.response.clone()).collect(),
         };
         Ok(Self { turn: Arc::new(turn), responses })
@@ -235,7 +241,7 @@ impl LiveTurn {
                 let turn = Arc::make_mut(&mut self.turn);
                 turn.status = status.clone();
                 if let Some(files) = event.get("files").and_then(Value::as_array) {
-                    turn.files = files.iter().filter_map(file_path).collect();
+                    turn.files = files.iter().filter_map(generated_file).collect();
                 }
                 Ok(Some(TurnChange::Finished(status)))
             }

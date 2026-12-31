@@ -30,11 +30,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -48,6 +48,7 @@ import com.agenthub.kit.CoreApi
 import com.agenthub.kit.CoreEvent
 import com.agenthub.kit.CoreException
 import com.agenthub.kit.InputBatcher
+import com.agenthub.kit.PixelSize
 import com.agenthub.kit.RemoteInput
 import com.agenthub.kit.RemoteScreen
 import com.agenthub.kit.RemoteViewport
@@ -140,22 +141,21 @@ private fun toArgb(patch: ScreenPatch): Pair<ScreenPatch, IntArray> {
 @Composable
 private fun RemoteCanvas(bitmap: Bitmap, frame: Int, remote: RemoteScreen, batcher: InputBatcher) {
     val image = remember(bitmap) { bitmap.asImageBitmap() }
-    var viewport by remember(bitmap) { mutableStateOf<RemoteViewport?>(null) }
+    var viewport by remember(bitmap) { mutableStateOf(RemoteViewport(PixelSize(bitmap.width, bitmap.height), ViewSize(1f, 1f))) }
     val touchSlop = LocalViewConfiguration.current.touchSlop
     Canvas(
-        Modifier.fillMaxSize().testTag("remote-screen").remoteGestures(
-            enabled = remote.control,
-            touchSlopPx = touchSlop,
-            viewport = { viewport },
-            onViewport = { viewport = it },
-            onInput = batcher::appendAll,
-        ),
+        Modifier.fillMaxSize().testTag("remote-screen")
+            .onSizeChanged { viewport = viewport.copy(bounds = ViewSize(it.width.toFloat(), it.height.toFloat())) }
+            .remoteGestures(
+                control = remote.control,
+                touchSlopPx = touchSlop,
+                viewport = { viewport },
+                onViewport = { viewport = it },
+                onInput = batcher::appendAll,
+            ),
     ) {
-        val fitted = (viewport ?: RemoteViewport(remote.screen, ViewSize(size.width, size.height)))
-            .let { if (it.bounds.width != size.width || it.bounds.height != size.height) it.copy(bounds = ViewSize(size.width, size.height)) else it }
-        if (viewport != fitted) viewport = fitted
-        frame // read so a new picture redraws
-        val rect = fitted.pictureFrame
+        frame // read so that a new picture draws again
+        val rect = viewport.pictureFrame
         drawImage(
             image,
             srcOffset = IntOffset.Zero,
@@ -249,6 +249,3 @@ private inline fun runCatchingCore(block: () -> Unit) {
         android.util.Log.i("AgentHub", "Assistant: ${e.message}")
     }
 }
-
-@Suppress("unused")
-private val ZeroOffset = Offset.Zero
