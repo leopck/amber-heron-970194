@@ -51,6 +51,7 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
         stopSignal = nil
         link?.end()
         link = nil
+        host?.sessionChanged(sessions: []) // nobody watches a broadcast that ended
         if let settings { BroadcastLease.release(in: settings.defaults) }
         DarwinSignal.post(BroadcastSignal.ended.rawValue)
     }

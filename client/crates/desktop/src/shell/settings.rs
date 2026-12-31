@@ -68,6 +68,9 @@ pub fn assistant_shortcut(cx: &App) -> Option<HotKey> {
 
 pub struct SettingsPage {
     device_name: Entity<InputState>,
+    /// The server's app key, for Cloudflare's browser check.
+    app_key: Entity<InputState>,
+    app_key_note: Option<Result<SharedString, SharedString>>,
     /// The same shortcut control the Devices page shows.
     shortcut: AnyView,
     name_problem: Option<SharedString>,
@@ -79,6 +82,7 @@ impl SettingsPage {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name = cx.global::<AppData>().preferences.device.name.clone();
         let device_name = cx.new(|cx| InputState::new(window, cx).default_value(name));
+        let app_key = cx.new(|cx| InputState::new(window, cx).placeholder("App key").masked(true));
         let subscriptions = vec![
             cx.subscribe_in(&device_name, window, |this, _, event: &InputEvent, _, cx| {
                 if let InputEvent::PressEnter { .. } = event {
@@ -90,7 +94,7 @@ impl SettingsPage {
         ];
         let start_at_login = autostart::is_enabled().map_err(|e| e.to_string().into());
         let shortcut = crate::devices::shortcut_setting(window, cx);
-        Self { device_name, shortcut, name_problem: None, start_at_login, _subscriptions: subscriptions }
+        Self { device_name, app_key, app_key_note: None, shortcut, name_problem: None, start_at_login, _subscriptions: subscriptions }
     }
 
     fn rename(&mut self, cx: &mut Context<Self>) {
@@ -114,6 +118,67 @@ impl SettingsPage {
             .child(
                 div().flex().child(Button::new("sign-out").label("Sign out").danger().on_click(|_, _, cx| session::sign_out(cx).detach())),
             )
+    }
+
+    /// Keeps `key` as the server's app key, or forgets it with `None`.
+    fn set_app_key(&mut self, key: Option<String>, cx: &mut Context<Self>) {
+        let Some(client) = Session::client(cx) else { return };
+        let forgetting = key.is_none();
+        cx.spawn(async move |this, cx| {
+            let result = super::login::set_app_key(&client, key.as_deref()).await;
+            this.update(cx, |this, cx| {
+                this.app_key_note = Some(match result {
+                    Ok(()) if forgetting => Ok("The app key is forgotten.".into()),
+                    Ok(()) => Ok("The app key is kept with your login.".into()),
+                    Err(e) => Err(e.to_string().into()),
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn save_app_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.app_key.read(cx).value().trim().to_owned();
+        if typed.is_empty() {
+            self.app_key_note = Some(Err("Enter the server's app key.".into()));
+            return cx.notify();
+        }
+        self.app_key.update(cx, |input, cx| input.set_value("", window, cx));
+        self.set_app_key(Some(typed), cx);
+    }
+
+    fn app_key_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme(cx).clone();
+        let kept = Session::client(cx).is_some_and(|c| c.has_app_key());
+        let status = match Session::cloudflare_challenge(cx) {
+            Some(app_key_sent) => div()
+                .text_size(px(size::SMALL))
+                .text_color(t.err)
+                .child(super::login::LoginError::CloudflareChallenge { app_key_sent }.to_string()),
+            None if kept => muted("An app key is kept for this server.", &t),
+            None => muted("Only needed when Cloudflare stops the app before it reaches your server.", &t),
+        };
+        section("App key", &t)
+            .child(status)
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(div().flex_1().child(Input::new(&self.app_key)))
+                    .child(Button::new("save-app-key").label("Save").on_click(cx.listener(|this, _, window, cx| this.save_app_key(window, cx))))
+                    .when(kept, |d| {
+                        d.child(Button::new("forget-app-key").label("Forget").on_click(cx.listener(|this, _, _, cx| this.set_app_key(None, cx))))
+                    }),
+            )
+            .when_some(self.app_key_note.clone(), |d, note| {
+                let (text, color) = match note {
+                    Ok(text) => (text, t.muted),
+                    Err(text) => (text, t.err),
+                };
+                d.child(div().text_size(px(size::SMALL)).text_color(color).child(text))
+            })
     }
 
     fn this_computer(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -190,6 +255,7 @@ impl Render for SettingsPage {
                 .gap(px(16.))
                 .child(div().text_size(px(size::H1)).font_weight(FontWeight::BOLD).text_color(t.text).child("Settings"))
                 .child(self.account(cx))
+                .child(self.app_key_section(cx))
                 .child(self.this_computer(cx))
                 .child(self.appearance(cx))
                 .child(self.shortcut(cx))

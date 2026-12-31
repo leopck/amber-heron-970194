@@ -119,11 +119,17 @@ async fn pass(mut client: TcpStream, server_port: u16, gate: Arc<Mutex<Gate>>) {
     let Some(piping) = pipe(client, head, server_port).await else {
         return;
     };
-    gate.lock().unwrap().connections.entry(cookie).or_default().push(piping);
+    gate.lock()
+        .unwrap()
+        .connections
+        .entry(cookie)
+        .or_default()
+        .push(piping);
 }
 
 const APP_KEY: &str = "k3y-7Hq9-long-random-value-from-the-owner";
-const CHALLENGE_PAGE: &str = "<!DOCTYPE html><html><head><title>Just a moment...</title></head><body></body></html>";
+const CHALLENGE_PAGE: &str =
+    "<!DOCTYPE html><html><head><title>Just a moment...</title></head><body></body></html>";
 
 /// Cloudflare's managed challenge for everything, skipped for requests with the right app key.
 struct FakeChallenge {
@@ -166,7 +172,11 @@ fn carries_app_key(head: &str) -> bool {
     })
 }
 
-async fn check_browser(mut client: TcpStream, server_port: u16, connections: Arc<Mutex<Vec<AbortHandle>>>) {
+async fn check_browser(
+    mut client: TcpStream,
+    server_port: u16,
+    connections: Arc<Mutex<Vec<AbortHandle>>>,
+) {
     let Some(head) = read_head(&mut client).await else {
         return;
     };
@@ -295,47 +305,90 @@ async fn access_login_and_an_expired_cookie_in_the_middle_of_a_live_answer() {
 async fn cloudflare_s_browser_check_lets_the_app_through_only_with_the_app_key() {
     let server = Server::start();
     let cloudflare = FakeChallenge::start(server.port).await;
-    let (client, events, _) = common::client_with_server(&server, &cloudflare.url(), "c", device("core-test-device-c", "C"));
+    let (client, events, _) = common::client_with_server(
+        &server,
+        &cloudflare.url(),
+        "c",
+        device("core-test-device-c", "C"),
+    );
 
     // Without the key: a clear error that names the app key, not a wrong password.
     let refused = client.login(common::ADMIN, common::TEMP_PASSWORD).await;
-    assert!(matches!(&refused, Err(Error::CloudflareChallenge { app_key_sent: false })), "{refused:?}");
+    assert!(
+        matches!(
+            &refused,
+            Err(Error::CloudflareChallenge {
+                app_key_sent: false
+            })
+        ),
+        "{refused:?}"
+    );
     assert!(refused.unwrap_err().to_string().contains("app key"));
-    events.wait_for("the challenge state", WAIT, |e| challenged(e, false).then_some(()));
+    events.wait_for("the challenge state", WAIT, |e| {
+        challenged(e, false).then_some(())
+    });
 
     // A wrong key is told apart from a missing one.
     client.set_app_key(Some("not-the-key")).await.unwrap();
     let refused = client.login(common::ADMIN, common::TEMP_PASSWORD).await;
-    assert!(matches!(&refused, Err(Error::CloudflareChallenge { app_key_sent: true })), "{refused:?}");
+    assert!(
+        matches!(
+            &refused,
+            Err(Error::CloudflareChallenge { app_key_sent: true })
+        ),
+        "{refused:?}"
+    );
 
     // The right key: sign-in and the device socket go through; AgentHub's own login is still needed for both.
     client.set_app_key(Some(APP_KEY)).await.unwrap();
     assert!(client.has_app_key());
     sign_in(&client).await;
-    events.wait_for("the device socket", WAIT, |e| matches!(e, Event::Connection(ConnectionState::Online)).then_some(()));
+    events.wait_for("the device socket", WAIT, |e| {
+        matches!(e, Event::Connection(ConnectionState::Online)).then_some(())
+    });
 
     // A live answer whose connections are cut resumes through the check.
     let project = client.create_project("Challenge").await.unwrap();
     let conversation = client.create_conversation(&project.id, None).await.unwrap();
-    let turn = client.send(&conversation.id, "chunks=60 delay=40", &[], &[]).await.unwrap();
+    let turn = client
+        .send(&conversation.id, "chunks=60 delay=40", &[], &[])
+        .await
+        .unwrap();
     events.wait_for("the answer to start", WAIT, |e| match e {
-        Event::Turn { turn: t, .. } if t.id == turn.id && answer_text(t).contains("w010") => Some(()),
+        Event::Turn { turn: t, .. } if t.id == turn.id && answer_text(t).contains("w010") => {
+            Some(())
+        }
         _ => None,
     });
     cloudflare.cut_all();
+    let mut socket_back = false;
     let final_text = events.wait_for("the answer to finish", WAIT, |e| match e {
-        Event::Turn { turn: t, change: TurnChange::Finished(Status::Done), .. } if t.id == turn.id => Some(answer_text(t)),
+        Event::Connection(ConnectionState::Online) => {
+            socket_back = true;
+            None
+        }
+        Event::Turn {
+            turn: t,
+            change: TurnChange::Finished(Status::Done),
+            ..
+        } if t.id == turn.id => Some(answer_text(t)),
         _ => None,
     });
     assert_eq!(final_text, words(60));
 
     // The key forgotten while connected: the socket's next connection meets the check; the key again brings it
     // back at once, not after the rare retry.
-    events.wait_for("the device socket back", WAIT, |e| matches!(e, Event::Connection(ConnectionState::Online)).then_some(()));
+    if !socket_back {
+        events.wait_for("the device socket back", WAIT, |e| {
+            matches!(e, Event::Connection(ConnectionState::Online)).then_some(())
+        });
+    }
     client.set_app_key(None).await.unwrap();
     assert!(!client.has_app_key());
     cloudflare.cut_all();
-    events.wait_for("the socket to meet the check", WAIT, |e| challenged(e, false).then_some(()));
+    events.wait_for("the socket to meet the check", WAIT, |e| {
+        challenged(e, false).then_some(())
+    });
     client.set_app_key(Some(APP_KEY)).await.unwrap();
     events.wait_for("the device socket with the key again", WAIT, |e| {
         matches!(e, Event::Connection(ConnectionState::Online)).then_some(())

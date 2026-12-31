@@ -75,14 +75,7 @@ class EndToEndTest {
         launch()
         // The first screen (sign-in or projects) shows once the core has loaded; until then neither does.
         find(By.res(java.util.regex.Pattern.compile("sign-in|projects")), timeoutMs = 20_000)
-        if (device.hasObject(By.res("sign-in"))) {
-            find(By.res("server")).text = server
-            if (server.startsWith("http://")) find(By.res("plain-http-warning"))
-            find(By.res("username")).text = arguments.getString("username") ?: "person"
-            // Text set this way opens no keyboard, so nothing covers the button (and Back would leave the app).
-            find(By.res("password")).text = arguments.getString("password") ?: "standin-password"
-            find(By.res("sign-in")).click()
-        }
+        if (device.hasObject(By.res("sign-in"))) signIn(server)
         find(By.res("projects"), timeoutMs = 20_000)
         screenshot("01-projects")
     }
@@ -314,6 +307,140 @@ class EndToEndTest {
             refused.optString("error").contains("cannot type the control character '\\u{1b}': only text, line breaks and tabs can be typed"),
         )
         assertTrue("Home was not pressed", device.wait(Until.hasObject(By.res("settings-allow-agents")), 2_000))
+    }
+
+    /**
+     * The indicator over all apps names whoever uses the phone and goes when they are gone: the stand-in viewer
+     * watching (ended with Stop in the connection notification), then an agent asking (ended with the indicator's own
+     * Stop, which also refuses the open question).
+     */
+    @Test
+    fun n_theIndicatorShowsWhoUsesThePhoneAndStopEndsIt() {
+        startControlService()
+        home()
+        find(By.desc("Settings")).click()
+        val control = find(By.res("settings-allow-control"))
+        if (!control.isChecked) control.click()
+        val agents = find(By.res("settings-allow-agents"))
+        if (!agents.isChecked) agents.click()
+        SystemClock.sleep(1500)
+        val phone = phoneId()
+        try {
+            val session = JSONObject(request("POST", "/standin/open", JSONObject().put("device", phone).put("control", false).toString())).getInt("session")
+            allowEntireScreenSharing()
+            val watched = By.pkg(packageName).textContains("sees this screen")
+            find(watched, timeoutMs = 15_000)
+            screenshot("18-indicator-viewer")
+            device.openNotification()
+            tapNotificationStop()
+            assertTrue("Stop in the notification ends the viewer's session", device.wait(Until.gone(watched), 10_000))
+            assertTrue("the stand-in viewer's session is over", !standInSessionOpen(session))
+            device.pressBack()
+
+            var answer: String? = null
+            val approve = Thread {
+                answer = call(phone, "approve", JSONObject().put("agent", "Stand-in agent").put("task", "Tidy the home screen"))
+            }.apply { start() }
+            find(By.pkg(packageName).text("Allow"), timeoutMs = 15_000)
+            val working = By.pkg(packageName).textContains("An agent is using this phone")
+            find(working)
+            screenshot("19-indicator-agent")
+            find(By.pkg(packageName).text("Stop")).click()
+            approve.join(10_000)
+            assertTrue("Stop refuses the open question: $answer", answer?.contains("\"allowed\":false") == true)
+            // The indicator stays a few seconds after the last call (AGENT_LINGER in crates/core), then goes.
+            assertTrue("the indicator goes once the agent is gone", device.wait(Until.gone(working), 20_000))
+            screenshot("20-indicator-gone")
+        } finally {
+            home()
+            find(By.desc("Settings")).click()
+            find(By.res("settings-allow-control")).let { if (it.isChecked) it.click() }
+        }
+    }
+
+    /**
+     * A server behind Cloudflare's browser check (the stand-in started with STANDIN_APP_KEY): signing in shows the
+     * app key field with the core's explanation, a wrong key is called wrong, the right one signs in, and Settings
+     * says a key is kept. Afterwards the key is forgotten and the phone signs in to the ordinary stand-in again.
+     */
+    @Test
+    fun o_signsInThroughCloudflaresCheckWithTheAppKey() {
+        val keyed = arguments.getString("keyedServer") ?: error("Pass -e keyedServer <the stand-in behind the check>")
+        val appKey = arguments.getString("appKey") ?: error("Pass -e appKey <its key>")
+        signOut()
+        try {
+            signIn(keyed)
+            find(By.res("app-key"), timeoutMs = 20_000)
+            find(By.textContains("asks for a browser check, which an app cannot pass"))
+            screenshot("21-app-key-asked")
+            find(By.res("app-key")).text = "not-the-key"
+            find(By.res("sign-in").enabled(true)).click()
+            find(By.textContains("although the app key was sent"), timeoutMs = 20_000)
+            find(By.res("app-key")).text = appKey
+            find(By.res("sign-in").enabled(true)).click()
+            find(By.res("projects"), timeoutMs = 20_000)
+            screenshot("22-signed-in-with-app-key")
+            find(By.desc("Settings")).click()
+            val status = scrollSettingsTo(By.res("app-key-status"))
+            assertTrue("Settings says a key is kept: ${status.text}", status.text.startsWith("Kept on this phone"))
+            screenshot("23-settings-app-key")
+            scrollSettingsTo(By.text("Forget key")).click()
+            find(By.text("Save key"))
+            assertTrue("the key is forgotten", scrollSettingsTo(By.res("app-key-status")).text.startsWith("None"))
+        } finally {
+            signOut()
+            signIn(server)
+            find(By.res("projects"), timeoutMs = 20_000)
+        }
+    }
+
+    /** Fills in the sign-in screen for `address` with the stand-in's account and signs in. */
+    private fun signIn(address: String) {
+        find(By.res("server"), timeoutMs = 20_000).text = address
+        if (address.startsWith("http://")) find(By.res("plain-http-warning"))
+        find(By.res("username")).text = arguments.getString("username") ?: "person"
+        // Text set this way opens no keyboard, so nothing covers the button (and Back would leave the app).
+        find(By.res("password")).text = arguments.getString("password") ?: "standin-password"
+        find(By.res("sign-in")).click()
+    }
+
+    /** From wherever the app is to its sign-in screen, through Settings' Sign out when signed in. */
+    private fun signOut() {
+        launch()
+        find(By.res(java.util.regex.Pattern.compile("sign-in|projects")), timeoutMs = 20_000)
+        if (device.hasObject(By.res("sign-in"))) return
+        find(By.desc("Settings")).click()
+        scrollSettingsTo(By.res("sign-out")).click()
+        find(By.res("sign-in"), timeoutMs = 20_000)
+    }
+
+    /** Scrolls Settings down until `selector` shows. */
+    private fun scrollSettingsTo(selector: BySelector): UiObject2 =
+        device.findObject(selector) ?: find(By.res("settings-allow-agents")).parent.scrollUntil(Direction.DOWN, Until.findObject(selector))
+            ?: throw AssertionError("Not in Settings: $selector")
+
+    /** Android's screen-sharing dialog for AgentHub: the whole screen (not one app), then Start. */
+    private fun allowEntireScreenSharing() {
+        val start = find(By.pkg("com.android.systemui").res("android:id/button1"), timeoutMs = 15_000)
+        device.findObject(By.pkg("com.android.systemui").res("com.android.systemui:id/screen_share_mode_spinner"))?.let { spinner ->
+            spinner.click()
+            find(By.pkg("com.android.systemui").text(java.util.regex.Pattern.compile("(?i).*entire screen.*"))).click()
+        }
+        (device.findObject(By.pkg("com.android.systemui").res("android:id/button1")) ?: start).click()
+    }
+
+    /** The Stop action of AgentHub's connection notification in the open shade, expanding it when needed. */
+    private fun tapNotificationStop() {
+        val stop = By.pkg("com.android.systemui").text(java.util.regex.Pattern.compile("(?i)stop"))
+        val action = device.wait(Until.findObject(stop), 5_000) ?: run {
+            find(By.pkg("com.android.systemui").textContains("can see this screen")).swipe(Direction.DOWN, 1f)
+            find(stop)
+        }
+        action.click()
+    }
+
+    private fun standInSessionOpen(session: Int): Boolean = JSONObject(get("/standin/state")).getJSONArray("sessions").let { list ->
+        (0 until list.length()).map(list::getJSONObject).any { it.getInt("id") == session && it.getBoolean("open") }
     }
 
     // ------------------------------------------------------------ helpers

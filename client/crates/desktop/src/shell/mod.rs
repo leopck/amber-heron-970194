@@ -34,7 +34,7 @@ use url::Url;
 
 use login::LoginError;
 use preferences::{DevicePreferences, Preferences};
-pub use session::Session;
+pub use session::{Session, SignInAttempt};
 use session::ClientId;
 use tray::TrayAction;
 
@@ -179,8 +179,6 @@ pub fn update_preferences(cx: &mut App, change: impl FnOnce(&mut Preferences)) {
         })
         .detach();
 }
-
-pub use session::SignInAttempt;
 
 /// Signs in. When Cloudflare Access stands in front of the server, its login opens first and the sign-in is tried
 /// once more afterwards.

@@ -65,6 +65,31 @@ final class ScreenshotTests: XCTestCase {
         snapshot("5-remote-screen")
     }
 
+    /// A server behind Cloudflare's browser check: signing in is stopped and the app asks for the app key; with the
+    /// key, signing in works. Runs against a stand-in started with STANDIN_APP_KEY (TEST_RUNNER_AGENTHUB_KEYED_SERVER
+    /// and TEST_RUNNER_AGENTHUB_APP_KEY).
+    func testSigningInPastCloudflaresBrowserCheck() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let keyedServer = environment["AGENTHUB_KEYED_SERVER"], !keyedServer.isEmpty,
+              let appKey = environment["AGENTHUB_APP_KEY"], !appKey.isEmpty else {
+            throw XCTSkip("Set TEST_RUNNER_AGENTHUB_KEYED_SERVER and TEST_RUNNER_AGENTHUB_APP_KEY")
+        }
+        app.terminate()
+        app.launch()
+        let username = environment["AGENTHUB_USERNAME"] ?? "", password = environment["AGENTHUB_PASSWORD"] ?? ""
+        fillSignIn(server: keyedServer, username: username, password: password)
+        app.buttons["sign-in"].tap()
+        let keyField = app.secureTextFields["app-key"]
+        XCTAssertTrue(keyField.waitForExistence(timeout: 20), "the app asks for the app key")
+        snapshot("7-app-key-asked")
+        keyField.tap()
+        keyField.typeText(appKey)
+        // Address, name and password are still filled in from the first try.
+        app.buttons["sign-in"].tap()
+        XCTAssertTrue(element("projects").waitForExistence(timeout: 20), "signing in works with the key")
+        snapshot("8-signed-in-with-app-key")
+    }
+
     /// Flicks through the long conversation and records frame times and hitches (Xcode's scrolling metric). On a
     /// simulator the numbers show the app's own work per frame, not what a real iPhone's display would show.
     func testScrollingALongConversation() throws {
@@ -88,6 +113,13 @@ final class ScreenshotTests: XCTestCase {
     }
 
     private func signIn(server: String, username: String, password: String) {
+        fillSignIn(server: server, username: username, password: password)
+        snapshot("0-sign-in")
+        app.buttons["sign-in"].tap()
+        allowNotifications()
+    }
+
+    private func fillSignIn(server: String, username: String, password: String) {
         let serverField = app.textFields["server"]
         XCTAssertTrue(serverField.waitForExistence(timeout: 20), "the sign-in screen appears")
         serverField.tap()
@@ -96,9 +128,6 @@ final class ScreenshotTests: XCTestCase {
         app.textFields["username"].typeText(username)
         app.secureTextFields["password"].tap()
         app.secureTextFields["password"].typeText(password)
-        snapshot("0-sign-in")
-        app.buttons["sign-in"].tap()
-        allowNotifications()
     }
 
     /// After signing in the app asks to send notifications; the system's alert belongs to SpringBoard.

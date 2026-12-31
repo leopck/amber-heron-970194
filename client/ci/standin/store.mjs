@@ -98,6 +98,8 @@ export function newTurn(store, conversationId, prompt, { attachmentIds = [], sta
   const turn = {
     id: uid(), conversation_id: conversationId, prompt, mode: 'single', evaluator: null, status, created_at: created,
     generated_files: '[]', accounts: JSON.stringify([ACCOUNT_ID]), options: '{}',
+    // Who asked (the signed-in person), and that neither an agent nor a scheduled task started it.
+    requested_by: store.user.id, started_by_agent: 0, task_name: null, task_written_by_agent: 0,
     attachments: attachmentIds.map((id) => store.attachments.get(id)?.meta).filter(Boolean), files: [],
     projectId: conversation.project_id,
     responses: [{

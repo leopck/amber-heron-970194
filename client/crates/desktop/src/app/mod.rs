@@ -103,7 +103,10 @@ pub fn run(options: Options, cx: &mut App) {
 
 #[cfg(debug_assertions)]
 fn sign_in_at_start(sign_in: SignIn, cx: &mut App) {
-    let signing_in = crate::shell::sign_in(sign_in.server, sign_in.username, sign_in.password, cx);
+    let signing_in = crate::shell::sign_in(
+        crate::shell::SignInAttempt { server: sign_in.server, username: sign_in.username, password: sign_in.password, app_key: None },
+        cx,
+    );
     cx.spawn(async move |_| {
         if let Err(e) = signing_in.await {
             log::error!("signing in at start failed: {e}");

@@ -58,6 +58,8 @@ jobs:
       - name: Start the AgentHub stand-in
         run: |
           STANDIN_PORT=8787 STANDIN_LONG_TURNS=400 nohup node client/ci/standin/server.mjs > "$RUNNER_TEMP/standin.log" 2>&1 &
+          # The same stand-in behind a Cloudflare-like browser check, for the app-key test.
+          STANDIN_PORT=8788 STANDIN_APP_KEY=standin-app-key nohup node client/ci/standin/server.mjs > "$RUNNER_TEMP/standin-keyed.log" 2>&1 &
           for _ in $(seq 50); do curl -sf http://127.0.0.1:8787/api/health >/dev/null && exit 0; sleep 0.2; done
           cat "$RUNNER_TEMP/standin.log"; exit 1
       - name: Build once, test on an iPhone and an iPad simulator

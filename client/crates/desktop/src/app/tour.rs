@@ -219,7 +219,11 @@ fn start_quiet(options: &TourOptions, cx: &mut App) -> Result<(), TourError> {
     })
     .detach();
     let sign_in = options.sign_in.clone();
-    shell::sign_in(sign_in.server, sign_in.username, sign_in.password, cx).detach();
+    shell::sign_in(
+        shell::SignInAttempt { server: sign_in.server, username: sign_in.username, password: sign_in.password, app_key: None },
+        cx,
+    )
+    .detach();
     Ok(())
 }
 
