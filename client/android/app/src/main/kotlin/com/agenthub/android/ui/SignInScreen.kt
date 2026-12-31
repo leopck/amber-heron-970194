@@ -29,6 +29,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.agenthub.android.app
+import com.agenthub.kit.CloudflareChallengeException
 import com.agenthub.kit.CoreException
 import com.agenthub.kit.ServerAddress
 import com.agenthub.kit.ServerAddressException
@@ -45,6 +46,8 @@ fun SignInScreen(onSignedIn: () -> Unit) {
     val scope = rememberCoroutineScope()
     var form by rememberSaveable(stateSaver = signInFormSaver) { mutableStateOf(SignInForm(app.settings.server?.origin.orEmpty())) }
     var error by rememberSaveable { mutableStateOf<String?>(null) }
+    // Cloudflare's browser check stopped the sign-in: the app key field shows from then on.
+    var needsAppKey by rememberSaveable { mutableStateOf(false) }
     // Not saved: after Android restarted the app no sign-in is running any more.
     var busy by remember { mutableStateOf(false) }
 
@@ -63,13 +66,18 @@ fun SignInScreen(onSignedIn: () -> Unit) {
                     app.connection.stop()
                     app.settings.server = address
                 }
-                val user = app.connection.start(address).login(form.username.trim(), form.password)
+                val core = app.connection.start(address)
+                if (form.appKey.isNotBlank()) core.setAppKey(form.appKey.trim())
+                val user = core.login(form.username.trim(), form.password)
                 if (user.mustChangePassword) {
                     error = "This account still has a temporary password. Set a new one on the AgentHub website first."
                 } else {
                     app.connection.signedIn()
                     onSignedIn()
                 }
+            } catch (e: CloudflareChallengeException) {
+                needsAppKey = true
+                error = e.message
             } catch (e: CoreException) {
                 error = e.message
             } finally {
@@ -107,6 +115,15 @@ fun SignInScreen(onSignedIn: () -> Unit) {
                 visualTransformation = PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
             )
+            if (needsAppKey) {
+                OutlinedTextField(
+                    form.appKey, { form = form.copy(appKey = it) }, Modifier.fillMaxWidth().testTag("app-key"),
+                    label = { Text("App key") }, singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                    supportingText = { Text("Sent only to this server, over https. You can change it later in Settings.") },
+                )
+            }
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             Button(
                 onClick = ::signIn,

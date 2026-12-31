@@ -15,8 +15,8 @@ use crate::config::{Capability, DeviceInfo};
 use crate::error::{Error, Result};
 use crate::event::{Event, SessionEvent};
 use crate::host::{
-    APPROVAL_TIMEOUT, Call, CallAnswer, CancelToken, DeviceHost, FrameSink, FrameTarget, InputEvent, ScreenSize, SessionInfo,
-    SessionKind,
+    APPROVAL_TIMEOUT, Call, CallAnswer, CancelToken, DeviceHost, FrameSink, FrameTarget,
+    InputEvent, ScreenSize, SessionInfo, SessionKind,
 };
 use crate::net::http::EventSink;
 use crate::screen::{DEFAULT_QUALITY, Frame, Rect, ScreenEncoder, write_picture_frame};
@@ -29,6 +29,8 @@ const MAX_MISSED_RECTS: usize = 64;
 /// The agent stays on the indicator this long after its last call, so it does not flicker between steps.
 const AGENT_LINGER: Duration = Duration::from_secs(8);
 const AGENT_NAME: &str = "Agent";
+/// `look` and `show` are answered by then, so the agent hears why before the server's 10 s run out.
+const QUICK_CALL_DEADLINE: Duration = Duration::from_secs(9);
 const STOPPED_HERE: &str = "The person stopped the agent on the device";
 
 /// Only an explicit, timely "allowed" lets an agent in.
@@ -94,7 +96,11 @@ impl Missed {
             (Missed::Nothing, Some(rects)) => Missed::Rects(rects.to_vec()),
             (Missed::Rects(mut known), Some(rects)) => {
                 known.extend_from_slice(rects);
-                if known.len() > MAX_MISSED_RECTS { Missed::Everything } else { Missed::Rects(known) }
+                if known.len() > MAX_MISSED_RECTS {
+                    Missed::Everything
+                } else {
+                    Missed::Rects(known)
+                }
             }
         };
     }
@@ -111,7 +117,11 @@ impl OwnedFrame {
     /// 120 Hz is not copied whole 120 times a second.
     fn store(slot: &mut Option<OwnedFrame>, frame: &Frame<'_>) {
         match (slot.as_mut(), frame.dirty) {
-            (Some(owned), Some(dirty)) if (owned.width, owned.height) == (frame.width, frame.height) => owned.copy_rects(frame, dirty),
+            (Some(owned), Some(dirty))
+                if (owned.width, owned.height) == (frame.width, frame.height) =>
+            {
+                owned.copy_rects(frame, dirty)
+            }
             _ => *slot = Some(OwnedFrame::copy(frame)),
         }
     }
@@ -121,20 +131,35 @@ impl OwnedFrame {
         for y in 0..frame.height {
             bgra.extend_from_slice(frame.row(y, 0, frame.width));
         }
-        OwnedFrame { width: frame.width, height: frame.height, bgra }
+        OwnedFrame {
+            width: frame.width,
+            height: frame.height,
+            bgra,
+        }
     }
 
     fn copy_rects(&mut self, frame: &Frame<'_>, dirty: &[Rect]) {
-        for rect in dirty.iter().map(|r| r.clamp_to(self.width, self.height)).filter(|r| !r.is_empty()) {
+        for rect in dirty
+            .iter()
+            .map(|r| r.clamp_to(self.width, self.height))
+            .filter(|r| !r.is_empty())
+        {
             for y in rect.y..rect.bottom() {
                 let start = (y as usize * self.width as usize + rect.x as usize) * 4;
-                self.bgra[start..start + rect.w as usize * 4].copy_from_slice(frame.row(y, rect.x, rect.w));
+                self.bgra[start..start + rect.w as usize * 4]
+                    .copy_from_slice(frame.row(y, rect.x, rect.w));
             }
         }
     }
 
     fn frame<'a>(&'a self, dirty: Option<&'a [Rect]>) -> Frame<'a> {
-        Frame { width: self.width, height: self.height, stride: self.width as usize * 4, bgra: &self.bgra, dirty }
+        Frame {
+            width: self.width,
+            height: self.height,
+            stride: self.width as usize * 4,
+            bgra: &self.bgra,
+            dirty,
+        }
     }
 }
 
@@ -145,7 +170,10 @@ impl HostedSession {
 
     /// Encodes `frame` with what was missed before it and sends what changed.
     fn send(&mut self, id: u32, frame: &Frame<'_>, outbox: &Outbox) -> Result<()> {
-        let size = ScreenSize { width: frame.width, height: frame.height };
+        let size = ScreenSize {
+            width: frame.width,
+            height: frame.height,
+        };
         if size != self.screen {
             self.screen = size;
             outbox.send_json(&json!({"t": "session.screen", "session": id, "screen": size}))?;
@@ -159,7 +187,13 @@ impl HostedSession {
             }
             _ => None,
         };
-        let Some(rects) = self.encoder.encode(&Frame { dirty: dirty.as_deref(), ..*frame })? else { return Ok(()) };
+        let Some(rects) = self.encoder.encode(&Frame {
+            dirty: dirty.as_deref(),
+            ..*frame
+        })?
+        else {
+            return Ok(());
+        };
         self.seq = self.seq.wrapping_add(1);
         outbox.send_binary(write_picture_frame(id, self.seq, &rects))
     }
@@ -171,7 +205,10 @@ impl FrameTarget for HostingInner {
             return;
         }
         OwnedFrame::store(&mut lock(&self.latest), frame);
-        let sessions: Vec<(u32, Arc<Mutex<HostedSession>>)> = lock(&self.sessions).iter().map(|(id, s)| (*id, s.clone())).collect();
+        let sessions: Vec<(u32, Arc<Mutex<HostedSession>>)> = lock(&self.sessions)
+            .iter()
+            .map(|(id, s)| (*id, s.clone()))
+            .collect();
         for (id, session) in sessions {
             let mut session = lock(&session);
             if session.in_flight() >= MAX_IN_FLIGHT {
@@ -226,7 +263,9 @@ impl Hosting {
         let this = self.clone();
         self.inner.runtime.spawn_blocking(move || {
             if let Err(e) = this.accept(session, from, control) {
-                let _ = this.inner.outbox.send_json(&json!({"t": "session.refuse", "session": session, "reason": e.to_string()}));
+                let _ = this.inner.outbox.send_json(
+                    &json!({"t": "session.refuse", "session": session, "reason": e.to_string()}),
+                );
             }
         });
     }
@@ -235,10 +274,15 @@ impl Hosting {
         if let Some(reason) = self.blocked() {
             return Err(Error::Refused(reason));
         }
-        let host = self.host().ok_or_else(|| Error::Refused("This device is not sharing its screen".into()))?;
+        let host = self
+            .host()
+            .ok_or_else(|| Error::Refused("This device is not sharing its screen".into()))?;
         let device = lock(&self.inner.device).clone();
         if !device.allow_control || !device.caps.contains(&Capability::Screen) {
-            return Err(Error::Refused(format!("Allow control is off on {}", device.name)));
+            return Err(Error::Refused(format!(
+                "Allow control is off on {}",
+                device.name
+            )));
         }
         let screen = host.screen()?;
         let control = control && device.caps.contains(&Capability::Input);
@@ -263,12 +307,17 @@ impl Hosting {
             lock(&self.inner.sessions).remove(&id);
             return Err(Error::Refused(reason));
         }
-        self.inner.outbox.send_json(&json!({"t": "session.accept", "session": id, "screen": screen}))?;
+        self.inner
+            .outbox
+            .send_json(&json!({"t": "session.accept", "session": id, "screen": screen}))?;
         if first {
             *lock(&self.inner.latest) = None;
             if let Err(e) = host.start_capture(FrameSink::new(self.inner.clone())) {
                 lock(&self.inner.sessions).remove(&id);
-                let _ = self.inner.outbox.send_json(&json!({"t": "session.close", "session": id}));
+                let _ = self
+                    .inner
+                    .outbox
+                    .send_json(&json!({"t": "session.close", "session": id}));
                 return Err(e);
             }
             // Starting may wait for the person (Android's consent): a viewer who left meanwhile found nothing to
@@ -287,7 +336,9 @@ impl Hosting {
     /// Sends the newest frame to a viewer that has room for it.
     fn send_latest(&self, id: u32, session: &Mutex<HostedSession>) {
         let mut session = lock(session);
-        if session.in_flight() >= MAX_IN_FLIGHT || matches!(session.missed, Missed::Nothing) && session.seq > 0 {
+        if session.in_flight() >= MAX_IN_FLIGHT
+            || matches!(session.missed, Missed::Nothing) && session.seq > 0
+        {
             return;
         }
         let latest = lock(&self.inner.latest);
@@ -297,12 +348,16 @@ impl Hosting {
     }
 
     pub(crate) fn on_ack(&self, id: u32, seq: u32, lost: bool) {
-        let Some(session) = lock(&self.inner.sessions).get(&id).cloned() else { return };
+        let Some(session) = lock(&self.inner.sessions).get(&id).cloned() else {
+            return;
+        };
         let this = self.clone();
         self.inner.runtime.spawn_blocking(move || {
             {
                 let mut state = lock(&session);
-                if seq.wrapping_sub(state.acked) as i32 > 0 && seq.wrapping_sub(state.seq) as i32 <= 0 {
+                if seq.wrapping_sub(state.acked) as i32 > 0
+                    && seq.wrapping_sub(state.seq) as i32 <= 0
+                {
                     state.acked = seq;
                 }
                 if lost {
@@ -324,7 +379,9 @@ impl Hosting {
             let session = lock(s);
             session.control && session.seq > 0
         });
-        let Some(host) = self.host().filter(|_| allowed) else { return };
+        let Some(host) = self.host().filter(|_| allowed) else {
+            return;
+        };
         self.inner.runtime.spawn_blocking(move || {
             if let Err(e) = host.input(&events) {
                 log::warn!("input on this device failed: {e}");
@@ -351,7 +408,9 @@ impl Hosting {
     fn forget_screen(&self) {
         *lock(&self.inner.latest) = None;
         if let Some(host) = self.host() {
-            self.inner.runtime.spawn_blocking(move || host.stop_capture());
+            self.inner
+                .runtime
+                .spawn_blocking(move || host.stop_capture());
         }
     }
 
@@ -359,7 +418,9 @@ impl Hosting {
     /// there anyway).
     pub(crate) fn end_session(&self, id: u32) -> Result<()> {
         self.on_closed(id);
-        self.inner.outbox.send_json(&json!({"t": "session.close", "session": id}))
+        self.inner
+            .outbox
+            .send_json(&json!({"t": "session.close", "session": id}))
     }
 
     /// The connection is gone or the host changed: every session and call ends.
@@ -393,7 +454,11 @@ impl Hosting {
             _ => None,
         };
         let (Ok(call), Some(host), None) = (call, host, refusal.clone()) else {
-            let answer = if is_approval { Ok(CallAnswer::Approval(false)) } else { Err(refusal.unwrap_or_default()) };
+            let answer = if is_approval {
+                Ok(CallAnswer::Approval(false))
+            } else {
+                Err(refusal.unwrap_or_default())
+            };
             return self.answer(id, answer);
         };
         let token = CancelToken::new();
@@ -403,15 +468,38 @@ impl Hosting {
         }
         // Every call counts, the first approval question too: the device listens for Esc twice while one runs.
         self.agent_started(id);
+        if matches!(call, Call::Look { .. } | Call::Show { .. }) {
+            self.answer_late_calls(id, token.clone());
+        }
         let this = self.clone();
         self.inner.runtime.spawn_blocking(move || {
-            let answer = host.call(call, token.clone());
-            let answer = if is_approval { Ok(approval(answer, &token)) } else { answer.map_err(|e| e.to_string()) };
+            // A host that panics (a Rust one, or a phone's through the bindings) still gets the call answered.
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                host.call(call, token.clone())
+            }))
+            .unwrap_or_else(|_| Err(Error::Device("The device failed while answering".into())));
+            let answer = if is_approval {
+                Ok(approval(answer, &token))
+            } else {
+                answer.map_err(|e| e.to_string())
+            };
             let still_wanted = lock(&this.inner.calls).remove(&id).is_some();
             if still_wanted && !token.is_cancelled() {
                 this.answer(id, answer);
             }
             this.agent_finished();
+        });
+    }
+
+    /// A look or show that hangs on the device is answered before the server gives up on it (10 s).
+    fn answer_late_calls(&self, id: u32, token: CancelToken) {
+        let this = self.clone();
+        self.inner.runtime.spawn(async move {
+            tokio::time::sleep(QUICK_CALL_DEADLINE).await;
+            if lock(&this.inner.calls).remove(&id).is_some() {
+                token.cancel();
+                this.answer(id, Err("The device did not answer in time".into()));
+            }
         });
     }
 
@@ -446,10 +534,17 @@ impl Hosting {
 
     /// While `reason` is set, this device takes no sessions, calls or input; becoming blocked ends what runs.
     pub(crate) fn set_blocked(&self, reason: Option<String>) {
-        let was_blocked = std::mem::replace(&mut *lock(&self.inner.blocked), reason.clone()).is_some();
-        let Some(reason) = reason.filter(|_| !was_blocked) else { return };
+        let was_blocked =
+            std::mem::replace(&mut *lock(&self.inner.blocked), reason.clone()).is_some();
+        let Some(reason) = reason.filter(|_| !was_blocked) else {
+            return;
+        };
         self.end_calls(&reason);
-        for session in self.sessions().iter().filter(|s| s.kind != SessionKind::Agent) {
+        for session in self
+            .sessions()
+            .iter()
+            .filter(|s| s.kind != SessionKind::Agent)
+        {
             if let Err(e) = self.end_session(session.id) {
                 log::info!("session {} ended here only ({e})", session.id);
             }
@@ -463,7 +558,10 @@ impl Hosting {
     }
 
     fn answer(&self, id: u32, answer: std::result::Result<CallAnswer, String>) {
-        let _ = self.inner.outbox.send_binary(protocol::answer_frame(id, answer));
+        let _ = self
+            .inner
+            .outbox
+            .send_binary(protocol::answer_frame(id, answer));
     }
 
     fn agent_started(&self, id: u32) {
@@ -495,7 +593,8 @@ impl Hosting {
             tokio::time::sleep(AGENT_LINGER).await;
             let gone = {
                 let mut agent = lock(&this.inner.agent);
-                let quiet = agent.running == 0 && this.inner.agent_generation.load(Ordering::SeqCst) == generation;
+                let quiet = agent.running == 0
+                    && this.inner.agent_generation.load(Ordering::SeqCst) == generation;
                 quiet && agent.visible.take().is_some()
             };
             if gone {
@@ -509,13 +608,25 @@ impl Hosting {
             .iter()
             .map(|(id, session)| {
                 let session = lock(session);
-                let kind = if session.control { SessionKind::Control } else { SessionKind::View };
-                SessionInfo { id: *id, from: session.from.clone(), kind }
+                let kind = if session.control {
+                    SessionKind::Control
+                } else {
+                    SessionKind::View
+                };
+                SessionInfo {
+                    id: *id,
+                    from: session.from.clone(),
+                    kind,
+                }
             })
             .collect();
         list.sort_by_key(|s| s.id);
         if let Some(id) = lock(&self.inner.agent).visible {
-            list.push(SessionInfo { id, from: AGENT_NAME.into(), kind: SessionKind::Agent });
+            list.push(SessionInfo {
+                id,
+                from: AGENT_NAME.into(),
+                kind: SessionKind::Agent,
+            });
         }
         list
     }
@@ -533,8 +644,8 @@ impl Hosting {
 mod tests {
     use super::*;
     use crate::config::{Platform, PushRegistration};
-    use std::sync::atomic::AtomicBool;
     use crate::screen::{ScreenImage, read_picture_frame};
+    use std::sync::atomic::AtomicBool;
     use tokio::sync::mpsc;
     use tokio_tungstenite::tungstenite::Message;
 
@@ -549,7 +660,10 @@ mod tests {
 
     impl DeviceHost for CapturingHost {
         fn screen(&self) -> Result<ScreenSize> {
-            Ok(ScreenSize { width: W, height: H })
+            Ok(ScreenSize {
+                width: W,
+                height: H,
+            })
         }
         fn start_capture(&self, sink: FrameSink) -> Result<()> {
             *lock(&self.sink) = Some(sink);
@@ -579,16 +693,27 @@ mod tests {
     }
 
     fn push(sink: &FrameSink, pixels: &[u8], dirty: &[Rect]) {
-        sink.push(&Frame { width: W, height: H, stride: (W * 4) as usize, bgra: pixels, dirty: Some(dirty) });
+        sink.push(&Frame {
+            width: W,
+            height: H,
+            stride: (W * 4) as usize,
+            bgra: pixels,
+            dirty: Some(dirty),
+        });
     }
 
     fn tile(n: u32) -> Rect {
         Rect::new(n * 64, 0, 64, 64)
     }
 
-    async fn next_picture(messages: &mut mpsc::UnboundedReceiver<Message>) -> crate::screen::PictureFrame {
+    async fn next_picture(
+        messages: &mut mpsc::UnboundedReceiver<Message>,
+    ) -> crate::screen::PictureFrame {
         loop {
-            let message = tokio::time::timeout(Duration::from_secs(5), messages.recv()).await.expect("a picture").expect("open");
+            let message = tokio::time::timeout(Duration::from_secs(5), messages.recv())
+                .await
+                .expect("a picture")
+                .expect("open");
             if let Message::Binary(data) = message {
                 return read_picture_frame(&data).unwrap();
             }
@@ -610,12 +735,32 @@ mod tests {
             allow_agents: true,
             push: PushRegistration::Keep,
         };
-        let secrets = Arc::new(crate::secret::FileSecretStore::new(std::env::temp_dir().join(format!("agenthub-hosting-{}", std::process::id()))));
-        let stop = Arc::new(PendingStop::load(Arc::new(crate::net::credentials::Credentials::load(secrets).unwrap())));
-        (Hosting::new(outbox, Arc::new(|_| {}), Handle::current(), Arc::new(Mutex::new(device)), stop), messages)
+        let secrets = Arc::new(crate::secret::FileSecretStore::new(
+            std::env::temp_dir().join(format!("agenthub-hosting-{}", std::process::id())),
+        ));
+        let stop = Arc::new(PendingStop::load(Arc::new(
+            crate::net::credentials::Credentials::load(secrets).unwrap(),
+        )));
+        (
+            Hosting::new(
+                outbox,
+                Arc::new(|_| {}),
+                Handle::current(),
+                Arc::new(Mutex::new(device)),
+                stop,
+            ),
+            messages,
+        )
     }
 
-    fn hosting_with_session(control: bool) -> (Hosting, Arc<CapturingHost>, FrameSink, mpsc::UnboundedReceiver<Message>) {
+    fn hosting_with_session(
+        control: bool,
+    ) -> (
+        Hosting,
+        Arc<CapturingHost>,
+        FrameSink,
+        mpsc::UnboundedReceiver<Message>,
+    ) {
         let (hosting, messages) = bare_hosting();
         let host = Arc::new(CapturingHost::default());
         hosting.set_host(Some(host.clone()));
@@ -627,10 +772,17 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_control_session_takes_no_input_before_its_first_picture() {
         let (hosting, host, sink, mut messages) = hosting_with_session(true);
-        let click = InputEvent::Down { x: 5, y: 5, button: crate::host::MouseButton::Left };
+        let click = InputEvent::Down {
+            x: 5,
+            y: 5,
+            button: crate::host::MouseButton::Left,
+        };
         hosting.on_input(7, vec![click.clone()]);
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(lock(&host.inputs).is_empty(), "input before capture runs is dropped");
+        assert!(
+            lock(&host.inputs).is_empty(),
+            "input before capture runs is dropped"
+        );
 
         push(&sink, &screen(&[]), &[Rect::new(0, 0, W, H)]);
         next_picture(&mut messages).await;
@@ -656,17 +808,32 @@ mod tests {
         // Two pictures in flight: these two frames are left out, each with its own changed tile.
         push(&sink, &screen(&[0, 1]), &[tile(1)]);
         push(&sink, &screen(&[0, 1, 2]), &[tile(2)]);
-        assert!(messages.try_recv().is_err(), "nothing is sent while two pictures are in flight");
+        assert!(
+            messages.try_recv().is_err(),
+            "nothing is sent while two pictures are in flight"
+        );
 
         hosting.on_ack(7, first.seq, false);
         let third = next_picture(&mut messages).await;
-        assert_eq!(third.rects.iter().map(|r| r.rect).collect::<Vec<_>>(), vec![Rect::new(64, 0, 128, 64)]);
+        assert_eq!(
+            third.rects.iter().map(|r| r.rect).collect::<Vec<_>>(),
+            vec![Rect::new(64, 0, 128, 64)]
+        );
         for picture in [first, second, third] {
             viewer.apply(&picture.rects).unwrap();
         }
         let expected = screen(&[0, 1, 2]);
-        let worst = viewer.bgra().iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
-        assert!(worst <= 8, "the viewer ends with the last frame (worst error {worst})");
+        let worst = viewer
+            .bgra()
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
+        assert!(
+            worst <= 8,
+            "the viewer ends with the last frame (worst error {worst})"
+        );
     }
 
     /// The longest a test host waits for its release before the test fails (instead of hanging the runner).
@@ -683,7 +850,10 @@ mod tests {
             if cancel.is_some_and(CancelToken::is_cancelled) {
                 return;
             }
-            assert!(std::time::Instant::now() < deadline, "the test never released the host within {RELEASE_DEADLINE:?}");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the test never released the host within {RELEASE_DEADLINE:?}"
+            );
         }
     }
 
@@ -705,7 +875,10 @@ mod tests {
             if let Some(wait) = lock(&self.screen_release).take() {
                 wait_for_release(&wait, None);
             }
-            Ok(ScreenSize { width: W, height: H })
+            Ok(ScreenSize {
+                width: W,
+                height: H,
+            })
         }
         fn start_capture(&self, _: FrameSink) -> Result<()> {
             self.start_called.store(true, Ordering::SeqCst);
@@ -747,61 +920,119 @@ mod tests {
     async fn a_viewer_who_leaves_while_capture_starts_leaves_no_capture_running() {
         let (hosting, _messages) = bare_hosting();
         let (release, wait) = std::sync::mpsc::channel();
-        let host = Arc::new(WaitingHost { start_release: Mutex::new(Some(wait)), ..WaitingHost::default() });
+        let host = Arc::new(WaitingHost {
+            start_release: Mutex::new(Some(wait)),
+            ..WaitingHost::default()
+        });
         hosting.set_host(Some(host.clone()));
         let accepting = hosting.clone();
-        let accepted = tokio::task::spawn_blocking(move || accepting.accept(7, "Viewer".into(), false));
-        until("capture to be asked for", || host.start_called.load(Ordering::SeqCst)).await;
+        let accepted =
+            tokio::task::spawn_blocking(move || accepting.accept(7, "Viewer".into(), false));
+        until("capture to be asked for", || {
+            host.start_called.load(Ordering::SeqCst)
+        })
+        .await;
         hosting.on_closed(7);
         tokio::time::sleep(Duration::from_millis(100)).await;
         release.send(()).unwrap();
-        tokio::time::timeout(RELEASE_DEADLINE, accepted).await.expect("accept ended").unwrap().unwrap();
+        tokio::time::timeout(RELEASE_DEADLINE, accepted)
+            .await
+            .expect("accept ended")
+            .unwrap()
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!host.capturing.load(Ordering::SeqCst), "nobody watches: capture must not run");
+        assert!(
+            !host.capturing.load(Ordering::SeqCst),
+            "nobody watches: capture must not run"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_first_approval_question_counts_as_an_agent_on_the_device() {
         let (hosting, _messages) = bare_hosting();
         let (release, wait) = std::sync::mpsc::channel();
-        let host = Arc::new(WaitingHost { call_release: Mutex::new(Some(wait)), ..WaitingHost::default() });
+        let host = Arc::new(WaitingHost {
+            call_release: Mutex::new(Some(wait)),
+            ..WaitingHost::default()
+        });
         hosting.set_host(Some(host));
-        hosting.on_call(1, Ok(Call::Approve { agent: "a".into(), task: "t".into() }));
+        hosting.on_call(
+            1,
+            Ok(Call::Approve {
+                agent: "a".into(),
+                task: "t".into(),
+            }),
+        );
         let mut shown = false;
         for _ in 0..100 {
-            shown = hosting.sessions().iter().any(|s| s.kind == SessionKind::Agent);
+            shown = hosting
+                .sessions()
+                .iter()
+                .any(|s| s.kind == SessionKind::Agent);
             if shown {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         release.send(()).unwrap();
-        assert!(shown, "while the question is open, an agent is on the device");
+        assert!(
+            shown,
+            "while the question is open, an agent is on the device"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_blocked_device_ends_what_runs_and_refuses_what_comes() {
         let (hosting, mut messages) = bare_hosting();
         let (_keep_running, wait) = std::sync::mpsc::channel::<()>();
-        hosting.set_host(Some(Arc::new(WaitingHost { call_release: Mutex::new(Some(wait)), ..WaitingHost::default() })));
+        hosting.set_host(Some(Arc::new(WaitingHost {
+            call_release: Mutex::new(Some(wait)),
+            ..WaitingHost::default()
+        })));
         hosting.accept(7, "Viewer".into(), true).unwrap();
         hosting.on_call(3, Ok(Call::Look { edge: 100 }));
-        until("the call to run", || lock(&hosting.inner.calls).contains_key(&3)).await;
+        until("the call to run", || {
+            lock(&hosting.inner.calls).contains_key(&3)
+        })
+        .await;
 
         let reason = "Another person is using this computer";
         hosting.set_blocked(Some(reason.into()));
-        assert!(hosting.sessions().iter().all(|s| s.kind == SessionKind::Agent), "the viewer's session ended");
+        assert!(
+            hosting
+                .sessions()
+                .iter()
+                .all(|s| s.kind == SessionKind::Agent),
+            "the viewer's session ended"
+        );
         let mut sent = Vec::new();
         while let Ok(message) = messages.try_recv() {
             sent.push(message.into_data());
         }
-        let said = |what: &str| sent.iter().any(|m| String::from_utf8_lossy(m).contains(what));
-        assert!(said("session.close") && said(reason), "the session closed and the call answered with the reason");
+        let said = |what: &str| {
+            sent.iter()
+                .any(|m| String::from_utf8_lossy(m).contains(what))
+        };
+        assert!(
+            said("session.close") && said(reason),
+            "the session closed and the call answered with the reason"
+        );
 
-        hosting.on_call(4, Ok(Call::Approve { agent: "a".into(), task: "t".into() }));
-        let refused = tokio::time::timeout(Duration::from_secs(2), messages.recv()).await.unwrap().unwrap();
+        hosting.on_call(
+            4,
+            Ok(Call::Approve {
+                agent: "a".into(),
+                task: "t".into(),
+            }),
+        );
+        let refused = tokio::time::timeout(Duration::from_secs(2), messages.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert!(String::from_utf8_lossy(&refused.into_data()).contains(r#""allowed":false"#));
-        assert!(matches!(hosting.accept(9, "Viewer".into(), false), Err(Error::Refused(r)) if r == reason));
+        assert!(
+            matches!(hosting.accept(9, "Viewer".into(), false), Err(Error::Refused(r)) if r == reason)
+        );
 
         hosting.set_blocked(None);
         hosting.accept(10, "Viewer".into(), false).unwrap();
@@ -814,23 +1045,42 @@ mod tests {
         next_picture(&mut messages).await;
         assert!(lock(&hosting.inner.latest).is_some());
         hosting.on_closed(7);
-        assert!(lock(&hosting.inner.latest).is_none(), "no old picture waits for the next viewer");
+        assert!(
+            lock(&hosting.inner.latest).is_none(),
+            "no old picture waits for the next viewer"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_viewer_accepted_while_the_device_was_being_blocked_is_refused() {
         let (hosting, _messages) = bare_hosting();
         let (release, wait) = std::sync::mpsc::channel();
-        let host = Arc::new(WaitingHost { screen_release: Mutex::new(Some(wait)), ..WaitingHost::default() });
+        let host = Arc::new(WaitingHost {
+            screen_release: Mutex::new(Some(wait)),
+            ..WaitingHost::default()
+        });
         hosting.set_host(Some(host.clone()));
         let accepting = hosting.clone();
-        let accepted = tokio::task::spawn_blocking(move || accepting.accept(7, "Viewer".into(), false));
-        until("the screen's size to be asked for", || host.screen_asked.load(Ordering::SeqCst)).await;
+        let accepted =
+            tokio::task::spawn_blocking(move || accepting.accept(7, "Viewer".into(), false));
+        until("the screen's size to be asked for", || {
+            host.screen_asked.load(Ordering::SeqCst)
+        })
+        .await;
         hosting.set_blocked(Some("This phone is locked".into()));
         release.send(()).unwrap();
-        let refused = tokio::time::timeout(RELEASE_DEADLINE, accepted).await.expect("accept ended").unwrap();
-        assert!(matches!(&refused, Err(Error::Refused(reason)) if reason == "This phone is locked"), "{refused:?}");
+        let refused = tokio::time::timeout(RELEASE_DEADLINE, accepted)
+            .await
+            .expect("accept ended")
+            .unwrap();
+        assert!(
+            matches!(&refused, Err(Error::Refused(reason)) if reason == "This phone is locked"),
+            "{refused:?}"
+        );
         assert!(hosting.sessions().is_empty());
-        assert!(!host.start_called.load(Ordering::SeqCst), "capture never started");
+        assert!(
+            !host.start_called.load(Ordering::SeqCst),
+            "capture never started"
+        );
     }
 }

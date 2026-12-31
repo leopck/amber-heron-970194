@@ -11,7 +11,10 @@ pub use highlight::TokenKind;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Block {
     Paragraph(Inline),
-    Heading { level: u8, text: Inline },
+    Heading {
+        level: u8,
+        text: Inline,
+    },
     Code(CodeBlock),
     List(List),
     Quote(Vec<Block>),

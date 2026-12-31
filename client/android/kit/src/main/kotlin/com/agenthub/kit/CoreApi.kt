@@ -39,7 +39,24 @@ sealed interface CoreEvent {
 }
 
 /** A failure the core reports, with a message a person can read. */
-class CoreException(message: String, cause: Throwable? = null) : Exception(message, cause)
+open class CoreException(message: String, cause: Throwable? = null) : Exception(message, cause)
+
+/**
+ * Cloudflare's browser check stands in front of the server and stops the app; the server's app key lets it through
+ * ([CoreApi.setAppKey]). `appKeySent`: a key was sent and not accepted.
+ */
+class CloudflareChallengeException(message: String, val appKeySent: Boolean, cause: Throwable? = null) : CoreException(message, cause)
+
+/** What the person reads when Cloudflare's browser check stops the app; the core's wording (crates/core/src/error.rs). */
+object CloudflareCheck {
+    fun explanation(appKeySent: Boolean): String = if (appKeySent) {
+        "Cloudflare still asks for a browser check although the app key was sent: the key is not the one in the " +
+            "server's Cloudflare rule, or the check comes from a setting a rule cannot skip (Bot Fight Mode)"
+    } else {
+        "Cloudflare in front of this server asks for a browser check, which an app cannot pass. Enter this " +
+            "server's app key (its Cloudflare rule lets requests with the key through)"
+    }
+}
 
 /** A decoded picture at display size: premultiplied RGBA, rows packed. */
 class DecodedImage(val width: Int, val height: Int, val rgba: ByteArray)
@@ -108,6 +125,12 @@ interface CoreApi {
     /** Cookies the House web view needs (the login, and a Cloudflare Access cookie when there is one). */
     fun webCookies(): List<WebCookie>
     suspend fun setAccessCookie(cookie: String)
+    /**
+     * Keeps the server's app key (null forgets it), sent only to this server over https; requests and the device
+     * link are tried again with it.
+     */
+    suspend fun setAppKey(key: String?)
+    fun hasAppKey(): Boolean
 }
 
 data class WebCookie(val name: String, val value: String, val domain: String, val path: String, val secure: Boolean, val httpOnly: Boolean)

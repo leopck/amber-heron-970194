@@ -896,15 +896,16 @@ fn viewer_input_waits_for_the_picture_of_a_changed_display() {
     let platform: Arc<dyn Platform> =
         Arc::new(MacPlatform::new(Box::new(Vec::new), Box::new(Vec::new)));
     let feed = ScreenFeed::new(Arc::clone(&platform));
-    let sizes = Arc::new(Mutex::new(Vec::new()));
-    let seen = Arc::clone(&sizes);
+    let pictures = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&pictures);
     feed.start_viewer(FrameSink::from_fn(move |frame| {
         seen.lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push((frame.width, frame.height));
+            .push((Instant::now(), (frame.width, frame.height)));
     }))
     .expect("the capture starts");
     let before = main_display().expect("the main display").size;
+    let switching = Instant::now();
     let Some(_other) = OtherMode::other_size() else {
         report(
             "no display mode of another size here: the display change could not be tested".into(),
@@ -913,29 +914,41 @@ fn viewer_input_waits_for_the_picture_of_a_changed_display() {
         return;
     };
     let after = main_display().expect("the main display").size;
-    report(format!(
-        "display changed from {before:?} to {after:?} pixels"
-    ));
-    assert!(
-        matches!(feed.display_for_input(), Err(DeviceError::DisplayChanged)),
-        "input is refused right after the change"
-    );
-    let deadline = Instant::now() + WAIT;
     let new_size = (after.width, after.height);
-    while !sizes
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .contains(&new_size)
-    {
+    // Input is let through only after a picture of the new size reached the viewer; the feed may already have
+    // followed the display on its own (a glance) while the switch settled.
+    let mut answers = Vec::new();
+    let deadline = Instant::now() + WAIT;
+    let display = loop {
+        let asked = Instant::now();
+        match feed.display_for_input() {
+            Ok(display) => break display,
+            Err(refused) => answers.push(format!("{:.0} ms: {refused}", ms(asked - switching))),
+        }
         assert!(
             Instant::now() < deadline,
-            "no picture of the new size reached the viewer"
+            "input never let through: {answers:?}"
         );
-        thread::sleep(Duration::from_millis(20));
-    }
-    let display = feed
-        .display_for_input()
-        .expect("input is let through once the new picture is out");
+        thread::sleep(Duration::from_millis(10));
+    };
+    let accepted = Instant::now();
+    let first_new = pictures
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(_, size)| *size == new_size)
+        .map(|(at, _)| *at);
+    report(format!(
+        "display changed from {before:?} to {after:?} pixels; input refused {} times ({answers:?}); first picture \
+         of the new size {:?} ms and input let through {:.0} ms after the switch began",
+        answers.len(),
+        first_new.map(|at| ms(at - switching).round()),
+        ms(accepted - switching)
+    ));
+    assert!(
+        first_new.is_some_and(|at| at <= accepted),
+        "input was let through before a picture of the new display reached the viewer"
+    );
     assert_eq!(display.size, after);
     let pad_os = window.frame("pad");
     let pad = display
@@ -1634,7 +1647,14 @@ fn every_change_reaches_the_viewer_and_the_agent() {
             tally.server += processor_time_of("WindowServer") - server;
             tally.seconds += started.elapsed().as_secs_f64();
             if round == 0 {
-                still.push((*capturing, still_screen_cost(STILL_SECONDS)));
+                // The first half includes the small pictures' ramp to their slowest pace; the second is the steady
+                // state.
+                let first = still_screen_cost(STILL_SECONDS / 2);
+                let steady = still_screen_cost(STILL_SECONDS / 2);
+                still.push((
+                    *capturing,
+                    format!("seconds 0-10: {first}; seconds 10-20: {steady}"),
+                ));
                 if *capturing == Capturing::Checked {
                     long_still.extend(rounds.changes_after_long_stillness(&trace));
                 }

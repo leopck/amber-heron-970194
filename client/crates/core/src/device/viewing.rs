@@ -49,7 +49,11 @@ struct Changes {
 
 impl std::fmt::Debug for RemoteScreen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "RemoteScreen(session {} of {})", self.inner.session, self.inner.device)
+        write!(
+            f,
+            "RemoteScreen(session {} of {})",
+            self.inner.session, self.inner.device
+        )
     }
 }
 
@@ -70,7 +74,10 @@ impl RemoteScreen {
 
     pub fn size(&self) -> ScreenSize {
         let image = lock(&self.inner.image);
-        ScreenSize { width: image.width(), height: image.height() }
+        ScreenSize {
+            width: image.width(),
+            height: image.height(),
+        }
     }
 
     pub fn is_closed(&self) -> bool {
@@ -87,7 +94,11 @@ impl RemoteScreen {
         if changes.whole || mostly {
             return vec![image.patch(full)];
         }
-        changes.rects.iter().map(|rect| image.patch(*rect)).collect()
+        changes
+            .rects
+            .iter()
+            .map(|rect| image.patch(*rect))
+            .collect()
     }
 
     /// The whole screen as it is now.
@@ -100,7 +111,10 @@ impl RemoteScreen {
     pub fn presented(&self) {
         let seq = self.inner.decoded_seq.load(Ordering::SeqCst);
         if self.inner.acked_seq.swap(seq, Ordering::SeqCst) != seq && !self.is_closed() {
-            let _ = self.inner.outbox.send_json(&json!({"t": "ack", "session": self.inner.session, "seq": seq}));
+            let _ = self
+                .inner
+                .outbox
+                .send_json(&json!({"t": "ack", "session": self.inner.session, "seq": seq}));
         }
     }
 
@@ -112,12 +126,17 @@ impl RemoteScreen {
             return Err(Error::NotConnected);
         }
         let events: Vec<_> = events.iter().map(protocol::input_json).collect();
-        self.inner.outbox.send_json(&json!({"t": "input", "session": self.inner.session, "events": events}))
+        self.inner
+            .outbox
+            .send_json(&json!({"t": "input", "session": self.inner.session, "events": events}))
     }
 
     pub fn close(&self) {
         if !self.inner.closed.swap(true, Ordering::SeqCst) {
-            let _ = self.inner.outbox.send_json(&json!({"t": "session.close", "session": self.inner.session}));
+            let _ = self
+                .inner
+                .outbox
+                .send_json(&json!({"t": "session.close", "session": self.inner.session}));
         }
     }
 }
@@ -159,11 +178,22 @@ pub(crate) struct Viewing {
 
 impl Viewing {
     pub(crate) fn new(outbox: Outbox, events: EventSink, runtime: Handle) -> Self {
-        Self { screens: Arc::default(), outbox, events, runtime }
+        Self {
+            screens: Arc::default(),
+            outbox,
+            events,
+            runtime,
+        }
     }
 
     /// Fails for a screen size no viewer should hold (see [`crate::screen::MAX_SCREEN_SIDE`]).
-    pub(crate) fn open(&self, device: String, session: u32, control: bool, screen: ScreenSize) -> Result<RemoteScreen> {
+    pub(crate) fn open(
+        &self,
+        device: String,
+        session: u32,
+        control: bool,
+        screen: ScreenSize,
+    ) -> Result<RemoteScreen> {
         let image = ScreenImage::new(screen.width, screen.height)?;
         let (pictures, mut queue) = mpsc::unbounded_channel::<Vec<u8>>();
         let inner = Arc::new(RemoteInner {
@@ -171,7 +201,10 @@ impl Viewing {
             device,
             control,
             image: Mutex::new(image),
-            changes: Mutex::new(Changes { whole: true, rects: Vec::new() }),
+            changes: Mutex::new(Changes {
+                whole: true,
+                rects: Vec::new(),
+            }),
             decoded_seq: AtomicU32::new(0),
             acked_seq: AtomicU32::new(0),
             closed: AtomicBool::new(false),
@@ -186,8 +219,12 @@ impl Viewing {
                 let screen = decoder.clone();
                 let applied = tokio::task::spawn_blocking(move || screen.apply(&data)).await;
                 match applied {
-                    Ok(Ok(())) => events.as_ref()(Event::Session(SessionEvent::Picture { session })),
-                    Ok(Err(e)) => log::warn!("a picture of session {session} could not be shown: {e}"),
+                    Ok(Ok(())) => {
+                        events.as_ref()(Event::Session(SessionEvent::Picture { session }))
+                    }
+                    Ok(Err(e)) => {
+                        log::warn!("a picture of session {session} could not be shown: {e}")
+                    }
                     Err(e) => log::warn!("decoding a picture of session {session} stopped: {e}"),
                 }
             }
@@ -202,7 +239,9 @@ impl Viewing {
     }
 
     pub(crate) fn on_resized(&self, session: u32, screen: ScreenSize) {
-        let Some(remote) = lock(&self.screens).get(&session).cloned() else { return };
+        let Some(remote) = lock(&self.screens).get(&session).cloned() else {
+            return;
+        };
         if let Err(e) = remote.resize(screen) {
             RemoteScreen { inner: remote }.close();
             self.on_closed(session, e.to_string());
@@ -213,7 +252,9 @@ impl Viewing {
 
     /// Returns whether the session was one this device viewed.
     pub(crate) fn on_closed(&self, session: u32, reason: String) -> bool {
-        let Some(remote) = lock(&self.screens).remove(&session) else { return false };
+        let Some(remote) = lock(&self.screens).remove(&session) else {
+            return false;
+        };
         remote.closed.store(true, Ordering::SeqCst);
         self.events.as_ref()(Event::Session(SessionEvent::Closed { session, reason }));
         true

@@ -20,7 +20,10 @@ impl PendingStop {
             log::warn!("whether a stop is pending could not be read ({e}); assuming one is");
             true
         });
-        Self { pending: AtomicBool::new(pending), credentials }
+        Self {
+            pending: AtomicBool::new(pending),
+            credentials,
+        }
     }
 
     pub(crate) fn is_pending(&self) -> bool {

@@ -18,6 +18,8 @@ use crate::sync::lock;
 use crate::turns::{LiveTurn, PendingChange};
 
 const FRAME: Duration = Duration::from_millis(16);
+/// While Cloudflare's browser check stops the app, a live answer is asked for again this rarely.
+const CHALLENGE_RETRY: Duration = Duration::from_secs(60);
 const FIRST_RETRY: Duration = Duration::from_millis(250);
 const MAX_RETRY: Duration = Duration::from_secs(30);
 /// The server sends a comment every 15 s; nothing for this long means the stream is dead.
@@ -123,7 +125,15 @@ impl Following {
     /// The followed version of each turn that is being followed; the others as they are.
     pub(crate) fn newest(&self, turns: Vec<Arc<Turn>>) -> Vec<Arc<Turn>> {
         let followed = lock(&self.turns);
-        turns.into_iter().map(|turn| followed.get(&turn.id).and_then(Clone::clone).unwrap_or(turn)).collect()
+        turns
+            .into_iter()
+            .map(|turn| {
+                followed
+                    .get(&turn.id)
+                    .and_then(Clone::clone)
+                    .unwrap_or(turn)
+            })
+            .collect()
     }
 }
 
@@ -175,7 +185,7 @@ async fn stream_turn(context: &LiveContext, conversation: &str, turn: &str) -> R
         final_snapshot: false,
     };
     let mut failures = 0u32;
-    let mut access = context.http.credentials().watch_access();
+    let mut access = context.http.credentials().watch_changes();
     loop {
         access.mark_unchanged();
         match follower.read_stream(turn).await {
@@ -188,14 +198,28 @@ async fn stream_turn(context: &LiveContext, conversation: &str, turn: &str) -> R
                 }
                 continue;
             }
+            // Cloudflare's browser check: tried again when the app key changes, else rarely.
+            Err(Error::CloudflareChallenge { .. }) => {
+                let _ = tokio::time::timeout(CHALLENGE_RETRY, access.changed()).await;
+                continue;
+            }
             Err(e @ Error::SignedOut) => return Err(e),
-            Err(e @ Error::Server { status: 400..=499, .. }) => return Err(e),
+            Err(
+                e @ Error::Server {
+                    status: 400..=499, ..
+                },
+            ) => return Err(e),
             Err(e) => {
                 log::info!("live turn {turn}: {e}; reconnecting");
                 failures += 1;
             }
         }
-        tokio::time::sleep(FIRST_RETRY.saturating_mul(1 << failures.min(7)).min(MAX_RETRY)).await;
+        tokio::time::sleep(
+            FIRST_RETRY
+                .saturating_mul(1 << failures.min(7))
+                .min(MAX_RETRY),
+        )
+        .await;
     }
 }
 
@@ -203,7 +227,10 @@ impl Follower<'_> {
     /// Reads one connection until it ends. Ok: it ended without an error (the turn may still run).
     async fn read_stream(&mut self, turn: &str) -> Result<()> {
         let http = &self.context.http;
-        let mut request = http.request(Method::GET, &http.url(&format!("/api/turns/{turn}/stream"))?);
+        let mut request = http.request(
+            Method::GET,
+            &http.url(&format!("/api/turns/{turn}/stream"))?,
+        );
         if let Some(id) = &self.last_id {
             request = request.header("Last-Event-ID", id);
         }
@@ -238,16 +265,23 @@ impl Follower<'_> {
         if let Some(id) = event.id {
             self.last_id = Some(id);
         }
-        let Ok(value) = serde_json::from_str::<Value>(&event.data) else { return Ok(()) };
+        let Ok(value) = serde_json::from_str::<Value>(&event.data) else {
+            return Ok(());
+        };
         if value.get("type").and_then(Value::as_str) == Some("snapshot") {
             self.snapshot = value.get("turn").cloned();
-            let turn = self.snapshot.as_ref().ok_or_else(|| Error::Protocol("a snapshot without a turn".into()))?;
+            let turn = self
+                .snapshot
+                .as_ref()
+                .ok_or_else(|| Error::Protocol("a snapshot without a turn".into()))?;
             self.live = Some(LiveTurn::from_json(turn)?);
             self.final_snapshot = self.finished;
             self.pending.add(TurnChange::Replaced);
             return Ok(());
         }
-        let Some(live) = self.live.as_mut() else { return Ok(()) };
+        let Some(live) = self.live.as_mut() else {
+            return Ok(());
+        };
         match live.apply(&value) {
             Ok(Some(TurnChange::Finished(_))) => self.finished = true,
             Ok(Some(change)) => self.pending.add(change),
@@ -259,7 +293,9 @@ impl Follower<'_> {
 
     /// When the pending change should reach the app: now if a frame passed since the last one.
     fn schedule(&mut self, deadline: Option<Instant>) -> Option<Instant> {
-        let due = self.last_emit.map_or_else(Instant::now, |last| last + FRAME);
+        let due = self
+            .last_emit
+            .map_or_else(Instant::now, |last| last + FRAME);
         if due <= Instant::now() {
             self.emit();
             return None;
@@ -268,10 +304,16 @@ impl Follower<'_> {
     }
 
     fn emit(&mut self) {
-        let (Some(change), Some(live)) = (self.pending.take(), &self.live) else { return };
+        let (Some(change), Some(live)) = (self.pending.take(), &self.live) else {
+            return;
+        };
         self.last_emit = Some(Instant::now());
         self.context.following.update(live.turn());
-        let event = Event::Turn { conversation: self.conversation.to_string(), turn: live.turn().clone(), change };
+        let event = Event::Turn {
+            conversation: self.conversation.to_string(),
+            turn: live.turn().clone(),
+            change,
+        };
         self.context.events.as_ref()(event);
     }
 
@@ -283,12 +325,21 @@ impl Follower<'_> {
             self.pending.add(TurnChange::Replaced);
         }
         self.emit();
-        let live = self.live.as_ref().ok_or_else(|| Error::Protocol("the turn ended without any state".into()))?;
+        let live = self
+            .live
+            .as_ref()
+            .ok_or_else(|| Error::Protocol("the turn ended without any state".into()))?;
         if let Some(snapshot) = &self.snapshot {
-            self.context.store.save_turns(std::slice::from_ref(snapshot))?;
+            self.context
+                .store
+                .save_turns(std::slice::from_ref(snapshot))?;
         }
         let change = TurnChange::Finished(live.turn().status.clone());
-        self.context.events.as_ref()(Event::Turn { conversation: self.conversation.to_string(), turn: live.turn().clone(), change });
+        self.context.events.as_ref()(Event::Turn {
+            conversation: self.conversation.to_string(),
+            turn: live.turn().clone(),
+            change,
+        });
         Ok(())
     }
 }
@@ -299,15 +350,25 @@ mod tests {
 
     #[test]
     fn reads_events_cut_at_any_byte() {
-        let stream = "id: e.1\ndata: {\"a\":\"é\"}\n\n: ping\n\nid: e.2\r\ndata: one\r\ndata: two\r\n\r\n";
+        let stream =
+            "id: e.1\ndata: {\"a\":\"é\"}\n\n: ping\n\nid: e.2\r\ndata: one\r\ndata: two\r\n\r\n";
         for cut in 1..stream.len() {
             let mut parser = SseParser::default();
             let mut events = parser.feed(&stream.as_bytes()[..cut]);
             events.extend(parser.feed(&stream.as_bytes()[cut..]));
-            assert_eq!(events, vec![
-                SseEvent { id: Some("e.1".into()), data: "{\"a\":\"é\"}".into() },
-                SseEvent { id: Some("e.2".into()), data: "one\ntwo".into() },
-            ]);
+            assert_eq!(
+                events,
+                vec![
+                    SseEvent {
+                        id: Some("e.1".into()),
+                        data: "{\"a\":\"é\"}".into()
+                    },
+                    SseEvent {
+                        id: Some("e.2".into()),
+                        data: "one\ntwo".into()
+                    },
+                ]
+            );
         }
     }
 }

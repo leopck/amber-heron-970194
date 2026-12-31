@@ -41,13 +41,28 @@ fn is_temporary(error: &Error) -> bool {
     }
 }
 
-pub(crate) async fn upload(http: &Http, conversation: &str, path: &Path, progress: &(dyn Fn(u64) + Send + Sync)) -> Result<Attachment> {
+pub(crate) async fn upload(
+    http: &Http,
+    conversation: &str,
+    path: &Path,
+    progress: &(dyn Fn(u64) + Send + Sync),
+) -> Result<Attachment> {
     let metadata = tokio::fs::metadata(path).await?;
     let size = metadata.len();
-    let modified = metadata.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);
-    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| Error::Io("the file has no name".into()))?;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as u64);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| Error::Io("the file has no name".into()))?;
     let started: Started = http
-        .post(&format!("/api/conversations/{conversation}/attachments/uploads"), &json!({"name": name, "size": size, "modified": modified}))
+        .post(
+            &format!("/api/conversations/{conversation}/attachments/uploads"),
+            &json!({"name": name, "size": size, "modified": modified}),
+        )
         .await?;
     let piece_size = started.chunk_bytes.clamp(1, MAX_PIECE);
     let upload_path = format!("/api/attachment-uploads/{}", started.id);
@@ -56,9 +71,19 @@ pub(crate) async fn upload(http: &Http, conversation: &str, path: &Path, progres
     let mut failures = 0;
     loop {
         let step = if offset >= size {
-            http.post::<Value>(&format!("{upload_path}/complete"), &json!({})).await.map(Some)
+            http.post::<Value>(&format!("{upload_path}/complete"), &json!({}))
+                .await
+                .map(Some)
         } else {
-            send_piece(http, &upload_path, &mut file, offset, piece_size.min(size - offset)).await.map(|next| {
+            send_piece(
+                http,
+                &upload_path,
+                &mut file,
+                offset,
+                piece_size.min(size - offset),
+            )
+            .await
+            .map(|next| {
                 offset = next;
                 None
             })
@@ -71,7 +96,10 @@ pub(crate) async fn upload(http: &Http, conversation: &str, path: &Path, progres
             }
             Err(e) if is_temporary(&e) && failures < RETRIES => {
                 failures += 1;
-                tokio::time::sleep(Duration::from_secs(1 << (failures - 1)).min(Duration::from_secs(30))).await;
+                tokio::time::sleep(
+                    Duration::from_secs(1 << (failures - 1)).min(Duration::from_secs(30)),
+                )
+                .await;
                 if let Ok(known) = http.get::<Offset>(&upload_path).await {
                     offset = known.offset;
                 }
@@ -82,12 +110,21 @@ pub(crate) async fn upload(http: &Http, conversation: &str, path: &Path, progres
 }
 
 /// Sends `length` bytes from `offset`; returns the server's new offset.
-async fn send_piece(http: &Http, upload_path: &str, file: &mut tokio::fs::File, offset: u64, length: u64) -> Result<u64> {
+async fn send_piece(
+    http: &Http,
+    upload_path: &str,
+    file: &mut tokio::fs::File,
+    offset: u64,
+    length: u64,
+) -> Result<u64> {
     file.seek(std::io::SeekFrom::Start(offset)).await?;
     let mut piece = vec![0; length as usize];
     file.read_exact(&mut piece).await?;
     let url = http.url(&format!("{upload_path}?offset={offset}"))?;
-    let request = http.request(Method::PUT, &url).header(CONTENT_TYPE, "application/octet-stream").body(piece);
+    let request = http
+        .request(Method::PUT, &url)
+        .header(CONTENT_TYPE, "application/octet-stream")
+        .body(piece);
     let answer: Offset = serde_json::from_slice(&http.send(request).await?.bytes().await?)?;
     Ok(answer.offset)
 }

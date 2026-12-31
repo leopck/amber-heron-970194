@@ -107,9 +107,14 @@ class AgentWork(private val context: Context) {
         }
     }
 
-    /** All of the screen's elements now, without the limit of what an agent is given. */
-    private fun freshElements(service: ControlService, geometry: CaptureGeometry): List<ScreenElement> =
-        ElementFilter.select(service.readNodes().first, geometry.display)
+    /**
+     * All of the screen's elements now, without the limit of what an agent is given. A screen that could not be read
+     * completely counts as unreadable (no elements), so a press there is asked about rather than judged on a part.
+     */
+    private fun freshElements(service: ControlService, geometry: CaptureGeometry): List<ScreenElement> {
+        val read = service.readNodes()
+        return if (read.isComplete) ElementFilter.select(read.facts, geometry.display) else emptyList()
+    }
 
     private fun waitUntilSettled(service: ControlService) {
         val startMs = SystemClock.uptimeMillis()
@@ -155,15 +160,15 @@ class AgentWork(private val context: Context) {
     private fun screenAnswer(geometry: CaptureGeometry, edge: Int, note: String?): CallAnswer.Screen {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) throw AgentRefusedException("Agents need Android 11 or newer on this phone to see the screen")
         val service = ControlService.require()
-        val (nodes, _) = service.readNodes()
-        val found = ElementFilter.select(nodes, geometry.display)
+        val read = service.readNodes()
+        val found = ElementFilter.select(read.facts, geometry.display)
         elements = found
         return CallAnswer.Screen(
             app = service.foregroundApp().name,
             title = null,
             screen = geometry.capture,
             elements = found.take(ElementFilter.MAX_ELEMENTS).map { it.toAnswer(geometry) },
-            note = note,
+            note = listOfNotNull(note, PARTLY_READ.takeUnless { read.isComplete }).joinToString("; ").ifEmpty { null },
             picture = picture(service, edge),
         )
     }
@@ -217,7 +222,9 @@ class AgentWork(private val context: Context) {
 
     private companion object {
         const val JPEG_QUALITY = 70
-        const val SCREENSHOT_TIMEOUT_S = 5L
+        /** Android answers a screenshot request within a frame or two; a look must end within a few seconds. */
+        const val SCREENSHOT_TIMEOUT_S = 2L
+        const val PARTLY_READ = "Part of the screen could not be read in time; elements may be missing (the picture is complete)"
         const val SCREENSHOT_INTERVAL_MS = 350L
     }
 }

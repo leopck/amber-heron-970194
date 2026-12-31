@@ -7,6 +7,10 @@ pub enum Error {
     SignedOut,
     #[error("Cloudflare Access needs a login at {0}")]
     NeedsAccessLogin(Url),
+    /// Cloudflare in front of the server answers with its browser check (`cf-mitigated: challenge`), which an app
+    /// cannot and must not pass. The way through is the app key and a Cloudflare rule that lets it skip the check.
+    #[error("{}", challenge_message(*app_key_sent))]
+    CloudflareChallenge { app_key_sent: bool },
     #[error("{message}")]
     Server { status: u16, message: String },
     #[error("network: {0}")]
@@ -34,6 +38,16 @@ pub enum Error {
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+fn challenge_message(app_key_sent: bool) -> &'static str {
+    if app_key_sent {
+        "Cloudflare still asks for a browser check although the app key was sent: the key is not the one in the \
+         server's Cloudflare rule, or the check comes from a setting a rule cannot skip (Bot Fight Mode)"
+    } else {
+        "Cloudflare in front of this server asks for a browser check, which an app cannot pass. Enter this \
+         server's app key (its Cloudflare rule lets requests with the key through)"
+    }
+}
 
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {

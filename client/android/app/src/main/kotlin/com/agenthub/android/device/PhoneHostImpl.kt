@@ -14,6 +14,7 @@ import com.agenthub.kit.PixelSize
 import com.agenthub.kit.RemoteInput
 import com.agenthub.kit.control.Call
 import com.agenthub.kit.control.CaptureGeometry
+import com.agenthub.kit.control.HostingIndicator
 import com.agenthub.kit.control.InjectionRefusedException
 import com.agenthub.kit.control.ViewerInputPlanner
 import com.agenthub.kit.model.SessionInfo
@@ -96,7 +97,8 @@ class PhoneHostImpl(context: Context, private val settings: Settings) : PhoneHos
     override fun call(call: Call, cancelled: () -> Boolean): CallAnswer = agent.run(call, geometry, cancelled)
 
     override fun sessionChanged(sessions: List<SessionInfo>) {
-        ControlService.instance?.updateOverlay()
+        // From the sessions themselves: the core updates CoreConnection's `hosting` only after this call returns.
+        ControlService.instance?.updateOverlay(HostingIndicator.of(sessions))
         if (sessions.none { it.kind != SessionKind.Agent }) inputThread.execute { viewerInput.release(SystemClock.uptimeMillis()) }
     }
 

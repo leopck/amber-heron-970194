@@ -5,24 +5,24 @@ import Foundation
 /// request is answered with what the person can do about it.
 final class AppDeviceHost: HubDeviceHost {
     func screen() throws -> HubScreenSize {
-        throw CoreError.Failed(message: AppleLimits.startBroadcastFirst)
+        throw CoreError.Failed(reason: AppleLimits.startBroadcastFirst)
     }
 
     func startCapture(sink: HubFrameSink) throws {
-        throw CoreError.Failed(message: AppleLimits.startBroadcastFirst)
+        throw CoreError.Failed(reason: AppleLimits.startBroadcastFirst)
     }
 
     func stopCapture() {}
 
     func input(events: [HubInputEvent]) throws {
-        throw CoreError.Failed(message: AppleLimits.noInput)
+        throw CoreError.Failed(reason: AppleLimits.noInput)
     }
 
     func call(call: HubCall, cancel: HubCancelToken) throws -> HubCallAnswer {
         switch call {
-        case .act: throw CoreError.Failed(message: AppleLimits.noInput)
-        case .show: throw CoreError.Failed(message: AppleLimits.noOverlay)
-        case .look, .approve: throw CoreError.Failed(message: AppleLimits.startBroadcastFirst)
+        case .act: throw CoreError.Failed(reason: AppleLimits.noInput)
+        case .show: throw CoreError.Failed(reason: AppleLimits.noOverlay)
+        case .look, .approve: throw CoreError.Failed(reason: AppleLimits.startBroadcastFirst)
         }
     }
 

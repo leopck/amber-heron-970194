@@ -1,10 +1,11 @@
 import Foundation
 
 extension Error {
-    /// The core's errors carry their text in `message`; everything else has a localized description.
+    /// The core's errors carry their text in `reason`; everything else has a localized description.
     var userMessage: String {
         switch self as? CoreError {
-        case .SignedOut(let message)?, .NeedsAccessLogin(let message)?, .Failed(let message)?: message
+        case .SignedOut(let reason)?, .NeedsAccessLogin(let reason)?, .Failed(let reason)?: reason
+        case .CloudflareChallenge(let reason, _)?: reason
         case nil: localizedDescription
         }
     }

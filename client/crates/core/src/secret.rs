@@ -22,7 +22,10 @@ impl FileSecretStore {
     }
 
     fn path(&self, key: &str) -> Result<PathBuf> {
-        let valid = !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        let valid = !key.is_empty()
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
         if !valid {
             return Err(Error::Io(format!("not a valid secret name: {key:?}")));
         }
@@ -86,11 +89,17 @@ mod tests {
         let store = FileSecretStore::new(&dir);
         assert_eq!(store.get("session").unwrap(), None);
         store.set("session", "ah_session=abc").unwrap();
-        assert_eq!(store.get("session").unwrap().as_deref(), Some("ah_session=abc"));
+        assert_eq!(
+            store.get("session").unwrap().as_deref(),
+            Some("ah_session=abc")
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(dir.join("session")).unwrap().permissions().mode();
+            let mode = fs::metadata(dir.join("session"))
+                .unwrap()
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
         store.delete("session").unwrap();

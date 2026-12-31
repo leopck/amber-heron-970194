@@ -177,3 +177,11 @@ struct AgentApprovalTests {
         #expect(plain.count == AgentApproval.maxTaskLength && plain.hasSuffix("…"))
     }
 }
+
+struct AppKeyProblemTests {
+    @Test func aStopWithoutAKeyAsksForOneAndWithAKeySaysItIsWrong() {
+        #expect(AppKeyProblem(appKeySent: false) == .needed)
+        #expect(AppKeyProblem(appKeySent: true) == .rejected)
+        #expect(AppKeyProblem.rejected.explanation.contains("wrong"))
+    }
+}

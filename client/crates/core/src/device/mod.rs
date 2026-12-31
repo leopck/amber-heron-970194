@@ -2,9 +2,9 @@
 //! devices' screens here.
 mod hosting;
 mod outbox;
-mod stop;
 pub(crate) mod protocol;
 pub(crate) mod socket;
+mod stop;
 mod viewing;
 
 use std::sync::Arc;
@@ -53,14 +53,26 @@ impl DeviceLink {
             .max_blocking_threads(LINK_BLOCKING_THREADS)
             .thread_name("agenthub-link")
             .build()?;
-        let socket = socket::DeviceSocket::start(server, device, credentials, Arc::new(events), runtime.handle().clone());
+        let socket = socket::DeviceSocket::start(
+            server,
+            device,
+            credentials,
+            Arc::new(events),
+            runtime.handle().clone(),
+        );
         socket.set_host(Some(host));
         let (stop, stopped) = oneshot::channel::<()>();
-        let thread = std::thread::Builder::new().name("agenthub-link".into()).spawn(move || {
-            let _ = runtime.block_on(stopped);
-            runtime.shutdown_background();
-        })?;
-        Ok(Self { socket, stop: std::sync::Mutex::new(Some(stop)), thread: std::sync::Mutex::new(Some(thread)) })
+        let thread = std::thread::Builder::new()
+            .name("agenthub-link".into())
+            .spawn(move || {
+                let _ = runtime.block_on(stopped);
+                runtime.shutdown_background();
+            })?;
+        Ok(Self {
+            socket,
+            stop: std::sync::Mutex::new(Some(stop)),
+            thread: std::sync::Mutex::new(Some(thread)),
+        })
     }
 
     /// Stops the agents on this device (`agents.stop`), as [`crate::Client::stop_agents`].

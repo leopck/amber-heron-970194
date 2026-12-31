@@ -17,6 +17,7 @@ import com.agenthub.kit.control.DeviceStep
 import com.agenthub.kit.control.DisplayPoint
 import com.agenthub.kit.control.ForegroundApp
 import com.agenthub.kit.control.GlobalAction
+import com.agenthub.kit.control.HostingIndicator
 import com.agenthub.kit.control.HumanTouchGuard
 import com.agenthub.kit.control.NodeFacts
 import com.agenthub.kit.control.PixelRect
@@ -29,6 +30,13 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class ControlUnavailableException(message: String) : Exception(message)
+
+/**
+ * The nodes of the windows on the screen, parents before children. `isComplete` is false when reading stopped early:
+ * at [ControlService.READ_NODES_MS], since an app that does not answer keeps every node request waiting for seconds,
+ * or at the node limit.
+ */
+class ScreenNodes(val facts: List<NodeFacts>, val isComplete: Boolean)
 
 /**
  * The accessibility service through which the owner's other devices and agents use this phone: gestures, system
@@ -79,7 +87,7 @@ class ControlService : AccessibilityService() {
 
     private val main by lazy { ContextCompat.getMainExecutor(this) }
 
-    fun updateOverlay() = main.execute { overlay.show(app().connection.hosting.value) }
+    fun updateOverlay(hosting: HostingIndicator) = main.execute { overlay.show(hosting) }
 
     // ------------------------------------------------------------ doing things (on a worker thread)
 
@@ -165,18 +173,22 @@ class ControlService : AccessibilityService() {
 
     // ------------------------------------------------------------ reading the screen
 
-    /** Every node of the interactive windows, parents before children, with the live nodes for acting on them. */
-    fun readNodes(): Pair<List<NodeFacts>, List<AccessibilityNodeInfo>> {
+    /** Every node of the interactive windows, as far as they can be read within [READ_NODES_MS]. */
+    fun readNodes(): ScreenNodes {
+        val deadlineMs = SystemClock.uptimeMillis() + READ_NODES_MS
         val facts = ArrayList<NodeFacts>()
-        val nodes = ArrayList<AccessibilityNodeInfo>()
-        val roots = windows.filter { it.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY }.mapNotNull { it.root }
-            .ifEmpty { listOfNotNull(rootInActiveWindow) }
-        for (root in roots) collect(root, -1, facts, nodes)
-        return facts to nodes
+        val shown = windows.filter { it.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY }
+        val complete = if (shown.isEmpty()) {
+            rootInActiveWindow?.let { collect(it, -1, facts, deadlineMs) } ?: true
+        } else {
+            shown.all { window -> SystemClock.uptimeMillis() < deadlineMs && window.root?.let { collect(it, -1, facts, deadlineMs) } ?: true }
+        }
+        return ScreenNodes(facts, complete)
     }
 
-    private fun collect(node: AccessibilityNodeInfo, parent: Int, facts: MutableList<NodeFacts>, nodes: MutableList<AccessibilityNodeInfo>) {
-        if (facts.size >= MAX_NODES) return
+    /** Adds `node` and its descendants to `facts`; false when it stopped early (time or node limit). */
+    private fun collect(node: AccessibilityNodeInfo, parent: Int, facts: MutableList<NodeFacts>, deadlineMs: Long): Boolean {
+        if (facts.size >= MAX_NODES || SystemClock.uptimeMillis() >= deadlineMs) return false
         val bounds = Rect().also(node::getBoundsInScreen)
         val index = facts.size
         facts += NodeFacts(
@@ -198,8 +210,11 @@ class ControlService : AccessibilityService() {
             isFocused = node.isFocused,
             isPassword = node.isPassword,
         )
-        nodes += node
-        for (i in 0 until node.childCount) node.getChild(i)?.let { collect(it, index, facts, nodes) }
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            if (!collect(child, index, facts, deadlineMs)) return false
+        }
+        return true
     }
 
     /** The windows on the screen and whose they are. */
@@ -224,12 +239,17 @@ class ControlService : AccessibilityService() {
     private fun settingsPackage(): String =
         packageManager.resolveActivity(Intent(android.provider.Settings.ACTION_SETTINGS), 0)?.activityInfo?.packageName ?: AOSP_SETTINGS
 
-    /** Whether a window's text names AgentHub, as its own pages in the system settings do. */
+    /**
+     * Whether a window's text names AgentHub, as its own pages in the system settings do. A page that cannot be read
+     * within [READ_NODES_MS] counts as naming it, so nothing is touched there blind.
+     */
     private fun namesThisApp(root: AccessibilityNodeInfo): Boolean {
         val label = applicationInfo.loadLabel(packageManager).toString()
+        val deadlineMs = SystemClock.uptimeMillis() + READ_NODES_MS
         val pending = ArrayDeque(listOf(root))
         var visited = 0
         while (pending.isNotEmpty() && visited++ < MAX_NODES) {
+            if (SystemClock.uptimeMillis() >= deadlineMs) return true
             val node = pending.removeFirst()
             val words = listOfNotNull(node.text, node.contentDescription).map { it.toString().trim() }
             if (words.any { it == label || it.contains(packageName) }) return true
@@ -269,6 +289,8 @@ class ControlService : AccessibilityService() {
         private const val GESTURE_TIMEOUT_S = 70L
         /** Enough for any real screen; a runaway tree is cut off. */
         private const val MAX_NODES = 4000
+        /** How long reading the screen may take; an agent's look and the checks before a press wait for it. */
+        const val READ_NODES_MS = 3_000L
         private const val DIALOG_POSITIVE_BUTTON = "android:id/button1"
         private const val AOSP_SETTINGS = "com.android.settings"
 
