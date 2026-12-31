@@ -313,7 +313,7 @@ impl Render for QuestionView {
         let click = |id: &'static str, label: &'static str, kind: ButtonKind, choice: Choice, cx: &App| {
             let state = self.state.clone();
             let handler: ClickHandler = Box::new(move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| choose(&state, choice, cx));
-            button(id, label, kind, Some(handler), cx).when(!armed, |b| b.opacity(0.45))
+            button(id, label, kind, Some(handler), cx).when(!armed, |b| b.opacity(0.45)).debug_selector(move || id.into())
         };
         div()
             .size_full()
@@ -356,7 +356,47 @@ impl Render for QuestionView {
 
 #[cfg(test)]
 mod tests {
+    use agenthub_device::Question;
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+
     use super::*;
+    use crate::devices::e2e::Recorded;
+    use crate::devices::hosting::question::ARM_DELAY;
+    use crate::theme::{Mode, Theme};
+
+    /// A question window that was drawn once and not since.
+    fn drawn_question(cx: &mut TestAppContext) -> (Recorded, &mut VisualTestContext) {
+        cx.update(|cx| cx.set_global(Theme::new(Mode::Dark)));
+        let state = cx.new(|_| OverlayState::default());
+        let answers = Recorded::default();
+        let question = Question::Act { device_sees: vec!["Press Send".into()], agent_says: None, steps_ran: false };
+        state.update(cx, |state, cx| state.ask(&question, Box::new(answers.clone()), cx));
+        let (_, cx) = cx.add_window_view(|_, cx| QuestionView::new(state, cx));
+        (answers, cx)
+    }
+
+    fn click(selector: &'static str, cx: &mut VisualTestContext) {
+        let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is drawn"));
+        cx.simulate_click(bounds.center(), Modifiers::default());
+    }
+
+    #[gpui::test]
+    fn refuse_takes_a_click_after_the_delay_even_without_a_redraw_since(cx: &mut TestAppContext) {
+        let (answers, cx) = drawn_question(cx);
+        click("refuse", cx);
+        assert!(answers.given().is_empty(), "too soon after the first drawing");
+        std::thread::sleep(ARM_DELAY);
+        click("refuse", cx);
+        assert_eq!(answers.given(), [false]);
+    }
+
+    #[gpui::test]
+    fn allow_takes_a_click_after_the_delay(cx: &mut TestAppContext) {
+        let (answers, cx) = drawn_question(cx);
+        std::thread::sleep(ARM_DELAY);
+        click("allow", cx);
+        assert_eq!(answers.given(), [true]);
+    }
 
     #[test]
     fn marks_land_where_the_device_meant_them() {

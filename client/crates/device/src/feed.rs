@@ -1,5 +1,11 @@
 //! One capture of the shared display, used by a viewer (frames go on to core) and by agent calls (the newest frame
 //! becomes the answer's picture, and changes tell when the screen settled).
+//!
+//! ScreenCaptureKit at times reports a change on the screen as no change at all, and keeps doing so until something
+//! else changes; viewer and agent would go on seeing a picture that is no longer there. So after injected input, once
+//! the screen was still for [`RECHECK_AFTER`], the newest frame is compared once with a picture taken apart from the
+//! capture (`CaptureStream::picture_now`), and an agent's answer always waits for that comparison.
+use std::mem;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,12 +22,25 @@ use crate::platform::{CaptureMethod, CaptureStream, CapturedFrame, FrameReceiver
 /// The capture keeps running this long after the last call, so an agent's next step does not wait for it to start
 /// again; then it stops, and with it the system's recording indicator.
 const LINGER: Duration = Duration::from_secs(10);
+/// How long the screen must have been still after injected input before its picture is checked.
+const RECHECK_AFTER: Duration = Duration::from_millis(100);
 
 pub(crate) struct ScreenFeed {
     platform: Arc<dyn Platform>,
     frames: Arc<Frames>,
     capture: Mutex<Capture>,
     linger: Duration,
+    recheck: Mutex<Recheck>,
+    /// Held while a check runs, so that a waiting answer gets the checked picture.
+    checking: Mutex<()>,
+}
+
+#[derive(Default)]
+struct Recheck {
+    /// The latest injected input that no check has followed yet.
+    input_at: Option<Instant>,
+    /// Whether a thread waits for the screen to be still and then checks.
+    scheduled: bool,
 }
 
 #[derive(Default)]
@@ -52,19 +71,64 @@ struct Frames {
 struct Newest {
     frame: Option<Arc<dyn CapturedFrame>>,
     changed_at: Option<Instant>,
+    /// When the newest frame arrived, in real time: the recheck waits for a still screen also under a test's clock.
+    arrived_at: Option<Instant>,
 }
 
 impl FrameReceiver for Frames {
     fn receive(&self, frame: Arc<dyn CapturedFrame>) {
-        if let Some(sink) = &*self.viewer.lock().unwrap_or_else(PoisonError::into_inner) {
+        let viewer = self.viewer.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(sink) = &*viewer {
             sink.push(&frame.frame());
         }
         let mut newest = self.newest.lock().unwrap_or_else(PoisonError::into_inner);
+        self.make_newest(&mut newest, frame);
+    }
+}
+
+impl Frames {
+    fn make_newest(&self, newest: &mut Newest, frame: Arc<dyn CapturedFrame>) {
         // When the change was on the display, if the system says, rather than when it arrived here.
         newest.changed_at = Some(frame.displayed_at().unwrap_or_else(|| self.clock.now()));
+        newest.arrived_at = Some(Instant::now());
         newest.frame = Some(frame);
         self.arrived.notify_all();
     }
+
+    /// Delivers `picture` as a change of the whole screen when it differs from `compared`, as long as that is still
+    /// the newest frame: a frame that arrived meanwhile is newer than the picture.
+    fn replace_if_changed(
+        &self,
+        compared: &Arc<dyn CapturedFrame>,
+        picture: Arc<dyn CapturedFrame>,
+    ) {
+        let viewer = self.viewer.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut newest = self.newest.lock().unwrap_or_else(PoisonError::into_inner);
+        let still_newest = newest
+            .frame
+            .as_ref()
+            .is_some_and(|frame| Arc::ptr_eq(frame, compared));
+        if !still_newest || same_pixels(&compared.frame(), &picture.frame()) {
+            return;
+        }
+        if let Some(sink) = &*viewer {
+            sink.push(&Frame {
+                dirty: None,
+                ..picture.frame()
+            });
+        }
+        self.make_newest(&mut newest, picture);
+    }
+}
+
+fn same_pixels(a: &Frame<'_>, b: &Frame<'_>) -> bool {
+    let row_bytes = a.width as usize * 4;
+    (a.width, a.height) == (b.width, b.height)
+        && a.bgra
+            .chunks(a.stride)
+            .zip(b.bgra.chunks(b.stride))
+            .take(a.height as usize)
+            .all(|(row_a, row_b)| row_a[..row_bytes] == row_b[..row_bytes])
 }
 
 impl ScreenFeed {
@@ -85,6 +149,8 @@ impl ScreenFeed {
             frames: Arc::new(frames),
             capture: Mutex::default(),
             linger,
+            recheck: Mutex::default(),
+            checking: Mutex::new(()),
         })
     }
 
@@ -136,12 +202,25 @@ impl ScreenFeed {
         })
     }
 
-    /// The newest frame; waits up to `timeout` for the first one after the capture started.
+    /// Notes that input is being injected: once the screen was still for [`RECHECK_AFTER`] after it, its picture is
+    /// checked once.
+    pub fn input_injected(self: &Arc<Self>) {
+        let mut recheck = self.recheck.lock().unwrap_or_else(PoisonError::into_inner);
+        recheck.input_at = Some(Instant::now());
+        if !mem::replace(&mut recheck.scheduled, true) {
+            let feed = Arc::clone(self);
+            thread::spawn(move || feed.recheck_when_still());
+        }
+    }
+
+    /// The newest frame, checked against the screen when input was injected since the last check; waits up to
+    /// `timeout` for the first one after the capture started.
     pub fn latest_frame(
         &self,
         timeout: Duration,
         interrupt: &Interrupt,
     ) -> Result<Arc<dyn CapturedFrame>> {
+        self.recheck_if_pending()?;
         let deadline = Instant::now() + timeout;
         loop {
             interrupt.check()?;
@@ -201,6 +280,59 @@ impl ScreenFeed {
             .stream
             .as_ref()
             .map(|(stream, _)| stream.method())
+    }
+
+    fn recheck_when_still(&self) {
+        while let Some(due) = self.recheck_due() {
+            let wait = due.saturating_duration_since(Instant::now());
+            if !wait.is_zero() {
+                thread::sleep(wait);
+                continue;
+            }
+            // A failed check leaves the stream's own frames, as without it; an answer that waits for one fails instead.
+            self.recheck_if_pending().ok();
+        }
+    }
+
+    /// When the pending check is due: [`RECHECK_AFTER`] after the later of the input and the newest frame. `None`, and
+    /// no longer scheduled, when no check is pending.
+    fn recheck_due(&self) -> Option<Instant> {
+        let mut recheck = self.recheck.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(input_at) = recheck.input_at else {
+            recheck.scheduled = false;
+            return None;
+        };
+        let arrived_at = self
+            .frames
+            .newest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .arrived_at;
+        Some(arrived_at.map_or(input_at, |arrived| arrived.max(input_at)) + RECHECK_AFTER)
+    }
+
+    /// Compares the newest frame with a picture taken now, when input was injected since the last check, and makes
+    /// the picture the newest frame when they differ.
+    fn recheck_if_pending(&self) -> Result<()> {
+        let _checking = self.checking.lock().unwrap_or_else(PoisonError::into_inner);
+        // Taken before the picture: input injected while it is taken needs a check of its own.
+        let pending = self
+            .recheck
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .input_at
+            .take();
+        let Some(compared) = pending.and_then(|_| self.newest_frame()) else {
+            return Ok(());
+        };
+        let picture = match &self.lock().stream {
+            Some((stream, _)) => stream.picture_now()?,
+            None => None,
+        };
+        if let Some(picture) = picture {
+            self.frames.replace_if_changed(&compared, picture);
+        }
+        Ok(())
     }
 
     fn newest_frame(&self) -> Option<Arc<dyn CapturedFrame>> {

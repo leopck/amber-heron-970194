@@ -177,8 +177,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { api: '35', informative: false }
-          - { api: '37.0', informative: true }
+          - { api: '35', informative: false, gpu: swiftshader_indirect }
+          # With the host's renderer the 37 image's surfaceflinger aborts (GoldfishMapper hasReadColorBufferDma) and
+          # Android restarts over and over; it renders inside the guest instead.
+          - { api: '37.0', informative: true, gpu: guest }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -206,7 +208,7 @@ jobs:
           # The default data partition is too small for the app, its tests and the benchmark APKs.
           disk-size: 8G
           disable-animations: true
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          emulator-options: -no-window -gpu ${{ matrix.gpu }} -no-snapshot -noaudio -no-boot-anim
           script: bash client/android/ci/emulator-tests.sh apks "$RUNNER_TEMP/emulator-results"
       - if: always()
         run: cp "$RUNNER_TEMP/standin.log" "$RUNNER_TEMP/emulator-results/" 2>/dev/null || true
