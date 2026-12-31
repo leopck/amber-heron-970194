@@ -70,8 +70,14 @@ class ScrollBenchmark {
         device.wait(Until.hasObject(By.textContains("Paragraph")), 20_000)
     }
 
-    private fun MacrobenchmarkScope.find(selector: BySelector, timeoutMs: Long = 5_000): UiObject2 =
-        device.wait(Until.findObject(selector), timeoutMs) ?: throw AssertionError("Not on screen: $selector")
+    /** Fails with a picture of the screen beside the benchmark's results, which the workflow collects. */
+    private fun MacrobenchmarkScope.find(selector: BySelector, timeoutMs: Long = 5_000): UiObject2 {
+        device.wait(Until.findObject(selector), timeoutMs)?.let { return it }
+        @Suppress("DEPRECATION") // The workflow pulls this folder (Android/media/<package>) with the results.
+        val folder = InstrumentationRegistry.getInstrumentation().context.externalMediaDirs.first()
+        device.takeScreenshot(java.io.File(folder, "failed-${System.currentTimeMillis()}.png"))
+        throw AssertionError("Not on screen: $selector")
+    }
 
     private companion object {
         const val TARGET = "com.agenthub.android"

@@ -44,6 +44,8 @@ const NO_MINIMUM_INTERVAL: CMTime = CMTime {
     flags: CMTimeFlags::Valid,
     epoch: 0,
 };
+/// Small pictures are at most this wide: about 0.9 MB of pixels, whatever the display.
+const SMALL_PICTURE_MAX_WIDTH: u32 = 640;
 /// How long starting or stopping may take before it counts as failed.
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -52,6 +54,7 @@ pub(super) struct MacCapture {
     /// The stream's filter and configuration, for pictures taken apart from it.
     filter: Retained<SCContentFilter>,
     config: Retained<SCStreamConfiguration>,
+    small_config: Retained<SCStreamConfiguration>,
     _output: Retained<FrameOutput>,
 }
 
@@ -71,7 +74,14 @@ impl CaptureStream for MacCapture {
         if !objc2::available!(macos = 14.0) {
             return Ok(None);
         }
-        Ok(Some(Arc::new(self.screenshot()?)))
+        Ok(Some(Arc::new(self.screenshot(&self.config)?)))
+    }
+
+    fn small_picture(&self) -> Result<Option<Arc<dyn CapturedFrame>>> {
+        if !objc2::available!(macos = 14.0) {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(self.screenshot(&self.small_config)?)))
     }
 }
 
@@ -141,16 +151,18 @@ impl MacCapture {
         wait_for_completion("SCStream.startCapture", |done| unsafe {
             stream.startCaptureWithCompletionHandler(Some(done))
         })?;
+        let small_config = small_configuration(display);
         Ok(Self {
             stream,
             filter,
             config,
+            small_config,
             _output: output,
         })
     }
 
-    /// A picture of what the stream shows, taken apart from it by SCScreenshotManager (macOS 14).
-    fn screenshot(&self) -> Result<MacFrame> {
+    /// A picture of what the stream shows, as `config` says, taken apart from it by SCScreenshotManager (macOS 14).
+    fn screenshot(&self, config: &SCStreamConfiguration) -> Result<MacFrame> {
         const CALL: &str = "SCScreenshotManager.captureSampleBuffer";
         let (send, receive) = mpsc::channel();
         let block = RcBlock::new(move |sample: *mut CMSampleBuffer, error: *mut NSError| {
@@ -163,11 +175,11 @@ impl MacCapture {
             };
             send.send(Handed(found)).ok();
         });
-        // SAFETY: the stream's own filter and configuration; ScreenCaptureKit copies the block.
+        // SAFETY: the stream's own filter and a configuration of this capture; ScreenCaptureKit copies the block.
         unsafe {
             SCScreenshotManager::captureSampleBufferWithFilter_configuration_completionHandler(
                 &self.filter,
-                &self.config,
+                config,
                 Some(&block),
             );
         }
@@ -210,6 +222,20 @@ unsafe fn configuration(
         config.setMinimumFrameInterval(minimum_interval);
         config.setShowsCursor(true);
         config.setQueueDepth(QUEUE_DEPTH);
+        config
+    }
+}
+
+/// The display scaled down to at most [`SMALL_PICTURE_MAX_WIDTH`] pixels wide, BGRA, with the cursor.
+fn small_configuration(display: &Display) -> Retained<SCStreamConfiguration> {
+    let divisor = display.size.width.div_ceil(SMALL_PICTURE_MAX_WIDTH).max(1);
+    // SAFETY: setters of a fresh configuration object.
+    unsafe {
+        let config = SCStreamConfiguration::new();
+        config.setWidth((display.size.width / divisor) as usize);
+        config.setHeight((display.size.height / divisor) as usize);
+        config.setPixelFormat(kCVPixelFormatType_32BGRA);
+        config.setShowsCursor(true);
         config
     }
 }

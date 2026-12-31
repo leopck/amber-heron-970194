@@ -19,7 +19,6 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
@@ -61,7 +60,7 @@ fun HomeScreen(core: CoreApi, navigation: Navigation) {
                     if ((meta.value as? Load.Ready)?.value?.house == true) {
                         IconButton(onClick = { navigation.open(Screen.House) }) { Icon(Icons.Default.Home, "The House") }
                     }
-                    IconButton(onClick = { navigation.open(Screen.Devices) }) { Icon(Icons.Default.Phone, "Your devices") }
+                    IconButton(onClick = { navigation.open(Screen.Devices) }) { Icon(DevicesIcon, "Your devices") }
                     IconButton(onClick = { navigation.open(Screen.Settings) }) { Icon(Icons.Default.Settings, "Settings") }
                 },
             )
