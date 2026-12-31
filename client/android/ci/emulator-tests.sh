@@ -101,6 +101,8 @@ for theme in light dark; do
   adb shell rm -rf "$shots"
   adb logcat -c
   for test in "${tests[@]}"; do
+    # A test that failed with the notification shade open would leave it over every later one.
+    adb shell cmd statusbar collapse
     instrument "e2e-$theme-${test#*#}" -e class "$test" -e server "$SERVER" "${ACCOUNT[@]}" "${KEYED[@]}" "$E2E_RUNNER" || status=1
     pull_screenshots "$out/screenshots-$theme" || status=1
   done
@@ -110,6 +112,7 @@ adb shell cmd uimode night no
 adb uninstall "$APP.test"
 adb uninstall "$APP"
 
+adb shell cmd statusbar collapse
 install -g "$apks/agenthub-benchmark.apk"
 install "$apks/scroll-benchmark.apk"
 # An emulator's frame times say little about a phone; the run shows the benchmark works and catches big regressions.

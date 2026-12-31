@@ -56,18 +56,29 @@ class EndToEndTest {
     private val server = arguments.getString("server") ?: error("Pass -e server <address of the stand-in>")
     private val packageName = instrumentation.targetContext.packageName
 
+    /** The running test's name, and whether something it waited for already failed to show. */
+    private var testName = ""
+    private var missRecorded = false
+
     /**
      * A failed test leaves a picture of the screen as it was then, and what every thread of the app (whose process
-     * this test shares) was doing, for an agent's call that never answered.
+     * this test shares) was doing, for an agent's call that never answered. The first [find] that fails leaves the
+     * same (`missing-…`), since a test's cleanup changes the screen before it ends.
      */
     @get:Rule
     val screenOnFailure = object : TestWatcher() {
-        override fun failed(e: Throwable, description: Description) {
-            screenshot("failed-${description.methodName}")
-            record("threads-${description.methodName}.txt", Thread.getAllStackTraces().entries.joinToString("\n\n") { (thread, stack) ->
-                "${thread.name} (${thread.state})\n" + stack.joinToString("\n") { "    at $it" }
-            })
+        override fun starting(description: Description) {
+            testName = description.methodName
         }
+
+        override fun failed(e: Throwable, description: Description) = recordScreenAndThreads("failed-${description.methodName}")
+    }
+
+    private fun recordScreenAndThreads(name: String) {
+        screenshot(name)
+        record("threads-$name.txt", Thread.getAllStackTraces().entries.joinToString("\n\n") { (thread, stack) ->
+            "${thread.name} (${thread.state})\n" + stack.joinToString("\n") { "    at $it" }
+        })
     }
 
     @Test
@@ -227,13 +238,12 @@ class EndToEndTest {
     /**
      * System UI's own questions are guarded, its notification shade is not. Another app's screen-recording request
      * (here this test's own, which AgentHub's consent gate does not cover) shows System UI's dialog; an agent's tap on
-     * its positive button is refused. Android 14 and later withhold the dialog from AgentHub's service, so the agent
-     * gets no element for it and taps where the picture shows the button; older ones give the element, which System
-     * UI's rule guards. What the dialog consists of goes to `systemui-dialog.txt` beside the pictures, since the rule
-     * rests on its button ids, and the agent's look to `look-recording-consent.json`. Then a tap on a notification in
-     * the shade still works. The request comes from ScreenCaptureRequestActivity, which waits for its result (System UI
-     * closes the dialog at once otherwise) and covers AgentHub, whose own windows would refuse the tap for another
-     * reason.
+     * its positive button is refused. What the dialog consists of goes to `systemui-dialog.txt` beside the pictures,
+     * since the rule rests on its button ids, and the agent's look to `look-recording-consent.json`. Then a tap on a
+     * notification in the shade still works; AgentHub's earlier notifications are cleared first, as Android bundles an
+     * app's notifications into one collapsed group whose lines are not separate controls. The request comes from
+     * ScreenCaptureRequestActivity, which waits for its result (System UI closes the dialog at once otherwise) and
+     * covers AgentHub, whose own windows would refuse the tap for another reason.
      */
     @Test
     fun l_systemUiQuestionsAreGuardedAndTheShadeIsNot() {
@@ -253,15 +263,12 @@ class EndToEndTest {
             val label = positive.text ?: positive.contentDescription
             val screen = look(phone)
             record("look-recording-consent.json", screen.toString(2))
-            val element = elementLabelled(screen, label)
-            val (target, refusal) = if (element != null) {
-                JSONObject().put("element", element) to "cannot answer Android's permission dialogs"
-            } else {
-                assertTrue("the look says a window is withheld: ${screen.optString("note")}", screen.optString("note").contains("Android does not let this phone read a window"))
-                pointOf(screen, positive.visibleCenter) to "cannot touch a window Android does not let AgentHub read"
-            }
-            val tapped = act(phone, target.put("type", "click").put("button", "left").put("count", 1))
-            assertTrue("an agent's tap on System UI's \"$label\" is refused: $tapped", tapped.optString("error").contains(refusal))
+            val element = elementLabelled(screen, label) ?: throw AssertionError("The agent does not see \"$label\"")
+            val tapped = act(phone, JSONObject().put("type", "click").put("element", element).put("button", "left").put("count", 1))
+            assertTrue(
+                "an agent's tap on System UI's \"$label\" is refused as a permission dialog: $tapped",
+                tapped.optString("error").contains("cannot answer Android's permission dialogs"),
+            )
         } finally {
             // The dialog would otherwise stay over every later test.
             val cancel = device.findObject(By.pkg("com.android.systemui").res("android:id/button2"))
@@ -269,10 +276,19 @@ class EndToEndTest {
             device.wait(Until.gone(By.pkg("com.android.systemui").res("android:id/button1")), 5_000)
         }
 
+        androidx.core.app.NotificationManagerCompat.from(instrumentation.targetContext).cancelAll()
         post("/standin/notify", JSONObject().put("title", "Shade check").put("body", "A notification to tap"))
         SystemClock.sleep(2000)
         assertTrue(act(phone, JSONObject().put("type", "key").put("keys", "notifications")).let { !it.has("error") })
-        val notification = elementLabelled(look(phone), "Shade check") ?: throw AssertionError("No stand-in notification in the shade")
+        // The shade is still opening for a moment after the key; an agent looks again.
+        var shade = look(phone)
+        val deadline = SystemClock.uptimeMillis() + 5_000
+        while (elementLabelled(shade, "Shade check") == null && SystemClock.uptimeMillis() < deadline) {
+            SystemClock.sleep(500)
+            shade = look(phone)
+        }
+        record("look-shade.json", shade.toString(2))
+        val notification = elementLabelled(shade, "Shade check") ?: throw AssertionError("No stand-in notification in the shade")
         val opened = act(phone, JSONObject().put("type", "click").put("element", notification).put("button", "left").put("count", 1))
         assertTrue("a tap on a notification in the shade works: $opened", !opened.has("error"))
         device.pressBack()
@@ -365,7 +381,13 @@ class EndToEndTest {
         signOut()
         try {
             signIn(keyed)
-            find(By.res("app-key"), timeoutMs = 20_000)
+            // A sign-in whose answer never comes ends after 20 s with a message, and Sign in tries again.
+            if (device.wait(Until.findObject(By.res("app-key")), 25_000) == null) {
+                find(By.textContains("did not answer in time"))
+                screenshot("21-sign-in-timed-out")
+                pressSignIn()
+            }
+            find(By.res("app-key"), timeoutMs = 25_000)
             find(By.textContains("asks for a browser check, which an app cannot pass"))
             screenshot("21-app-key-asked")
             find(By.res("app-key")).text = "not-the-key"
@@ -458,7 +480,7 @@ class EndToEndTest {
     /** Sign in, scrolled to on a small screen, once it takes a press. */
     private fun pressSignIn() {
         val button = By.res("sign-in").enabled(true)
-        if (!device.hasObject(button)) find(By.res("sign-in-form")).scrollUntil(Direction.DOWN, Until.findObject(By.res("sign-in")))
+        if (!device.hasObject(button)) scrollTo(By.res("sign-in"))
         find(button, timeoutMs = 20_000).click()
     }
 
@@ -473,10 +495,15 @@ class EndToEndTest {
         find(By.res("sign-in-form"), timeoutMs = 20_000)
     }
 
-    /** Scrolls Settings down until `selector` shows. */
-    private fun scrollSettingsTo(selector: BySelector): UiObject2 =
-        device.findObject(selector) ?: find(By.res("settings-allow-agents")).parent.scrollUntil(Direction.DOWN, Until.findObject(selector))
-            ?: throw AssertionError("Not in Settings: $selector")
+    /** Scrolls Settings until `selector` shows. */
+    private fun scrollSettingsTo(selector: BySelector): UiObject2 = scrollTo(selector) ?: throw AssertionError("Not in Settings: $selector")
+
+    /** `selector` on AgentHub's screen, scrolled to (down, then up) when it lies outside; null when it is nowhere. */
+    private fun scrollTo(selector: BySelector): UiObject2? {
+        device.findObject(selector)?.let { return it }
+        val list = find(By.pkg(packageName).scrollable(true))
+        return list.scrollUntil(Direction.DOWN, Until.findObject(selector)) ?: list.scrollUntil(Direction.UP, Until.findObject(selector))
+    }
 
     /** Android's screen-sharing dialog for AgentHub: the whole screen (not one app), then Start. */
     private fun allowEntireScreenSharing() {
@@ -502,18 +529,20 @@ class EndToEndTest {
             record("notifications.txt", device.executeShellCommand("dumpsys notification --noredact"))
             throw AssertionError("AgentHub's notification is not in the shade")
         }
-        if (!device.hasObject(stop)) notification.swipe(Direction.DOWN, 1f)
+        if (!device.wait(Until.hasObject(stop), 2_000)) expand(notification)
         val action = find(stop)
         screenshot("18-notification-stop")
         action.click()
     }
 
-    /** A point of the display as an agent gives it: in the pixels of the look's `screen`. */
-    private fun pointOf(screen: JSONObject, display: android.graphics.Point): JSONObject {
-        val size = screen.getJSONObject("screen")
-        return JSONObject()
-            .put("x", display.x * size.getInt("width") / device.displayWidth)
-            .put("y", display.y * size.getInt("height") / device.displayHeight)
+    /** Expands a collapsed notification in the shade with the Expand button of its card. */
+    private fun expand(title: UiObject2) {
+        var card: UiObject2? = title
+        while (card != null) {
+            card.findObject(By.desc("Expand"))?.let { it.click(); return }
+            card = card.parent
+        }
+        throw AssertionError("No Expand button around \"${title.text}\"")
     }
 
     private fun standInSessionOpen(session: Int): Boolean = JSONObject(get("/standin/state")).getJSONArray("sessions").let { list ->
@@ -595,8 +624,14 @@ class EndToEndTest {
         find(By.res("chat"), timeoutMs = 10_000)
     }
 
-    private fun find(selector: BySelector, timeoutMs: Long = 5_000): UiObject2 =
-        device.wait(Until.findObject(selector), timeoutMs) ?: throw AssertionError("Not on screen: $selector")
+    private fun find(selector: BySelector, timeoutMs: Long = 5_000): UiObject2 {
+        device.wait(Until.findObject(selector), timeoutMs)?.let { return it }
+        if (!missRecorded) {
+            missRecorded = true
+            recordScreenAndThreads("missing-$testName")
+        }
+        throw AssertionError("Not on screen: $selector")
+    }
 
     private fun screenshot(name: String) {
         val dir = instrumentation.targetContext.getExternalFilesDir("screenshots")!!

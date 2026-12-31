@@ -62,6 +62,7 @@ class DeviceConnectionService : LifecycleService() {
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title)
             .setOngoing(true)
+            .setGroup(Notifications.GROUP_CONNECTION)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(Notifications.openApp(this, null, Notifications.ID_CONNECTION))
         if (hosting != HostingIndicator.Nobody) {

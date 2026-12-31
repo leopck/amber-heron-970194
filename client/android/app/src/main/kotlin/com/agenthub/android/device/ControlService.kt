@@ -240,7 +240,7 @@ class ControlService : AccessibilityService() {
             }
             for (window in shown) {
                 if (isOver()) return
-                val root = window.root
+                val root = rootOf(window)
                 if (root == null) {
                     synchronized(this) { hasWithheldWindow = true }
                     continue
@@ -261,6 +261,16 @@ class ControlService : AccessibilityService() {
         }
 
         private fun isOver() = SystemClock.uptimeMillis() >= deadlineMs
+
+        /** A window's root; one that is just opening (the notification shade) has none for a moment, so it is asked again. */
+        private fun rootOf(window: AccessibilityWindowInfo): AccessibilityNodeInfo? {
+            val untilMs = minOf(deadlineMs, SystemClock.uptimeMillis() + ROOT_WAIT_MS)
+            while (true) {
+                window.root?.let { return it }
+                if (SystemClock.uptimeMillis() + ROOT_RETRY_MS >= untilMs) return null
+                SystemClock.sleep(ROOT_RETRY_MS)
+            }
+        }
 
         /** Adds `node` and its descendants; false when it stopped early (time or node limit). */
         private fun collect(node: AccessibilityNodeInfo, parent: Int): Boolean {
@@ -378,6 +388,9 @@ class ControlService : AccessibilityService() {
         const val READ_NODES_MS = 3_000L
         /** How long the checks before a key wait for the app in front. */
         private const val FOREGROUND_MS = 1_000L
+        /** How long reading the screen waits for a window's root to appear, and how often it asks. */
+        private const val ROOT_WAIT_MS = 600L
+        private const val ROOT_RETRY_MS = 100L
         private val UNKNOWN_APP = ForegroundApp(null, null)
         private const val DIALOG_POSITIVE_BUTTON = "android:id/button1"
         private const val AOSP_SETTINGS = "com.android.settings"

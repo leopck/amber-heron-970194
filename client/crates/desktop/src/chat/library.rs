@@ -62,7 +62,7 @@ impl Reach {
     /// What the last request to find out says.
     fn of<T>(answer: &agenthub_core::Result<T>) -> Self {
         match answer {
-            Err(agenthub_core::Error::Network(_)) => Reach::Unreachable,
+            Err(e) if e.is_no_answer() => Reach::Unreachable,
             Err(agenthub_core::Error::CloudflareChallenge { app_key_sent }) => Reach::CloudflareChallenge { app_key_sent: *app_key_sent },
             _ => Reach::Reachable,
         }
@@ -450,6 +450,7 @@ mod tests {
     fn the_answer_to_a_probe_says_how_far_requests_get() {
         assert_eq!(Reach::of(&Ok(())), Reach::Reachable);
         assert_eq!(Reach::of::<()>(&Err(Error::Network("refused".into()))), Reach::Unreachable);
+        assert_eq!(Reach::of::<()>(&Err(Error::TimedOut)), Reach::Unreachable, "a server that stalls reads as unreachable");
         assert_eq!(
             Reach::of::<()>(&Err(Error::CloudflareChallenge { app_key_sent: true })),
             Reach::CloudflareChallenge { app_key_sent: true }

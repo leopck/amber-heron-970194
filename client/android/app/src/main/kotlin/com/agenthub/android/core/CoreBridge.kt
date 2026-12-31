@@ -42,6 +42,7 @@ import com.agenthub.kit.RemoteInput
 import com.agenthub.kit.RemoteScreen
 import com.agenthub.kit.ScreenPatch
 import com.agenthub.kit.ServerAddress
+import com.agenthub.kit.TimedOutException
 import com.agenthub.kit.WebCookie
 import com.agenthub.kit.model.Account
 import com.agenthub.kit.model.AssistEvent
@@ -341,6 +342,7 @@ private fun HubError.toKit(): CoreException = when (this) {
     is HubError.SignedOut -> CoreException(reason, this)
     is HubError.NeedsAccessLogin -> CoreException(reason, this)
     is HubError.Failed -> CoreException(reason, this)
+    is HubError.TimedOut -> TimedOutException(reason, this)
 }
 
 private fun HubConnectionState.toKit(): ConnectionState = when (this) {

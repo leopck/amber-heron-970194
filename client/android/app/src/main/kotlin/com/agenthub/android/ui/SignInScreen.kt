@@ -40,7 +40,12 @@ import com.agenthub.kit.CoreException
 import com.agenthub.kit.ServerAddress
 import com.agenthub.kit.ServerAddressException
 import com.agenthub.kit.SignInForm
+import com.agenthub.kit.TimedOutException
 import kotlinx.coroutines.launch
+
+/** The core gives up on an answer after 20 s; then the person can try again. */
+private const val SIGN_IN_TIMED_OUT =
+    "The server did not answer in time. Check the address and your connection, then sign in again."
 
 /** Android writes saved state to disk; [SignInForm.saved] leaves the password out. */
 private val signInFormSaver = listSaver<SignInForm, String>(save = { it.saved() }, restore = { SignInForm.restored(it) })
@@ -89,6 +94,8 @@ fun SignInScreen(onSignedIn: () -> Unit) {
                     app.connection.signedIn()
                     onSignedIn()
                 }
+            } catch (_: TimedOutException) {
+                error = SIGN_IN_TIMED_OUT
             } catch (e: CloudflareChallengeException) {
                 needsAppKey = true
                 error = e.message

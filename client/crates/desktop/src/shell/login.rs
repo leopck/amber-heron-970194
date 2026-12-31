@@ -69,6 +69,7 @@ impl From<Error> for LoginError {
             Error::NeedsAccessLogin(url) => LoginError::NeedsAccessLogin(url),
             Error::CloudflareChallenge { app_key_sent } => LoginError::CloudflareChallenge { app_key_sent },
             Error::Network(message) => LoginError::Unreachable(message),
+            e if e.is_no_answer() => LoginError::Unreachable(e.to_string()),
             other => LoginError::Refused(other.to_string()),
         }
     }
@@ -101,7 +102,7 @@ pub async fn restore(client: &Client) -> Result<Restored, LoginError> {
     match client.me().await {
         Ok(user) => Ok(Restored::SignedIn(SignedIn::of(user))),
         Err(Error::SignedOut | Error::Server { status: UNAUTHORIZED, .. }) => Ok(Restored::SignedOut),
-        Err(Error::Network(_)) => Ok(Restored::Unchecked),
+        Err(e) if e.is_no_answer() => Ok(Restored::Unchecked),
         Err(e) => Err(e.into()),
     }
 }

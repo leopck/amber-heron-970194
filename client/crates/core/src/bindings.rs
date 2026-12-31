@@ -39,6 +39,9 @@ pub enum CoreError {
     /// Show the app key field: Cloudflare's browser check stops the app (see `HubClient.set_app_key`).
     #[error("{reason}")]
     CloudflareChallenge { reason: String, app_key_sent: bool },
+    /// The server did not answer in time; for a message, the server was asked first whether it arrived.
+    #[error("{reason}")]
+    TimedOut { reason: String },
     #[error("{reason}")]
     Failed { reason: String },
 }
@@ -53,6 +56,7 @@ impl From<Error> for CoreError {
                 reason,
                 app_key_sent,
             },
+            Error::TimedOut => CoreError::TimedOut { reason },
             _ => CoreError::Failed { reason },
         }
     }

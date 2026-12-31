@@ -15,6 +15,9 @@ pub enum Error {
     Server { status: u16, message: String },
     #[error("network: {0}")]
     Network(String),
+    /// The server (or something on the way) took the request and gave no answer within the limit.
+    #[error("The server did not answer in time")]
+    TimedOut,
     #[error("the server sent something unexpected: {0}")]
     Protocol(String),
     #[error("local store: {0}")]
@@ -63,7 +66,18 @@ impl From<rusqlite::Error> for Error {
 
 impl From<reqwest::Error> for Error {
     fn from(e: reqwest::Error) -> Self {
+        if e.is_timeout() {
+            return Error::TimedOut;
+        }
         Error::Network(e.to_string())
+    }
+}
+
+impl Error {
+    /// No answer came: the network is gone, or the connection died or stalled. The request may have reached the
+    /// server all the same.
+    pub fn is_no_answer(&self) -> bool {
+        matches!(self, Error::Network(_) | Error::TimedOut)
     }
 }
 

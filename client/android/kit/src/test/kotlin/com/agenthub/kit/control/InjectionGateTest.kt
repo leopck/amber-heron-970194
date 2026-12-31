@@ -145,7 +145,7 @@ class InjectionGateTest {
         gate.check(listOf(allowPoint), windows = listOf(wifi), focus = wifi.kind)
     }
 
-    /** Android 14 and later withhold their permission and screen-sharing questions from AgentHub's service. */
+    /** Android 14 and later withhold windows marked as sensitive (some permission dialogs) from AgentHub's service. */
     @Test
     fun `touches never reach a window whose content Android withholds`() {
         val gate = InjectionGate()

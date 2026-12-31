@@ -15,9 +15,9 @@ enum class WindowKind {
     /** Android's permission and install dialogs, and the system settings pages about AgentHub. */
     Guarded,
     /**
-     * A window whose content Android does not let AgentHub read: since Android 14 its permission and screen-sharing
-     * questions are withheld from accessibility services that are not assistive tools. Nobody knows what a touch
-     * there would answer.
+     * A window whose content Android does not let AgentHub read: since Android 14 windows marked as sensitive (some
+     * permission dialogs) are withheld from accessibility services that are not assistive tools, and an app that does
+     * not answer gives none either. Nobody knows what a touch there would do.
      */
     Withheld,
 }
@@ -129,6 +129,6 @@ class InjectionGate {
 
     companion object {
         const val WITHHELD_REFUSAL =
-            "Agents and other devices cannot touch a window Android does not let AgentHub read, as it does for its permission and screen-sharing questions"
+            "Agents and other devices cannot touch a window Android does not let AgentHub read (as some of its permission dialogs, or an app that does not answer)"
     }
 }
