@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -42,6 +43,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -96,6 +98,7 @@ fun ChatScreen(core: CoreApi, screen: Screen.Chat, navigation: Navigation) {
 fun ChatList(core: CoreApi, state: ConversationState, model: ChatViewModel, modifier: Modifier = Modifier) {
     val rows = state.rows.asReversed()
     val listState = rememberLazyListState()
+    FollowNewest(listState, newestKey = rows.firstOrNull()?.id?.toString())
     LazyColumn(
         modifier.fillMaxSize().testTag("chat"),
         state = listState,
@@ -106,6 +109,24 @@ fun ChatList(core: CoreApi, state: ConversationState, model: ChatViewModel, modi
         items(rows, key = { it.id.toString() }, contentType = { it.id::class }) { row ->
             ChatRowView(core, state, row, model)
         }
+    }
+}
+
+/**
+ * Rows added below the newest one (a sent prompt, an answer starting) come into view while the person stays at the
+ * bottom. The list keeps its first visible row in place by key, so without this they would appear off-screen;
+ * someone who scrolled up to read stays where they are. Whether to follow is decided when a scroll ends (by hand or
+ * by this), never by the insertion itself.
+ */
+@Composable
+private fun FollowNewest(listState: LazyListState, newestKey: String?) {
+    var follow by remember { mutableStateOf(true) }
+    LaunchedEffect(listState) {
+        // In a reversed list "backward" is towards the newest row at the bottom.
+        snapshotFlow { listState.isScrollInProgress }.collect { scrolling -> if (!scrolling) follow = !listState.canScrollBackward }
+    }
+    LaunchedEffect(newestKey) {
+        if (follow && newestKey != null) listState.scrollToItem(0)
     }
 }
 

@@ -11,7 +11,7 @@ use gpui::{
     TaskExt, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, canvas, div, point, prelude::FluentBuilder, px, size,
 };
 
-use super::{OverlayState, QuestionLayout};
+use super::{OverlayState, QuestionButtons};
 use super::indicator::{STOP_HINT, indicator_lines};
 use super::question::{Choice, Source};
 use crate::devices::native::{self, Clicks};
@@ -47,31 +47,46 @@ pub struct OverlayNumbers {
     pub pass_through: Vec<u32>,
 }
 
+/// Where the overlay's windows go on a display.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverlayPlaces {
+    /// The frames of `show`, over the whole display.
+    pub marks: Bounds<Pixels>,
+    /// At the top, in the middle.
+    pub indicator: Bounds<Pixels>,
+    /// In the middle.
+    pub question: Bounds<Pixels>,
+}
+
+impl OverlayPlaces {
+    pub fn on(display: Bounds<Pixels>) -> Self {
+        let indicator = Bounds {
+            origin: point(display.center().x - px(INDICATOR_SIZE.0 / 2.), display.origin.y + px(INDICATOR_TOP)),
+            size: size(px(INDICATOR_SIZE.0), px(INDICATOR_SIZE.1)),
+        };
+        let question = Bounds::centered_at(display.center(), size(px(QUESTION_SIZE.0), px(QUESTION_SIZE.1)));
+        Self { marks: display, indicator, question }
+    }
+}
+
 /// Opens the three overlay windows on the primary display.
 pub fn open(state: &Entity<OverlayState>, numbers: &WindowNumbers, stop: Arc<dyn Fn(&mut App)>, cx: &mut App) {
     let Some(display) = cx.primary_display() else {
         log::error!("no display to show the overlay on");
         return;
     };
-    let screen = display.bounds();
-    let indicator = Bounds {
-        origin: point(screen.center().x - px(INDICATOR_SIZE.0 / 2.), screen.origin.y + px(INDICATOR_TOP)),
-        size: size(px(INDICATOR_SIZE.0), px(INDICATOR_SIZE.1)),
-    };
-    // In the middle of the whole display, measured as the indicator's place is, not of its free area: the person
-    // finds it at the same place on every computer.
-    let question = Bounds::centered_at(screen.center(), size(px(QUESTION_SIZE.0), px(QUESTION_SIZE.1)));
-    let marks = Overlay { bounds: screen, clicks: Clicks::PassThrough, shown_when: MarksView::has_content };
+    let places = OverlayPlaces::on(display.bounds());
+    let marks = Overlay { bounds: places.marks, clicks: Clicks::PassThrough, shown_when: MarksView::has_content };
     marks.open(state, numbers, cx, {
         let state = state.clone();
         move |cx| MarksView::new(state, cx)
     });
-    let indicator = Overlay { bounds: indicator, clicks: Clicks::Taken, shown_when: IndicatorView::has_content };
+    let indicator = Overlay { bounds: places.indicator, clicks: Clicks::Taken, shown_when: IndicatorView::has_content };
     indicator.open(state, numbers, cx, {
         let state = state.clone();
         move |cx| IndicatorView::new(state, stop, cx)
     });
-    let question = Overlay { bounds: question, clicks: Clicks::Taken, shown_when: QuestionView::has_content };
+    let question = Overlay { bounds: places.question, clicks: Clicks::Taken, shown_when: QuestionView::has_content };
     question.open(state, numbers, cx, {
         let state = state.clone();
         move |cx| QuestionView::new(state, cx)
@@ -106,7 +121,7 @@ impl Overlay {
             ..Default::default()
         };
         let (numbers, state, clicks, shown_when) = (numbers.clone(), state.clone(), self.clicks, self.shown_when);
-        cx.open_window(options, move |window, cx| {
+        let opening = cx.open_window(options, move |window, cx| {
             native::make_overlay(window, clicks);
             if let Some(number) = native::window_number(window) {
                 let mut numbers = numbers.lock().unwrap_or_else(PoisonError::into_inner);
@@ -117,8 +132,20 @@ impl Overlay {
             }
             let view = cx.new(build);
             cx.new(|cx| OverlayWindow::new(view, &state, shown_when, window, cx))
-        })
-        .detach_and_log_err(cx);
+        });
+        #[cfg(windows)]
+        let opening = {
+            let bounds = self.bounds;
+            cx.spawn(async move |cx| {
+                let unplaced = opening.await?.update(cx, |_, window, _| native::unplaced(window, bounds))?;
+                // After the update, so gpui takes the new size from the move.
+                if let Some(unplaced) = unplaced {
+                    unplaced.place();
+                }
+                anyhow::Ok(())
+            })
+        };
+        opening.detach_and_log_err(cx);
     }
 }
 
@@ -277,8 +304,8 @@ fn record_buttons(state: &Entity<OverlayState>, bounds: &[Bounds<Pixels>], windo
     let [allow, refuse] = bounds else { return };
     let window = window.bounds();
     let on_display = |b: &Bounds<Pixels>| Bounds { origin: b.origin + window.origin, size: b.size };
-    let layout = QuestionLayout { window, allow: on_display(allow), refuse: on_display(refuse) };
-    state.update(cx, |state, _| state.question_layout = Some(layout));
+    let buttons = QuestionButtons { window, allow: on_display(allow), refuse: on_display(refuse) };
+    state.update(cx, |state, _| state.question_buttons = Some(buttons));
 }
 
 fn choose(state: &Entity<OverlayState>, choice: Choice, cx: &mut App) {

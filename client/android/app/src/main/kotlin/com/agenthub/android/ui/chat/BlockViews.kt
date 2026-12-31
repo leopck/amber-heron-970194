@@ -11,12 +11,21 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Size
@@ -30,7 +39,9 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.agenthub.kit.CoreApi
 import com.agenthub.kit.model.Block
@@ -178,9 +189,34 @@ private fun QuestionCard(question: Block.Question, interactive: Boolean, onAnswe
         Modifier.fillMaxWidth().border(1.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(12.dp)).padding(12.dp).testTag("question"),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
+        Text("The agent is asking you", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
         Text(question.question, style = MaterialTheme.typography.titleSmall)
         for (option in question.options) {
             OutlinedButton(onClick = { onAnswer(option) }, enabled = interactive, modifier = Modifier.fillMaxWidth()) { Text(option) }
         }
+        OwnAnswer(interactive, onAnswer)
+    }
+}
+
+/** An answer in the person's own words, as on the website: sent as the next message, like an option. */
+@Composable
+private fun OwnAnswer(interactive: Boolean, onAnswer: (String) -> Unit) {
+    var text by rememberSaveable { mutableStateOf("") }
+    fun submit() {
+        val answer = text.trim()
+        if (answer.isEmpty()) return
+        text = ""
+        onAnswer(answer)
+    }
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        OutlinedTextField(
+            text, { text = it }, Modifier.weight(1f).testTag("question-input"),
+            enabled = interactive,
+            placeholder = { Text("Type your answer…", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+            keyboardActions = KeyboardActions(onSend = { submit() }),
+        )
+        Button(onClick = ::submit, enabled = interactive && text.isNotBlank(), modifier = Modifier.testTag("question-answer")) { Text("Answer") }
     }
 }

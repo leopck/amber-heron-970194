@@ -9,6 +9,7 @@ use crate::api::{Attachment, GeneratedFile, Part, Response, Status, ToolPart, Tu
 use crate::error::{Error, Result};
 use crate::event::{PartRef, TurnChange};
 use crate::markdown::Document;
+use crate::revision::{self, Revision};
 
 pub(crate) fn str_field(value: &Value, key: &str) -> Option<String> {
     value.get(key).and_then(Value::as_str).map(str::to_string)
@@ -220,6 +221,7 @@ impl LiveTurn {
             attachments: list("attachments").iter().map(attachment).collect(),
             files: list("files").iter().filter_map(generated_file).collect(),
             responses: responses.iter().map(|r| r.response.clone()).collect(),
+            revision: revision::next(),
         };
         Ok(Self { turn: Arc::new(turn), responses })
     }
@@ -229,7 +231,16 @@ impl LiveTurn {
     }
 
     /// Applies one event of `/api/turns/:id/stream`. Returns what changed, or `None` for events without effect.
+    /// A changed turn gets a new revision.
     pub(crate) fn apply(&mut self, event: &Value) -> Result<Option<TurnChange>> {
+        let change = self.apply_event(event)?;
+        if change.is_some() {
+            Arc::make_mut(&mut self.turn).revision = revision::next();
+        }
+        Ok(change)
+    }
+
+    fn apply_event(&mut self, event: &Value) -> Result<Option<TurnChange>> {
         match event.get("type").and_then(Value::as_str) {
             Some("snapshot") => {
                 let turn = event.get("turn").ok_or_else(|| Error::Protocol("a snapshot without a turn".into()))?;
@@ -332,9 +343,18 @@ pub(crate) fn part(value: &Value) -> Part {
     LivePart::new(value, 0).part()
 }
 
-/// Parses each turn of a page; one broken turn is skipped rather than losing the page.
-pub(crate) fn turns_from_json(values: &[Value]) -> Vec<Arc<Turn>> {
-    values.iter().filter_map(|v| LiveTurn::from_json(v).ok()).map(|live| live.turn).collect()
+/// Parses each turn of a page, all at `revision` (taken when the reading began); one broken turn is skipped rather
+/// than losing the page.
+pub(crate) fn turns_from_json(values: &[Value], revision: Revision) -> Vec<Arc<Turn>> {
+    values
+        .iter()
+        .filter_map(|v| LiveTurn::from_json(v).ok())
+        .map(|live| {
+            let mut turn = live.turn;
+            Arc::make_mut(&mut turn).revision = revision;
+            turn
+        })
+        .collect()
 }
 
 /// Groups changed parts of several events into one change.

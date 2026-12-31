@@ -30,16 +30,27 @@ pub fn mode_for(choice: ThemeChoice, system: Mode) -> Mode {
     }
 }
 
-/// Applies the saved theme choice.
-pub(super) fn apply_theme(cx: &mut App) {
-    let choice = cx.global::<AppData>().preferences.theme;
-    set_mode(mode_for(choice, Mode::from_appearance(cx.window_appearance())), cx);
+/// The theme the app shows now, after the saved choice and the system's appearance.
+pub(super) fn current_mode(cx: &App) -> Mode {
+    mode_for(cx.global::<AppData>().preferences.theme, Mode::from_appearance(cx.window_appearance()))
 }
 
-/// The system switched between light and dark; followed only when the theme is set to System.
+/// Applies the saved theme choice.
+pub(super) fn apply_theme(cx: &mut App) {
+    let mode = current_mode(cx);
+    set_mode(mode, cx);
+    #[cfg(windows)]
+    super::title_bar::follow(mode, cx);
+}
+
+/// The system switched between light and dark; the app's colours follow only when the theme is set to System.
 pub fn appearance_changed(cx: &mut App) {
     if cx.global::<AppData>().preferences.theme == ThemeChoice::System {
         apply_theme(cx);
+    } else {
+        // Windows has just redrawn the title bars after the system's setting; put back the app's.
+        #[cfg(windows)]
+        super::title_bar::follow(current_mode(cx), cx);
     }
 }
 

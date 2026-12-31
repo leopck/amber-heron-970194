@@ -506,6 +506,8 @@ pub struct HubTurn {
     pub attachments: Vec<HubAttachment>,
     pub files: Vec<HubGeneratedFile>,
     pub responses: Vec<HubResponse>,
+    /// Keep the version with the higher revision, whichever way it arrived (a page, `turns`, an event).
+    pub revision: u64,
 }
 
 impl From<&Turn> for HubTurn {
@@ -535,6 +537,7 @@ impl From<&Turn> for HubTurn {
                     parts: r.parts.iter().map(HubPart::from).collect(),
                 })
                 .collect(),
+            revision: t.revision.value(),
         }
     }
 }
@@ -548,10 +551,19 @@ pub struct HubTurnSummary {
     pub status: HubStatus,
 }
 
+/// `openConversation` returns a page and a `conversation` event brings one; they may arrive in either order: show
+/// the one with the higher revision.
 #[derive(uniffi::Record)]
 pub struct HubTurnPage {
     pub turns: Vec<HubTurn>,
     pub has_more: bool,
+    pub revision: u64,
+}
+
+#[derive(uniffi::Record)]
+pub struct HubTurnIndex {
+    pub turns: Vec<HubTurnSummary>,
+    pub revision: u64,
 }
 
 #[derive(uniffi::Record)]
@@ -565,6 +577,8 @@ pub struct HubNotification {
     pub turn_id: Option<String>,
     pub status: HubNotificationStatus,
     pub created_at: i64,
+    /// Keep the version with the higher revision, whether from a list or an event.
+    pub revision: u64,
 }
 
 #[derive(uniffi::Enum)]
@@ -594,6 +608,7 @@ impl From<api::Notification> for HubNotification {
                 api::NotificationStatus::Other(name) => HubNotificationStatus::Other { name },
             },
             created_at: n.created_at,
+            revision: n.revision.value(),
         }
     }
 }
@@ -602,6 +617,7 @@ impl From<api::Notification> for HubNotification {
 pub struct HubNotificationList {
     pub items: Vec<HubNotification>,
     pub unread: u32,
+    pub revision: u64,
 }
 
 #[derive(uniffi::Record)]
@@ -1262,16 +1278,24 @@ struct TurnCache {
 
 impl TurnCache {
     fn page(&self, page: api::TurnPage) -> HubTurnPage {
-        let mut turns = lock(&self.turns);
         for turn in &page.turns {
-            turns.insert(turn.id.clone(), turn.clone());
+            self.keep(turn);
         }
-        HubTurnPage { turns: page.turns.iter().map(|t| HubTurn::from(&**t)).collect(), has_more: page.has_more }
+        HubTurnPage { turns: page.turns.iter().map(|t| HubTurn::from(&**t)).collect(), has_more: page.has_more, revision: page.revision.value() }
+    }
+
+    /// Keeps `turn` unless a newer version of it is already there.
+    fn keep(&self, turn: &Arc<Turn>) -> Option<Arc<Turn>> {
+        let mut turns = lock(&self.turns);
+        match turns.get(&turn.id) {
+            Some(current) if !turn.revision.is_newer_than(current.revision) => None,
+            _ => turns.insert(turn.id.clone(), turn.clone()),
+        }
     }
 
     /// Keeps the new version and says from which row each changed part differs.
     fn turn_change(&self, turn: &Arc<Turn>, change: TurnChange) -> HubTurnChange {
-        let previous = lock(&self.turns).insert(turn.id.clone(), turn.clone());
+        let previous = self.keep(turn);
         match change {
             TurnChange::Replaced => HubTurnChange::Replaced,
             TurnChange::Finished(status) => HubTurnChange::Finished { status: status.into() },
@@ -1435,32 +1459,32 @@ impl HubClient {
         Ok(self.cache.page(self.client.earlier_turns(&conversation, &before).await?))
     }
 
-    pub async fn turn_index(&self, conversation: String) -> FfiResult<Vec<HubTurnSummary>> {
-        Ok(self
-            .client
-            .turn_index(&conversation)
-            .await?
+    pub async fn turn_index(&self, conversation: String) -> FfiResult<HubTurnIndex> {
+        let index = self.client.turn_index(&conversation).await?;
+        let turns = index
+            .turns
             .into_iter()
             .map(|t| HubTurnSummary { id: t.id, created_at: t.created_at, weight: t.weight, status: t.status.into() })
-            .collect())
+            .collect();
+        Ok(HubTurnIndex { turns, revision: index.revision.value() })
     }
 
     /// These turns, in the order asked.
     pub async fn turns(&self, ids: Vec<String>) -> FfiResult<Vec<HubTurn>> {
-        let page = api::TurnPage { turns: self.client.turns(&ids).await?, has_more: false };
+        let page = api::TurnPage { turns: self.client.turns(&ids).await?, has_more: false, revision: crate::revision::Revision::default() };
         Ok(self.cache.page(page).turns)
     }
 
     pub async fn send(&self, conversation: String, prompt: String, accounts: Vec<HubAccountChoice>, attachments: Vec<String>) -> FfiResult<HubTurn> {
         let turn = self.client.send(&conversation, &prompt, &choices(accounts), &attachments).await?;
-        lock(&self.cache.turns).insert(turn.id.clone(), turn.clone());
+        self.cache.keep(&turn);
         Ok(HubTurn::from(&*turn))
     }
 
     /// Finishes an interrupted turn in a new one.
     pub async fn continue_turn(&self, turn: String, accounts: Vec<HubAccountChoice>) -> FfiResult<HubTurn> {
         let turn = self.client.continue_turn(&turn, &choices(accounts)).await?;
-        lock(&self.cache.turns).insert(turn.id.clone(), turn.clone());
+        self.cache.keep(&turn);
         Ok(HubTurn::from(&*turn))
     }
 
@@ -1508,7 +1532,7 @@ impl HubClient {
     pub async fn notifications(&self, all: bool) -> FfiResult<HubNotificationList> {
         let filter = if all { api::NotificationFilter::All } else { api::NotificationFilter::Unread };
         let list = self.client.notifications(filter).await?;
-        Ok(HubNotificationList { items: list.items.into_iter().map(Into::into).collect(), unread: list.unread })
+        Ok(HubNotificationList { items: list.items.into_iter().map(Into::into).collect(), unread: list.unread, revision: list.revision.value() })
     }
 
     /// The app came to the front or woke up: reads notifications now if the device link cannot bring them.

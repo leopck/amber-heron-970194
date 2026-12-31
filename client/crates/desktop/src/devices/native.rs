@@ -10,6 +10,8 @@ pub enum Clicks {
 }
 
 pub use imp::{give_keyboard_back, make_overlay, set_shown, window_number};
+#[cfg(windows)]
+pub use imp::unplaced;
 
 #[cfg(target_os = "macos")]
 mod imp {
@@ -81,14 +83,14 @@ mod imp {
 mod imp {
     use std::cell::Cell;
 
-    use gpui::Window;
+    use gpui::{Bounds, Pixels, Window};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, LWA_ALPHA, MA_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, SetForegroundWindow,
-        SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_MOUSEACTIVATE,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+        GWL_EXSTYLE, GetForegroundWindow, GetWindowInfo, GetWindowLongPtrW, LWA_ALPHA, MA_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+        SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, WDA_EXCLUDEFROMCAPTURE, WINDOWINFO, WM_MOUSEACTIVATE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
     };
 
     use super::Clicks;
@@ -135,6 +137,47 @@ mod imp {
             }
             if clicks == Clicks::PassThrough {
                 SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+            }
+        }
+    }
+
+    /// A hidden window that still stands where Windows put it. gpui creates a hidden window at the system's default
+    /// place and size and moves it to its bounds only when it shows the window itself, which overlay windows never
+    /// let it do (`set_shown`).
+    pub struct Unplaced {
+        hwnd: HWND,
+        scale: f32,
+        bounds: Bounds<Pixels>,
+    }
+
+    /// The overlay window `window`, to be moved to `bounds` (window pixels on the display) with [`Unplaced::place`].
+    pub fn unplaced(window: &Window, bounds: Bounds<Pixels>) -> Option<Unplaced> {
+        Some(Unplaced { hwnd: hwnd(window)?, scale: window.scale_factor(), bounds })
+    }
+
+    /// The window's outer rectangle and its client area, on the screen in physical pixels.
+    fn frame(hwnd: HWND) -> Option<WINDOWINFO> {
+        let mut info = WINDOWINFO { cbSize: size_of::<WINDOWINFO>() as u32, ..Default::default() };
+        // SAFETY: `info` is a valid WINDOWINFO with its size set; a stale handle only fails.
+        (unsafe { GetWindowInfo(hwnd, &mut info) } != 0).then_some(info)
+    }
+
+    impl Unplaced {
+        /// Moves the window so its client area, what gpui draws in, covers the bounds exactly: the outer rectangle
+        /// that `SetWindowPos` takes includes the frame's invisible borders. Call it outside gpui's update of the
+        /// window: gpui hears of the new size (`WM_SIZE`) only while nothing holds the window.
+        pub fn place(self) {
+            let Some(info) = frame(self.hwnd) else { return };
+            let (outer, client) = (info.rcWindow, info.rcClient);
+            let physical = |v: Pixels| (f32::from(v) * self.scale).round() as i32;
+            let (left, top) = (client.left - outer.left, client.top - outer.top);
+            let (right, bottom) = (outer.right - client.right, outer.bottom - client.bottom);
+            let (x, y) = (physical(self.bounds.origin.x) - left, physical(self.bounds.origin.y) - top);
+            let width = physical(self.bounds.size.width) + left + right;
+            let height = physical(self.bounds.size.height) + top + bottom;
+            // SAFETY: moving a live window owned by this thread, without activating it or changing its order.
+            if unsafe { SetWindowPos(self.hwnd, std::ptr::null_mut(), x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE) } == 0 {
+                log::warn!("an overlay window could not be put at {:?}", self.bounds);
             }
         }
     }

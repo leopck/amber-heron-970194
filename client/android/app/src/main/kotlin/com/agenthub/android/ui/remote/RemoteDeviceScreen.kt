@@ -175,7 +175,7 @@ private fun RemoteCanvas(bitmap: Bitmap, frame: Int, remote: RemoteScreen, batch
 private fun KeyboardBar(batcher: InputBatcher) {
     var text by rememberSaveable { mutableStateOf("") }
     Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        OutlinedTextField(text, { text = it }, Modifier.weight(1f), placeholder = { OneLine("Type on the device") }, singleLine = true)
+        OutlinedTextField(text, { text = it }, Modifier.weight(1f), placeholder = { OneLine("Type here") }, singleLine = true)
         Button(onClick = { batcher.appendAll(SoftKeyboard.events(text)); text = "" }) { Text("Type") }
         KeyButton("⏎", "Return") { batcher.appendAll(RemoteInput.press("Enter")) }
         KeyButton("⌫", "Backspace") { batcher.appendAll(SoftKeyboard.deleteBackward) }
@@ -226,7 +226,7 @@ private fun AssistPanel(core: CoreApi, deviceId: String) {
         }
         (error ?: state.error)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            OutlinedTextField(instruction, { instruction = it }, Modifier.weight(1f), placeholder = { OneLine("Tell the assistant what to do") }, singleLine = true)
+            OutlinedTextField(instruction, { instruction = it }, Modifier.weight(1f), placeholder = { OneLine("Ask the assistant") }, singleLine = true)
             Button(onClick = {
                 val text = instruction.trim()
                 if (text.isEmpty()) return@Button

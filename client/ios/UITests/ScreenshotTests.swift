@@ -33,8 +33,8 @@ final class ScreenshotTests: XCTestCase {
         XCTAssertTrue(projects.waitForExistence(timeout: 20), "the projects list appears after signing in")
         snapshot("1-projects")
 
-        element("Demo").tap()
-        element("Welcome").tap()
+        tapRow("Demo")
+        tapRow("Welcome")
         XCTAssertTrue(element("question-card").waitForExistence(timeout: 30),
                       "the conversation with a question shows the question card")
         snapshot("2-question")
@@ -47,7 +47,7 @@ final class ScreenshotTests: XCTestCase {
         }
 
         goBackToConversations()
-        element("Long conversation").tap()
+        tapRow("Long conversation")
         let chat = app.collectionViews["chat"]
         XCTAssertTrue(chat.waitForExistence(timeout: 15))
         chat.swipeDown(velocity: .fast)
@@ -69,8 +69,8 @@ final class ScreenshotTests: XCTestCase {
     /// simulator the numbers show the app's own work per frame, not what a real iPhone's display would show.
     func testScrollingALongConversation() throws {
         XCTAssertTrue(element("projects").waitForExistence(timeout: 20))
-        element("Demo").tap()
-        element("Long conversation").tap()
+        tapRow("Demo")
+        tapRow("Long conversation")
         let chat = app.collectionViews["chat"]
         XCTAssertTrue(chat.waitForExistence(timeout: 15))
         let options = XCTMeasureOptions()
@@ -117,6 +117,14 @@ final class ScreenshotTests: XCTestCase {
             app.navigationBars.buttons.element(boundBy: 0).tap()
         }
         XCTAssertTrue(element("Long conversation").waitForExistence(timeout: 10), "the conversations list is back")
+    }
+
+    /// Taps the middle of a list row. XCUITest's own hit check can refuse a row while the list is still settling after
+    /// a navigation; a tap on its middle is what a person does.
+    private func tapRow(_ identifier: String) {
+        let row = element(identifier)
+        XCTAssertTrue(row.waitForExistence(timeout: 15), "\(identifier) is listed")
+        row.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
     }
 
     private func element(_ identifier: String) -> XCUIElement {

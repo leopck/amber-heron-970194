@@ -13,16 +13,17 @@ pub struct TopWindow {
     pub own: bool,
 }
 
-pub use imp::{click, press_escape, press_key, top_window_at, window_id};
+pub use imp::{click, press_escape, press_key, system_bounds, top_window_at, window_id};
 
 #[cfg(target_os = "macos")]
 mod imp {
     use std::ffi::c_void;
 
-    use gpui::{Pixels, Point, Window};
+    use gpui::{Bounds, Pixels, Point, Window, point, px, size};
     use objc2::encode::{Encode, Encoding};
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     use super::{TopWindow, WindowId};
     use crate::devices::native;
@@ -37,6 +38,37 @@ mod imp {
     // SAFETY: the layout of CGPoint / NSPoint: two doubles.
     unsafe impl Encode for CgPoint {
         const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CgRect {
+        origin: CgPoint,
+        size: CgPoint,
+    }
+
+    // SAFETY: the layout of CGRect / NSRect: an origin and a size of two doubles each.
+    unsafe impl Encode for CgRect {
+        const ENCODING: Encoding = Encoding::Struct("CGRect", &[CgPoint::ENCODING, Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING])]);
+    }
+
+    /// The window's content area on the screen as AppKit reports it, in window pixels from the primary display's top
+    /// left (Cocoa counts from its bottom, `primary_height` up).
+    pub fn system_bounds(window: &Window, primary_height: Pixels) -> Option<Bounds<Pixels>> {
+        let handle = HasWindowHandle::window_handle(window).ok()?;
+        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else { return None };
+        let view = appkit.ns_view.as_ptr().cast::<AnyObject>();
+        // SAFETY: getters on gpui's live view and its window, on the main thread.
+        let content: CgRect = unsafe {
+            let ns_window: *mut AnyObject = msg_send![view, window];
+            if ns_window.is_null() {
+                return None;
+            }
+            let frame: CgRect = msg_send![ns_window, frame];
+            msg_send![ns_window, contentRectForFrameRect: frame]
+        };
+        let (x, y, w, h) = (content.origin.x as f32, content.origin.y as f32, content.size.x as f32, content.size.y as f32);
+        Some(Bounds { origin: point(px(x), primary_height - px(y + h)), size: size(px(w), px(h)) })
     }
 
     const LEFT_MOUSE_DOWN: u32 = 1;
@@ -116,14 +148,16 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use gpui::{Pixels, Point, Window};
+    use gpui::{Bounds, Pixels, Point, Window, point, px, size};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, SendInput,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetWindowThreadProcessId, SetCursorPos, WindowFromPoint};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GA_ROOT, GetAncestor, GetWindowInfo, GetWindowThreadProcessId, SetCursorPos, WINDOWINFO, WindowFromPoint,
+    };
 
     use super::{TopWindow, WindowId};
 
@@ -134,6 +168,22 @@ mod imp {
         let handle = HasWindowHandle::window_handle(window).ok()?;
         let RawWindowHandle::Win32(win32) = handle.as_raw() else { return None };
         Some(win32.hwnd.get())
+    }
+
+    /// The window's client area on the screen as Windows reports it (`GetWindowInfo`), in window pixels.
+    pub fn system_bounds(window: &Window, _primary_height: Pixels) -> Option<Bounds<Pixels>> {
+        let hwnd = window_id(window)? as windows_sys::Win32::Foundation::HWND;
+        let mut info = WINDOWINFO { cbSize: size_of::<WINDOWINFO>() as u32, ..Default::default() };
+        // SAFETY: `info` is a valid WINDOWINFO with its size set; a stale handle only fails.
+        if unsafe { GetWindowInfo(hwnd, &mut info) } == 0 {
+            return None;
+        }
+        let (client, scale) = (info.rcClient, window.scale_factor());
+        let logical = |v: i32| px(v as f32 / scale);
+        Some(Bounds {
+            origin: point(logical(client.left), logical(client.top)),
+            size: size(logical(client.right - client.left), logical(client.bottom - client.top)),
+        })
     }
 
     fn physical(at: Point<Pixels>, scale: f32) -> POINT {

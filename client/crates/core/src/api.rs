@@ -1,8 +1,14 @@
 //! What the server tells about people, projects, conversations and turns, in the shape the apps use.
+//!
+//! **Two paths, keep the higher revision.** A turn, a page of turns, the turn index and notifications can reach an app
+//! both as the value an async call returns and in an [`crate::Event`], in either order. Each carries a
+//! [`Revision`]: never let a value replace one whose revision is higher (`new.revision.is_newer_than(current.revision)`
+//! decides). Reads give a running turn's live version, so a load is never behind the live events.
 use std::sync::Arc;
 
 use crate::config::{Capability, Platform};
 use crate::markdown::Block;
+use crate::revision::Revision;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct User {
@@ -96,6 +102,17 @@ pub struct TurnPage {
     pub turns: Vec<Arc<Turn>>,
     /// Older turns exist: [`crate::Client::earlier_turns`] with the first turn's id.
     pub has_more: bool,
+    /// The page that `open_conversation` returns and the `Newest` page of an event may arrive in either order: an
+    /// app shows the one with the higher revision and drops the other.
+    pub revision: Revision,
+}
+
+/// Every turn of a conversation, oldest first, without content ([`crate::Client::turn_index`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TurnIndex {
+    pub turns: Vec<TurnSummary>,
+    /// A slower, older reading never replaces a newer one: keep the higher revision.
+    pub revision: Revision,
 }
 
 /// A turn in the index of a conversation: enough to place it before it is loaded.
@@ -120,6 +137,9 @@ pub struct Turn {
     /// Workspace files the turn created or changed.
     pub files: Vec<GeneratedFile>,
     pub responses: Vec<Response>,
+    /// This version of the turn: keep the one with the higher revision, whether it came in a page, from
+    /// [`crate::Client::turns`] or in an [`crate::Event::Turn`].
+    pub revision: Revision,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -221,6 +241,8 @@ pub struct Notification {
     pub turn_id: Option<String>,
     pub status: NotificationStatus,
     pub created_at: i64,
+    /// Keep the version with the higher revision, whether it came in a list or in an [`crate::Event::Notification`].
+    pub revision: Revision,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -269,6 +291,7 @@ pub enum NotificationFilter {
 pub struct NotificationList {
     pub items: Vec<Notification>,
     pub unread: u32,
+    pub revision: Revision,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
