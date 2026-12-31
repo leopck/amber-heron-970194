@@ -165,22 +165,19 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: oldest-results, path: '${{ runner.temp }}/oldest-results', retention-days: 5 }
 
-  # The end-to-end tests, screenshots and scroll benchmark on two images. API 35 is steady on GitHub's machines and
-  # must pass; the newest image runs beside it for information, since its services still restart after boot.
+  # The end-to-end tests, screenshots and scroll benchmark on API 35, an image that is steady on GitHub's machines.
+  # The API 37 image does not run here: with swiftshader_indirect its surfaceflinger aborts (GoldfishMapper
+  # hasReadColorBufferDma) and Android restarts over and over; with guest or swangle_indirect rendering it does not
+  # finish booting in 10 minutes.
   emulator:
-    name: Emulator API ${{ matrix.api }}${{ matrix.informative && ' (informative)' || '' }} (end-to-end with screenshots, scroll benchmark)
+    name: Emulator API ${{ matrix.api }} (end-to-end with screenshots, scroll benchmark)
     needs: app
     runs-on: ubuntu-24.04
     timeout-minutes: 50
-    continue-on-error: ${{ matrix.informative }}
     strategy:
-      fail-fast: false
       matrix:
         include:
-          - { api: '35', informative: false, gpu: swiftshader_indirect }
-          # With swiftshader_indirect the 37 image's surfaceflinger aborts (GoldfishMapper hasReadColorBufferDma) and
-          # Android restarts over and over; with guest rendering it does not finish booting in 10 minutes.
-          - { api: '37.0', informative: true, gpu: swangle_indirect }
+          - { api: '35', gpu: swiftshader_indirect }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
