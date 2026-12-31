@@ -13,6 +13,8 @@ use url::Url;
 
 use crate::theme::{self, Mode};
 
+/// The window title and, where the system uses one, the application id.
+const APP_NAME: &str = "AgentHub";
 const WINDOW_WIDTH: f32 = 1280.0;
 const WINDOW_HEIGHT: f32 = 860.0;
 
@@ -113,7 +115,13 @@ pub fn open_main_window(cx: &mut App) {
         return;
     }
     let bounds = Bounds::centered(None, size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), cx);
-    let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), focus: true, ..Default::default() };
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(gpui::TitlebarOptions { title: Some(APP_NAME.into()), ..Default::default() }),
+        app_id: Some(APP_NAME.to_owned()),
+        focus: true,
+        ..Default::default()
+    };
     let opening = cx.open_window(options, |window, cx| {
         window
             .observe_window_appearance(|_, cx| crate::shell::settings::appearance_changed(cx))
