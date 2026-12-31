@@ -40,9 +40,10 @@ class ControlUnavailableException(message: String) : Exception(message)
 /**
  * The nodes of the windows on the screen, parents before children, and the app in front (unknown when its window
  * was not read). `isComplete` is false when reading stopped early: at [ControlService.READ_NODES_MS], since an app
- * that does not answer keeps each node request waiting up to 5 s, or at the node limit.
+ * that does not answer keeps each node request waiting up to 5 s, or at the node limit. `hasWithheldWindow`: Android
+ * gave no content for a window on the screen (WindowKind.Withheld).
  */
-class ScreenNodes(val facts: List<NodeFacts>, val isComplete: Boolean, val app: ForegroundApp)
+class ScreenNodes(val facts: List<NodeFacts>, val isComplete: Boolean, val app: ForegroundApp, val hasWithheldWindow: Boolean)
 
 /**
  * The accessibility service through which the owner's other devices and agents use this phone: gestures, system
@@ -109,10 +110,11 @@ class ControlService : AccessibilityService() {
     // ------------------------------------------------------------ doing things (on a worker thread)
 
     /**
-     * Carries out one step and returns when it is done. Refused while the phone asks the person something, and for
-     * anything aimed at AgentHub's own windows, a permission dialog or AgentHub's settings pages (InjectionGate).
+     * Throws InjectionRefusedException unless `step` may run on the screen as it is now: never while the phone asks
+     * the person something, and never aimed at AgentHub's own windows, a permission dialog, AgentHub's settings pages
+     * or a window Android withholds (InjectionGate).
      */
-    fun perform(step: DeviceStep) {
+    fun check(step: DeviceStep) {
         val touches = when (step) {
             is DeviceStep.Gesture -> step.strokes.flatMap { it.path }
             is DeviceStep.Segment -> listOf(step.segment.from, step.segment.to)
@@ -121,6 +123,11 @@ class ControlService : AccessibilityService() {
         val typing = step is DeviceStep.TypeText || step is DeviceStep.EditorKey || step == DeviceStep.ImeEnter
         val focus = if (typing) findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.window?.let(::kindOf) else null
         Gates.injection.check(touches, if (touches.isEmpty()) emptyList() else screenWindows(), focus ?: WindowKind.Ordinary)
+    }
+
+    /** Carries out one step, once [check] allows it, and returns when it is done. */
+    fun perform(step: DeviceStep) {
+        check(step)
         when (step) {
             is DeviceStep.Gesture -> dispatch(gestureOf(step.strokes))
             is DeviceStep.Segment -> dispatch(segment(step.segment))
@@ -222,6 +229,7 @@ class ControlService : AccessibilityService() {
         private val found = ArrayList<NodeFacts>()
         private var app = UNKNOWN_APP
         private var isComplete = false
+        private var hasWithheldWindow = false
 
         fun readAll() {
             val shown = windows.filter { it.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY }
@@ -232,13 +240,17 @@ class ControlService : AccessibilityService() {
             }
             for (window in shown) {
                 if (isOver()) return
-                val root = window.root ?: continue
+                val root = rootOf(window)
+                if (root == null) {
+                    synchronized(this) { hasWithheldWindow = true }
+                    continue
+                }
                 if (!readWindow(root, window.isActive)) return
             }
             markComplete()
         }
 
-        fun snapshot(): ScreenNodes = synchronized(this) { ScreenNodes(found.toList(), isComplete, app) }
+        fun snapshot(): ScreenNodes = synchronized(this) { ScreenNodes(found.toList(), isComplete, app, hasWithheldWindow) }
 
         private fun markComplete() = synchronized(this) { isComplete = true }
 
@@ -249,6 +261,16 @@ class ControlService : AccessibilityService() {
         }
 
         private fun isOver() = SystemClock.uptimeMillis() >= deadlineMs
+
+        /** A window's root; one that is just opening (the notification shade) has none for a moment, so it is asked again. */
+        private fun rootOf(window: AccessibilityWindowInfo): AccessibilityNodeInfo? {
+            val untilMs = minOf(deadlineMs, SystemClock.uptimeMillis() + ROOT_WAIT_MS)
+            while (true) {
+                window.root?.let { return it }
+                if (SystemClock.uptimeMillis() + ROOT_RETRY_MS >= untilMs) return null
+                SystemClock.sleep(ROOT_RETRY_MS)
+            }
+        }
 
         /** Adds `node` and its descendants; false when it stopped early (time or node limit). */
         private fun collect(node: AccessibilityNodeInfo, parent: Int): Boolean {
@@ -366,6 +388,9 @@ class ControlService : AccessibilityService() {
         const val READ_NODES_MS = 3_000L
         /** How long the checks before a key wait for the app in front. */
         private const val FOREGROUND_MS = 1_000L
+        /** How long reading the screen waits for a window's root to appear, and how often it asks. */
+        private const val ROOT_WAIT_MS = 600L
+        private const val ROOT_RETRY_MS = 100L
         private val UNKNOWN_APP = ForegroundApp(null, null)
         private const val DIALOG_POSITIVE_BUTTON = "android:id/button1"
         private const val AOSP_SETTINGS = "com.android.settings"

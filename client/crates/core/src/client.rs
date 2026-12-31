@@ -95,9 +95,76 @@ impl Shared {
 /// Uses the server's answer, or the local copy when the server cannot be reached.
 fn offline_fallback<T>(answer: Result<T>, local: impl FnOnce() -> Result<T>) -> Result<T> {
     match answer {
-        Err(Error::Network(_)) => local(),
+        Err(e) if e.is_no_answer() => local(),
         other => other,
     }
+}
+
+/// Clocks of phone and server may differ this much when telling a turn started just now from an older one.
+const CLOCK_SLACK_MS: i64 = 120_000;
+/// Newest turns looked at for a turn whose start answer was lost.
+const RECENT_TURNS: usize = 5;
+
+/// The turn a start request would have created.
+struct ExpectedTurn {
+    conversation: String,
+    /// As the server stores it (trimmed); `None` matches any prompt (a "Continue", or a message of files only).
+    prompt: Option<String>,
+    not_before_ms: i64,
+}
+
+impl ExpectedTurn {
+    fn new(conversation: &str, prompt: Option<&str>) -> Self {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        Self {
+            conversation: conversation.to_string(),
+            prompt: prompt
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_string),
+            not_before_ms: now_ms - CLOCK_SLACK_MS,
+        }
+    }
+
+    fn matches(&self, turn: &Value) -> bool {
+        let new_enough = turn["created_at"]
+            .as_i64()
+            .is_some_and(|at| at >= self.not_before_ms);
+        let same_prompt = self
+            .prompt
+            .as_deref()
+            .is_none_or(|p| turn["prompt"].as_str() == Some(p));
+        new_enough && same_prompt
+    }
+}
+
+/// The newest turn of the conversation that fits `expected` and was not known here before; `None` when there is
+/// none, or the server cannot be asked either.
+async fn find_started_turn(shared: &Shared, expected: &ExpectedTurn) -> Option<Value> {
+    let path = format!(
+        "/api/conversations/{}/turns?limit={RECENT_TURNS}",
+        expected.conversation
+    );
+    let page: Value = shared.http().get(&path).await.ok()?;
+    let candidates: Vec<Value> = array(&page, "turns")
+        .into_iter()
+        .rev()
+        .filter(|t| expected.matches(t))
+        .collect();
+    shared
+        .on_blocking(move |store| {
+            for turn in candidates {
+                if !store.has_turn(turn["id"].as_str().unwrap_or_default())? {
+                    return Ok(Some(turn));
+                }
+            }
+            Ok(None)
+        })
+        .await
+        .ok()
+        .flatten()
 }
 
 /// `accounts`, `mode` and `options` of a new turn, as the web's AccountPicker sends them.
@@ -529,7 +596,7 @@ impl Client {
                     shared.follow_running(&page.turns);
                     Ok(page)
                 }
-                Err(e @ Error::Network(_)) => {
+                Err(e) if e.is_no_answer() => {
                     let stored = shared
                         .on_blocking(move |store| store.turns(&conversation, Some(&before), PAGE))
                         .await;
@@ -634,23 +701,51 @@ impl Client {
         let mut body = account_fields(accounts);
         body["prompt"] = json!(prompt);
         body["attachmentIds"] = json!(attachments);
-        self.start_turn(format!("/api/conversations/{conversation}/turns"), body)
-            .await
-    }
-
-    /// Finishes an interrupted turn in a new turn (as the web's "Continue"), on `accounts` or the original's.
-    pub async fn continue_turn(&self, turn: &str, accounts: &[AccountChoice]) -> Result<Arc<Turn>> {
+        let expected = ExpectedTurn::new(conversation, Some(prompt));
         self.start_turn(
-            format!("/api/turns/{turn}/continue"),
-            account_fields(accounts),
+            format!("/api/conversations/{conversation}/turns"),
+            body,
+            Some(expected),
         )
         .await
     }
 
-    async fn start_turn(&self, path: String, body: Value) -> Result<Arc<Turn>> {
+    /// Finishes an interrupted turn in a new turn (as the web's "Continue"), on `accounts` or the original's.
+    pub async fn continue_turn(&self, turn: &str, accounts: &[AccountChoice]) -> Result<Arc<Turn>> {
+        let ids = vec![turn.to_string()];
+        let stored = self
+            .shared()
+            .on_blocking(move |store| store.turns_by_id(&ids))
+            .await?;
+        let expected = stored
+            .first()
+            .and_then(|t| t["conversation_id"].as_str())
+            .map(|conversation| ExpectedTurn::new(conversation, None));
+        self.start_turn(
+            format!("/api/turns/{turn}/continue"),
+            account_fields(accounts),
+            expected,
+        )
+        .await
+    }
+
+    /// Starting a turn is never sent twice: when its answer is lost, the server is asked whether the turn exists
+    /// (`expected`), and only without one does the error reach the person, who may send again.
+    async fn start_turn(
+        &self,
+        path: String,
+        body: Value,
+        expected: Option<ExpectedTurn>,
+    ) -> Result<Arc<Turn>> {
         let shared = self.shared();
         self.spawn(async move {
-            let answer: Value = shared.http().post(&path, &body).await?;
+            let answer = match shared.http().post::<Value>(&path, &body).await {
+                Err(lost) if lost.is_no_answer() => match &expected {
+                    Some(expected) => find_started_turn(&shared, expected).await.ok_or(lost)?,
+                    None => return Err(lost),
+                },
+                answer => answer?,
+            };
             let turn = LiveTurn::from_json(&answer)?.turn().clone();
             shared
                 .on_blocking(move |store| store.save_turns(&[answer]))

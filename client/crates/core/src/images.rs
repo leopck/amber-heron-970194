@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 use crate::api::{Image, PixelFormat};
 use crate::error::{Error, Result};
-use crate::net::http::Http;
+use crate::net::http::{Http, TRANSFER_STALL, next_chunk};
 use crate::screen::{fit_within, resize_bgra};
 use crate::sync::lock;
 
@@ -122,7 +122,7 @@ impl Images {
         }
         let response = self
             .http
-            .send(self.http.request(Method::GET, &address))
+            .open(self.http.request(Method::GET, &address))
             .await?;
         if response
             .content_length()
@@ -130,10 +130,7 @@ impl Images {
         {
             return Err(Error::Image("the picture is too large".into()));
         }
-        let bytes = response.bytes().await?.to_vec();
-        if bytes.len() > MAX_FILE_BYTES {
-            return Err(Error::Image("the picture is too large".into()));
-        }
+        let bytes = read_picture(response).await?;
         tokio::fs::create_dir_all(&self.dir).await?;
         let temp = path.with_extension("part");
         tokio::fs::write(&temp, &bytes).await?;
@@ -194,6 +191,19 @@ fn premultiply(rgba: &mut [u8]) {
             }
         }
     }
+}
+
+/// The picture's bytes, refused past [`MAX_FILE_BYTES`]; gives up when the transfer stalls.
+async fn read_picture(response: reqwest::Response) -> Result<Vec<u8>> {
+    let mut body = response.bytes_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = next_chunk(&mut body, TRANSFER_STALL).await? {
+        if bytes.len() + chunk.len() > MAX_FILE_BYTES {
+            return Err(Error::Image("the picture is too large".into()));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]

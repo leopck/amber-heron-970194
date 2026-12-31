@@ -75,6 +75,8 @@ class AgentWork(private val context: Context) {
         val before = screenNow(service, geometry)
         val recognised = risks.all(planner, before.elements, before.app)
         if (recognised.isNotEmpty() || call.confirm != null) {
+            // The person is not asked about a first step the phone would refuse anyway; later steps may meet another screen.
+            plans.firstOrNull()?.forEach(service::check)
             askToAct(recognised, call.confirm, stepsRan = false, cancelled)
             allowed += recognised
         }
@@ -88,6 +90,7 @@ class AgentWork(private val context: Context) {
             val now = if (risks.presses(index)) screenNow(service, geometry) else ScreenNow(emptyList(), service.foregroundApp())
             val asked = risks.risks(index, planner, now.elements, now.app).filter { it !in allowed }
             if (asked.isNotEmpty()) {
+                plans[index].forEach(service::check)
                 askToAct(asked, agentText = null, stepsRan = index > 0, cancelled)
                 allowed += asked
             }
@@ -175,7 +178,8 @@ class AgentWork(private val context: Context) {
             title = null,
             screen = geometry.capture,
             elements = found.take(ElementFilter.MAX_ELEMENTS).map { it.toAnswer(geometry) },
-            note = listOfNotNull(note, PARTLY_READ.takeUnless { read.isComplete }).joinToString("; ").ifEmpty { null },
+            note = listOfNotNull(note, PARTLY_READ.takeUnless { read.isComplete }, WITHHELD.takeIf { read.hasWithheldWindow })
+                .joinToString("; ").ifEmpty { null },
             picture = picture(service, edge, deadlineMs),
         )
     }
@@ -238,6 +242,8 @@ class AgentWork(private val context: Context) {
          */
         const val LOOK_MS = 4_500L
         const val PARTLY_READ = "Part of the screen could not be read in time; elements may be missing (the picture is complete)"
+        const val WITHHELD =
+            "Android does not let this phone read a window on the screen (as some of its permission dialogs): it is in the picture, but nothing in it can be touched"
         const val SCREENSHOT_INTERVAL_MS = 350L
     }
 }

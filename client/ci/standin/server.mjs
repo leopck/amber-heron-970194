@@ -394,7 +394,11 @@ const server = http.createServer((req, res) => {
   });
 });
 
+// A client that resets the connection while it is refused must not take the stand-in down for the rest of a test run.
+server.on('clientError', (_error, socket) => socket.destroy());
+
 server.on('upgrade', (req, socket) => {
+  socket.on('error', () => socket.destroy());
   if (appKeyMissing(req)) {
     const head = challengeHead(Buffer.byteLength(CHALLENGE_PAGE));
     const lines = Object.entries(head).map(([k, v]) => `${k}: ${v}\r\n`).join('');

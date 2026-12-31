@@ -62,10 +62,14 @@ class DeviceConnectionService : LifecycleService() {
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title)
             .setOngoing(true)
+            .setGroup(Notifications.GROUP_CONNECTION)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(Notifications.openApp(this, null, Notifications.ID_CONNECTION))
         if (hosting != HostingIndicator.Nobody) {
+            // Public: Android hides private notification content on the lock screen and while the screen is shared,
+            // and this one (who uses the phone, and Stop) is meant for exactly then.
             builder.setContentText("Touch the screen or tap Stop to end it.")
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .addAction(0, "Stop", StopAllReceiver.stopAllIntent(this))
         }
         return builder.build()

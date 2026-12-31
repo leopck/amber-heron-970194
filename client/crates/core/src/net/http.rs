@@ -16,6 +16,18 @@ use crate::event::{ConnectionState, Event};
 pub(crate) type EventSink = Arc<dyn Fn(Event) + Send + Sync>;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The whole answer of an ordinary request (headers and body). The server answers these in well under a second
+/// (sign-in's password hash is the slowest, about 100 ms) and a page is at most a few hundred KB, so 20 s leaves room
+/// for a slow phone link and a busy server, while a dead connection still shows within a person's patience.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+/// A transfer (upload, download, picture) has no overall limit, only this long without a byte moving.
+pub(crate) const TRANSFER_STALL: Duration = Duration::from_secs(30);
+/// HTTP/2 pings find a connection that died while the laptop slept or the phone changed networks, before a request
+/// waits on it.
+const H2_PING_INTERVAL: Duration = Duration::from_secs(15);
+const H2_PING_TIMEOUT: Duration = Duration::from_secs(10);
+/// An idle connection is closed after this: after a minute of quiet on a phone it is as likely dead as alive.
+const POOL_IDLE: Duration = Duration::from_secs(60);
 const ACCESS_HOST_SUFFIX: &str = ".cloudflareaccess.com";
 /// Carries the app key, which a Cloudflare rule of the server's owner lets skip Cloudflare's browser check.
 pub const APP_KEY_HEADER: &str = "X-AgentHub-App-Key";
@@ -23,6 +35,8 @@ pub const APP_KEY_HEADER: &str = "X-AgentHub-App-Key";
 #[derive(Clone)]
 pub(crate) struct Http {
     client: reqwest::Client,
+    /// Keeps no connection: a GET whose answer was lost is asked again once here, on a new connection.
+    fresh: reqwest::Client,
     server: Url,
     credentials: Arc<Credentials>,
     events: EventSink,
@@ -80,35 +94,113 @@ fn is_access_login(url: &Url) -> bool {
         .is_some_and(|host| host.ends_with(ACCESS_HOST_SUFFIX))
 }
 
+/// Redirects stay with the server; a redirect to Access is not followed but reported.
+fn redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let started = attempt.previous().first().cloned();
+        if is_access_login(attempt.url()) {
+            return attempt.stop();
+        }
+        let target = attempt.url().origin().ascii_serialization();
+        if attempt.previous().len() >= MAX_REDIRECTS {
+            return attempt.error(LeftTheServer(format!("{target} (too many redirects)")));
+        }
+        match started {
+            Some(started) if stays_with(&started, attempt.url()) => attempt.follow(),
+            _ => attempt.error(LeftTheServer(target)),
+        }
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pool {
+    Keep,
+    None,
+}
+
+fn build_client(pool: Pool) -> Result<reqwest::Client> {
+    let builder = reqwest::Client::builder()
+        .tls_backend_preconfigured(tls::http_config())
+        .redirect(redirect_policy())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .tcp_nodelay(true)
+        .http2_keep_alive_interval(H2_PING_INTERVAL)
+        .http2_keep_alive_timeout(H2_PING_TIMEOUT)
+        .http2_keep_alive_while_idle(true)
+        .pool_idle_timeout(POOL_IDLE)
+        .user_agent(concat!("AgentHub-native/", env!("CARGO_PKG_VERSION")));
+    let builder = match pool {
+        Pool::Keep => builder,
+        Pool::None => builder.pool_max_idle_per_host(0),
+    };
+    Ok(builder.build()?)
+}
+
+/// The next piece of an answer's body, or a [`Error::TimedOut`] when none came for `stall`.
+pub(crate) async fn next_chunk<S>(body: &mut S, stall: Duration) -> Result<Option<bytes::Bytes>>
+where
+    S: futures_util::Stream<Item = reqwest::Result<bytes::Bytes>> + Unpin,
+{
+    use futures_util::StreamExt;
+    match tokio::time::timeout(stall, body.next()).await {
+        Err(_) => Err(Error::TimedOut),
+        Ok(chunk) => Ok(chunk.transpose()?),
+    }
+}
+
+/// When a transfer last moved a byte; [`unless_stalled`] gives up on it after [`TRANSFER_STALL`] without one.
+pub(crate) struct Progress {
+    started: tokio::time::Instant,
+    last_ms: std::sync::atomic::AtomicU64,
+}
+
+impl Progress {
+    pub(crate) fn new() -> Self {
+        Self {
+            started: tokio::time::Instant::now(),
+            last_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn moved(&self) {
+        let ms = self.started.elapsed().as_millis() as u64;
+        self.last_ms
+            .fetch_max(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn quiet_for(&self) -> Duration {
+        let last = Duration::from_millis(self.last_ms.load(std::sync::atomic::Ordering::Relaxed));
+        self.started.elapsed().saturating_sub(last)
+    }
+}
+
+/// Runs `work` while it makes progress: [`Error::TimedOut`] once nothing moved for [`TRANSFER_STALL`].
+pub(crate) async fn unless_stalled<T>(
+    work: impl Future<Output = Result<T>>,
+    progress: &Progress,
+) -> Result<T> {
+    tokio::pin!(work);
+    loop {
+        let left = TRANSFER_STALL.saturating_sub(progress.quiet_for());
+        if left.is_zero() {
+            return Err(Error::TimedOut);
+        }
+        tokio::select! {
+            done = &mut work => return done,
+            () = tokio::time::sleep(left) => {}
+        }
+    }
+}
+
 impl Http {
     pub(crate) fn new(
         server: Url,
         credentials: Arc<Credentials>,
         events: EventSink,
     ) -> Result<Self> {
-        let redirects = reqwest::redirect::Policy::custom(|attempt| {
-            let started = attempt.previous().first().cloned();
-            if is_access_login(attempt.url()) {
-                return attempt.stop();
-            }
-            let target = attempt.url().origin().ascii_serialization();
-            if attempt.previous().len() >= MAX_REDIRECTS {
-                return attempt.error(LeftTheServer(format!("{target} (too many redirects)")));
-            }
-            match started {
-                Some(started) if stays_with(&started, attempt.url()) => attempt.follow(),
-                _ => attempt.error(LeftTheServer(target)),
-            }
-        });
-        let client = reqwest::Client::builder()
-            .tls_backend_preconfigured(tls::http_config())
-            .redirect(redirects)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .tcp_nodelay(true)
-            .user_agent(concat!("AgentHub-native/", env!("CARGO_PKG_VERSION")))
-            .build()?;
         Ok(Self {
-            client,
+            client: build_client(Pool::Keep)?,
+            fresh: build_client(Pool::None)?,
             server,
             credentials,
             events,
@@ -134,9 +226,13 @@ impl Http {
         url.origin() == self.server.origin()
     }
 
-    /// The login and the app key go only to the server's own origin (redirects elsewhere are never followed).
     pub(crate) fn request(&self, method: Method, url: &Url) -> RequestBuilder {
-        let mut builder = self.client.request(method, url.clone());
+        self.request_on(&self.client, method, url)
+    }
+
+    /// The login and the app key go only to the server's own origin (redirects elsewhere are never followed).
+    fn request_on(&self, client: &reqwest::Client, method: Method, url: &Url) -> RequestBuilder {
+        let mut builder = client.request(method, url.clone());
         if !self.is_same_origin(url) {
             return builder;
         }
@@ -149,8 +245,25 @@ impl Http {
         builder
     }
 
-    /// Sends a request and turns redirects to Access, a lost login and error answers into errors.
+    /// An ordinary request: the whole answer, body included, within [`REQUEST_TIMEOUT`].
     pub(crate) async fn send(&self, builder: RequestBuilder) -> Result<reqwest::Response> {
+        self.send_unlimited(builder.timeout(REQUEST_TIMEOUT)).await
+    }
+
+    /// A stream or a download: its headers within [`REQUEST_TIMEOUT`]; the caller bounds the body with
+    /// [`next_chunk`].
+    pub(crate) async fn open(&self, builder: RequestBuilder) -> Result<reqwest::Response> {
+        tokio::time::timeout(REQUEST_TIMEOUT, self.send_unlimited(builder))
+            .await
+            .map_err(|_| Error::TimedOut)?
+    }
+
+    /// Sends a request and turns redirects to Access, a lost login and error answers into errors. Without a time
+    /// limit: the caller sets one (see [`unless_stalled`]).
+    pub(crate) async fn send_unlimited(
+        &self,
+        builder: RequestBuilder,
+    ) -> Result<reqwest::Response> {
         let response = builder.send().await.map_err(sent_elsewhere_or_network)?;
         self.check(response).await
     }
@@ -220,12 +333,30 @@ impl Http {
         body: Option<&impl Serialize>,
     ) -> Result<T> {
         let url = self.url(path)?;
-        let mut builder = self.request(method, &url);
+        let bytes = match self.json_on(&self.client, method.clone(), &url, body).await {
+            // Reading changes nothing, so a lost answer is asked for once more at once, on a new connection (the
+            // pooled one may have died while the computer slept or the phone changed networks).
+            Err(e) if method == Method::GET && e.is_no_answer() => {
+                log::info!("{path}: {e}; asking again on a new connection");
+                self.json_on(&self.fresh, method, &url, body).await?
+            }
+            answer => answer?,
+        };
+        serde_json::from_slice(&bytes).map_err(|e| Error::Protocol(format!("{path}: {e}")))
+    }
+
+    async fn json_on(
+        &self,
+        client: &reqwest::Client,
+        method: Method,
+        url: &Url,
+        body: Option<&impl Serialize>,
+    ) -> Result<bytes::Bytes> {
+        let mut builder = self.request_on(client, method, url);
         if let Some(body) = body {
             builder = builder.json(body);
         }
-        let bytes = self.send(builder).await?.bytes().await?;
-        serde_json::from_slice(&bytes).map_err(|e| Error::Protocol(format!("{path}: {e}")))
+        Ok(self.send(builder).await?.bytes().await?)
     }
 
     pub(crate) async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {

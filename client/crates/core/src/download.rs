@@ -3,7 +3,6 @@
 //! the internet before it gets its final name.
 use std::path::{Path, PathBuf};
 
-use futures_util::StreamExt;
 use reqwest::Method;
 use reqwest::header::CONTENT_DISPOSITION;
 use tokio::io::AsyncWriteExt;
@@ -12,7 +11,7 @@ use url::Url;
 
 use crate::api::Download;
 use crate::error::{Error, Result};
-use crate::net::http::Http;
+use crate::net::http::{Http, TRANSFER_STALL, next_chunk};
 
 /// Marks a downloaded file as coming from the internet (`com.apple.quarantine` on the Mac, `Zone.Identifier` on
 /// Windows), given the file and where it came from. Called on the finished temporary file, before its final name.
@@ -34,7 +33,7 @@ pub(crate) async fn download(
     if url.origin() != http.server().origin() {
         return Err(Error::Refused(format!("{url} is not on the server")));
     }
-    let response = http.send(http.request(Method::GET, &url)).await?;
+    let response = http.open(http.request(Method::GET, &url)).await?;
     let filename = response
         .headers()
         .get(CONTENT_DISPOSITION)
@@ -121,8 +120,7 @@ async fn write_body(
 ) -> Result<u64> {
     let mut body = response.bytes_stream();
     let mut bytes = 0u64;
-    while let Some(chunk) = body.next().await {
-        let chunk = chunk?;
+    while let Some(chunk) = next_chunk(&mut body, TRANSFER_STALL).await? {
         file.write_all(&chunk).await?;
         bytes += chunk.len() as u64;
         progress(bytes);

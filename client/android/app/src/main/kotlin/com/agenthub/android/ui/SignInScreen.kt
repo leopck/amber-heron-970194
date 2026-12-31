@@ -7,13 +7,18 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -21,6 +26,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -34,7 +40,12 @@ import com.agenthub.kit.CoreException
 import com.agenthub.kit.ServerAddress
 import com.agenthub.kit.ServerAddressException
 import com.agenthub.kit.SignInForm
+import com.agenthub.kit.TimedOutException
 import kotlinx.coroutines.launch
+
+/** The core gives up on an answer after 20 s; then the person can try again. */
+private const val SIGN_IN_TIMED_OUT =
+    "The server did not answer in time. Check the address and your connection, then sign in again."
 
 /** Android writes saved state to disk; [SignInForm.saved] leaves the password out. */
 private val signInFormSaver = listSaver<SignInForm, String>(save = { it.saved() }, restore = { SignInForm.restored(it) })
@@ -50,6 +61,14 @@ fun SignInScreen(onSignedIn: () -> Unit) {
     var needsAppKey by rememberSaveable { mutableStateOf(false) }
     // Not saved: after Android restarted the app no sign-in is running any more.
     var busy by remember { mutableStateOf(false) }
+    // On a small screen the message and the Sign in button below it can lie below the fold.
+    val errorInView = remember { BringIntoViewRequester() }
+    LaunchedEffect(error) {
+        if (error != null) {
+            withFrameNanos { } // laid out with the message
+            errorInView.bringIntoView()
+        }
+    }
 
     fun signIn() {
         val address = try {
@@ -75,6 +94,8 @@ fun SignInScreen(onSignedIn: () -> Unit) {
                     app.connection.signedIn()
                     onSignedIn()
                 }
+            } catch (_: TimedOutException) {
+                error = SIGN_IN_TIMED_OUT
             } catch (e: CloudflareChallengeException) {
                 needsAppKey = true
                 error = e.message
@@ -88,7 +109,7 @@ fun SignInScreen(onSignedIn: () -> Unit) {
 
     Surface(Modifier.fillMaxSize()) {
         Column(
-            Modifier.systemBarsPadding().imePadding().padding(24.dp),
+            Modifier.systemBarsPadding().imePadding().verticalScroll(rememberScrollState()).padding(24.dp).testTag("sign-in-form"),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text("AgentHub", style = MaterialTheme.typography.headlineMedium)
@@ -124,12 +145,14 @@ fun SignInScreen(onSignedIn: () -> Unit) {
                     supportingText = { Text("Sent only to this server, over https. You can change it later in Settings.") },
                 )
             }
-            error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            Button(
-                onClick = ::signIn,
-                enabled = !busy && form.server.isNotBlank() && form.username.isNotBlank() && form.password.isNotEmpty(),
-                modifier = Modifier.fillMaxWidth().testTag("sign-in"),
-            ) { Text(if (busy) "Signing in…" else "Sign in") }
+            Column(Modifier.bringIntoViewRequester(errorInView), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                Button(
+                    onClick = ::signIn,
+                    enabled = !busy && form.server.isNotBlank() && form.username.isNotBlank() && form.password.isNotEmpty(),
+                    modifier = Modifier.fillMaxWidth().testTag("sign-in"),
+                ) { Text(if (busy) "Signing in…" else "Sign in") }
+            }
         }
     }
 }
