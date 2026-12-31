@@ -23,6 +23,11 @@ object Notifications {
     const val CHANNEL_PROMPTS = "prompts"
 
     const val ID_CONNECTION = 1
+    /**
+     * The connection notification's own group: Android bundles an app's ungrouped notifications into one collapsed
+     * group, where its Stop button would not show.
+     */
+    const val GROUP_CONNECTION = "connection"
 
     /** The extra on MainActivity's intent: a website path such as `/p/<project>/c/<conversation>`. */
     const val EXTRA_PATH = "path"

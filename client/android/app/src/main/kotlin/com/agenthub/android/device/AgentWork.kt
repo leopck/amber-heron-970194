@@ -243,7 +243,7 @@ class AgentWork(private val context: Context) {
         const val LOOK_MS = 4_500L
         const val PARTLY_READ = "Part of the screen could not be read in time; elements may be missing (the picture is complete)"
         const val WITHHELD =
-            "Android does not let this phone read a window on the screen (as its permission and screen-sharing questions): it is in the picture, but nothing in it can be touched"
+            "Android does not let this phone read a window on the screen (as some of its permission dialogs): it is in the picture, but nothing in it can be touched"
         const val SCREENSHOT_INTERVAL_MS = 350L
     }
 }

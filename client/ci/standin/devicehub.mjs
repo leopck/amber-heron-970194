@@ -156,7 +156,12 @@ export function createDeviceHub({ tiles }) {
     clearTimeout(call.timer);
     const jsonEnd = HEADER_BYTES + data.readUInt32LE(8);
     try {
-      call.resolve({ result: JSON.parse(data.toString('utf8', HEADER_BYTES, jsonEnd)), pictureBytes: Math.max(0, data.length - jsonEnd) });
+      const pictureBytes = Math.max(0, data.length - jsonEnd);
+      call.resolve({
+        result: JSON.parse(data.toString('utf8', HEADER_BYTES, jsonEnd)), pictureBytes,
+        // Base64 so a test can check the picture is a real one (its size, not all black).
+        picture: pictureBytes > 0 ? data.subarray(jsonEnd).toString('base64') : null,
+      });
     } catch {
       call.reject(new Error('The device sent a broken answer'));
     }

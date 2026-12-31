@@ -227,13 +227,12 @@ class EndToEndTest {
     /**
      * System UI's own questions are guarded, its notification shade is not. Another app's screen-recording request
      * (here this test's own, which AgentHub's consent gate does not cover) shows System UI's dialog; an agent's tap on
-     * its positive button is refused. Android 14 and later withhold the dialog from AgentHub's service, so the agent
-     * gets no element for it and taps where the picture shows the button; older ones give the element, which System
-     * UI's rule guards. What the dialog consists of goes to `systemui-dialog.txt` beside the pictures, since the rule
-     * rests on its button ids, and the agent's look to `look-recording-consent.json`. Then a tap on a notification in
-     * the shade still works. The request comes from ScreenCaptureRequestActivity, which waits for its result (System UI
-     * closes the dialog at once otherwise) and covers AgentHub, whose own windows would refuse the tap for another
-     * reason.
+     * its positive button is refused. What the dialog consists of goes to `systemui-dialog.txt` beside the pictures,
+     * since the rule rests on its button ids, and the agent's look to `look-recording-consent.json`. Then a tap on a
+     * notification in the shade still works; AgentHub's earlier notifications are cleared first, as Android bundles an
+     * app's notifications into one collapsed group whose lines are not separate controls. The request comes from
+     * ScreenCaptureRequestActivity, which waits for its result (System UI closes the dialog at once otherwise) and
+     * covers AgentHub, whose own windows would refuse the tap for another reason.
      */
     @Test
     fun l_systemUiQuestionsAreGuardedAndTheShadeIsNot() {
@@ -253,15 +252,12 @@ class EndToEndTest {
             val label = positive.text ?: positive.contentDescription
             val screen = look(phone)
             record("look-recording-consent.json", screen.toString(2))
-            val element = elementLabelled(screen, label)
-            val (target, refusal) = if (element != null) {
-                JSONObject().put("element", element) to "cannot answer Android's permission dialogs"
-            } else {
-                assertTrue("the look says a window is withheld: ${screen.optString("note")}", screen.optString("note").contains("Android does not let this phone read a window"))
-                pointOf(screen, positive.visibleCenter) to "cannot touch a window Android does not let AgentHub read"
-            }
-            val tapped = act(phone, target.put("type", "click").put("button", "left").put("count", 1))
-            assertTrue("an agent's tap on System UI's \"$label\" is refused: $tapped", tapped.optString("error").contains(refusal))
+            val element = elementLabelled(screen, label) ?: throw AssertionError("The agent does not see \"$label\"")
+            val tapped = act(phone, JSONObject().put("type", "click").put("element", element).put("button", "left").put("count", 1))
+            assertTrue(
+                "an agent's tap on System UI's \"$label\" is refused as a permission dialog: $tapped",
+                tapped.optString("error").contains("cannot answer Android's permission dialogs"),
+            )
         } finally {
             // The dialog would otherwise stay over every later test.
             val cancel = device.findObject(By.pkg("com.android.systemui").res("android:id/button2"))
@@ -269,10 +265,13 @@ class EndToEndTest {
             device.wait(Until.gone(By.pkg("com.android.systemui").res("android:id/button1")), 5_000)
         }
 
+        androidx.core.app.NotificationManagerCompat.from(instrumentation.targetContext).cancelAll()
         post("/standin/notify", JSONObject().put("title", "Shade check").put("body", "A notification to tap"))
         SystemClock.sleep(2000)
         assertTrue(act(phone, JSONObject().put("type", "key").put("keys", "notifications")).let { !it.has("error") })
-        val notification = elementLabelled(look(phone), "Shade check") ?: throw AssertionError("No stand-in notification in the shade")
+        val shade = look(phone)
+        record("look-shade.json", shade.toString(2))
+        val notification = elementLabelled(shade, "Shade check") ?: throw AssertionError("No stand-in notification in the shade")
         val opened = act(phone, JSONObject().put("type", "click").put("element", notification).put("button", "left").put("count", 1))
         assertTrue("a tap on a notification in the shade works: $opened", !opened.has("error"))
         device.pressBack()
@@ -299,8 +298,8 @@ class EndToEndTest {
 
     /**
      * The indicator over all apps names whoever uses the phone and goes when they are gone: the stand-in viewer
-     * watching (ended with Stop in the connection notification), then an agent asking (ended with the indicator's own
-     * Stop, which also refuses the open question).
+     * watching (ended once with Stop in the connection notification, once with the indicator's own Stop), then an agent
+     * asking (ended with the indicator's Stop, which also refuses the open question).
      */
     @Test
     fun n_theIndicatorShowsWhoUsesThePhoneAndStopEndsIt() {
@@ -324,6 +323,13 @@ class EndToEndTest {
             assertTrue("Stop in the notification ends the viewer's session", device.wait(Until.gone(watched), 10_000))
             assertTrue("the stand-in viewer's session is over", !standInSessionOpen(session))
             device.pressBack()
+
+            val again = JSONObject(request("POST", "/standin/open", JSONObject().put("device", phone).put("control", false).toString())).getInt("session")
+            allowEntireScreenSharing()
+            find(watched, timeoutMs = 15_000)
+            find(By.pkg(packageName).text("Stop")).click()
+            assertTrue("Stop in the indicator ends the viewer's session", device.wait(Until.gone(watched), 10_000))
+            assertTrue("the second viewer's session is over", !standInSessionOpen(again))
 
             var answer: String? = null
             val approve = Thread {
@@ -405,12 +411,27 @@ class EndToEndTest {
             assertTrue("the look answers without an error: $screen", !screen.has("error"))
             assertTrue("the look ends within $LOOK_LIMIT_MS ms, not $tookMs ms", tookMs <= LOOK_LIMIT_MS)
             assertTrue("the look says part of the screen was not read: ${screen.optString("note")}", screen.optString("note").contains("could not be read in time"))
-            assertTrue("the look has its picture", answer.optInt("pictureBytes") > 0)
+            assertRealPicture(answer)
         } finally {
             // Waits until it answers again and has closed, so the next test finds a working phone.
             SystemClock.sleep(NotAnsweringActivity.FROZEN_MS)
             device.wait(Until.gone(By.pkg(other.packageName)), 15_000)
         }
+    }
+
+    /**
+     * An agent's look gives what is on the screen: the elements (here the projects list) and a real picture of the size
+     * it states, not a blank one (Android gives a picture only to a service allowed to take screenshots).
+     */
+    @Test
+    fun q_aLookShowsTheScreenAsItIs() {
+        allowAgents()
+        home()
+        val answer = JSONObject(call(phoneId(), "look", JSONObject().put("edge", 640)))
+        val screen = answer.getJSONObject("result")
+        assertTrue("the look answers without an error: $screen", !screen.has("error"))
+        assertNotNull("the agent sees the project \"Demo\": $screen", elementLabelled(screen, "Demo"))
+        assertRealPicture(answer)
     }
 
     /** AgentHub control on, with agents allowed in Settings. */
@@ -486,21 +507,41 @@ class EndToEndTest {
         action.click()
     }
 
-    /** A point of the display as an agent gives it: in the pixels of the look's `screen`. */
-    private fun pointOf(screen: JSONObject, display: android.graphics.Point): JSONObject {
-        val size = screen.getJSONObject("screen")
-        return JSONObject()
-            .put("x", display.x * size.getInt("width") / device.displayWidth)
-            .put("y", display.y * size.getInt("height") / device.displayHeight)
-    }
-
     private fun standInSessionOpen(session: Int): Boolean = JSONObject(get("/standin/state")).getJSONArray("sessions").let { list ->
         (0 until list.length()).map(list::getJSONObject).any { it.getInt("id") == session && it.getBoolean("open") }
     }
 
     // ------------------------------------------------------------ helpers
 
-    private fun look(phone: String): JSONObject = JSONObject(call(phone, "look", JSONObject().put("edge", 640))).getJSONObject("result")
+    /** The agent's look; a look that answers must have a real picture. */
+    private fun look(phone: String): JSONObject {
+        val answer = JSONObject(call(phone, "look", JSONObject().put("edge", 640)))
+        if (!answer.getJSONObject("result").has("error")) assertRealPicture(answer)
+        return answer.getJSONObject("result")
+    }
+
+    /**
+     * The picture of a look's answer (the stand-in passes it on in base64) is a JPEG of the size the answer states,
+     * its long side at most the asked 640, and shows something: not one colour, not black.
+     */
+    private fun assertRealPicture(answer: JSONObject) {
+        val stated = answer.getJSONObject("result").getJSONObject("picture")
+        val encoded = answer.optString("picture").takeIf { it.isNotEmpty() } ?: throw AssertionError("The look has no picture: ${answer.getJSONObject("result")}")
+        val bytes = android.util.Base64.decode(encoded, android.util.Base64.DEFAULT)
+        val picture = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: throw AssertionError("The look's picture is not an image (${bytes.size} bytes)")
+        try {
+            assertTrue(
+                "the picture is ${picture.width}×${picture.height} as stated ($stated), at most 640 on its long side",
+                picture.width == stated.getInt("width") && picture.height == stated.getInt("height") && maxOf(picture.width, picture.height) in 1..640,
+            )
+            val pixels = IntArray(picture.width * picture.height).also { picture.getPixels(it, 0, picture.width, 0, 0, picture.width, picture.height) }
+            val brightness = pixels.map { (Color.red(it) + Color.green(it) + Color.blue(it)) / 3 }
+            assertTrue("the picture is not black: brightest ${brightness.max()}", brightness.max() > 64)
+            assertTrue("the picture is not one colour: ${brightness.min()}..${brightness.max()}", brightness.max() - brightness.min() > 64)
+        } finally {
+            picture.recycle()
+        }
+    }
 
     private fun act(phone: String, vararg actions: JSONObject): JSONObject = JSONObject(
         call(phone, "act", JSONObject().put("edge", 640).put("actions", org.json.JSONArray().apply { actions.forEach { put(it) } })),
