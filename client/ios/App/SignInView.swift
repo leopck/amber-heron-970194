@@ -74,6 +74,8 @@ struct SignInView: View {
     }
 
     private func signIn() {
+        // Return in the password field still submits while the button is disabled.
+        guard !busy else { return }
         let url: URL
         do { url = try ServerAddress.parse(server) } catch {
             problem = error.localizedDescription

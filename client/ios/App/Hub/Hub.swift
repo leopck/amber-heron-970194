@@ -49,6 +49,8 @@ final class Hub {
 
     /// Restores the saved login, if any. Called once at launch.
     func start() async {
+        // Leaves the "not reachable" screen at once, so its Try again button cannot start a second client.
+        phase = .starting
         #if DEBUG
         // UI tests start from the sign-in screen with nothing kept from an earlier test, such as a saved app key
         // (UITests/ScreenshotTests.swift).
@@ -59,7 +61,7 @@ final class Hub {
         #endif
         guard let server = settings.server else { phase = .signedOut; return }
         do {
-            let client = try makeClient(server: server)
+            let client = try await makeClient(server: server)
             meta = try await client.meta()
             if let user = meta?.user { signedIn(user, with: client) } else { phase = .signedOut }
         } catch CoreError.SignedOut {
@@ -74,7 +76,7 @@ final class Hub {
 
     /// `appKey`: for Cloudflare's browser check; nil keeps the one the core holds.
     func signIn(server: URL, username: String, password: String, appKey: String?) async throws {
-        let client = try makeClient(server: server)
+        let client = try await makeClient(server: server)
         if let appKey { try await client.setAppKey(key: appKey) }
         let user: HubUser
         do {
@@ -129,7 +131,7 @@ final class Hub {
 
     // MARK: Setup
 
-    private func makeClient(server: URL) throws -> HubClient {
+    private func makeClient(server: URL) async throws -> HubClient {
         tearDown()
         let (stream, continuation) = AsyncStream.makeStream(of: HubEvent.self)
         let config = HubConfig(
@@ -137,9 +139,13 @@ final class Hub {
             dataDir: settings.dataDirectory.path(percentEncoded: false),
             device: devices.thisDevice(push: .keep)
         )
-        let client = try HubClient(
-            config: config, listener: EventRelay(continuation: continuation),
-            secrets: CoreSecrets(keychain: Keychain(accessGroup: settings.keychainGroup)))
+        let listener = EventRelay(continuation: continuation)
+        let secrets = CoreSecrets(keychain: Keychain(accessGroup: settings.keychainGroup))
+        // The core opens its store and reads the login from the keychain here, which takes long on a cold device;
+        // the main thread keeps taking touches meanwhile.
+        let client = try await Task.detached {
+            try HubClient(config: config, listener: listener, secrets: secrets)
+        }.value
         self.client = client
         eventTask = Task { [weak self] in
             for await event in stream { self?.handle(event) }
