@@ -1,14 +1,18 @@
 //! `--bench-remote-screen`: a made-up 1920×1080 remote screen changes 60 times a second (a small moving part, and
-//! every 30th frame a large one), paced by the view's acknowledgements as a device is; the benchmark reports the time
-//! from a picture's arrival (before decoding) to the end of the frame that painted it, and the drawing thread's CPU
-//! time per frame. Needs no server; exits when done.
-use std::cell::RefCell;
+//! every 30th frame a large one), paced by the view's acknowledgements as a device is. The view lives in a window
+//! that is never shown and is drawn offscreen as soon as it has something new, so nothing appears on the screen and
+//! the app never comes to the front. Reports the time from a picture's arrival (before decoding) to the end of the
+//! drawing that showed it (on a display the picture then waits for the next refresh), and the drawing thread's CPU
+//! time per drawing. Needs no server; exits when done.
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agenthub_core::{Platform, ScreenSize};
-use gpui::{App, AppContext, Bounds, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, WindowBounds, WindowKind, WindowOptions, div, px, size};
+use gpui::{
+    AnyWindowHandle, App, AppContext, AsyncApp, Bounds, Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription, Window,
+    WindowBounds, WindowOptions, div, px, size,
+};
 
 use super::screen::RemoteScreenView;
 use super::screen::synthetic::{DesktopPainter, SyntheticScreen};
@@ -20,17 +24,16 @@ const SCREEN: ScreenSize = ScreenSize { width: 1920, height: 1080 };
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 /// Pictures the device sends before the viewer has shown them, as core paces it.
 const IN_FLIGHT: u64 = 2;
-/// Frames left out at the start, while the window and the first upload settle.
+/// Pictures left out of the figures at the start, while the first uploads settle.
 const WARM_UP: usize = 20;
 
 pub fn run(frames: usize, cx: &mut App) {
     cx.set_global(Theme::new(Mode::from_appearance(cx.window_appearance())));
     let source = Arc::new(SyntheticScreen::new(SCREEN, false).expect("a 1920x1080 screen is within the limits"));
     let latency: LatencyLog = Rc::default();
-    let cpu: Rc<RefCell<Vec<Duration>>> = Rc::default();
+    let cpu: CpuLog = Rc::default();
     let bounds = Bounds::centered(None, size(px(1280.), px(764.)), cx);
-    // Above other windows, so it is drawn (macOS does not draw hidden windows), without taking the keyboard.
-    let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), focus: false, kind: WindowKind::PopUp, inactive_frame_interval: None, ..Default::default() };
+    let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), focus: false, show: false, ..Default::default() };
     let (view_source, view_latency, view_cpu) = (source.clone(), latency.clone(), cpu.clone());
     let opened = cx.open_window(options, move |window, cx| {
         let screen = cx.new(|cx| {
@@ -39,14 +42,15 @@ pub fn run(frames: usize, cx: &mut App) {
             view.opened(view_source, cx);
             view
         });
-        cx.new(|_| BenchRoot { screen, cpu: view_cpu, last_cpu: None })
+        let handle = window.window_handle();
+        cx.new(|cx| BenchRoot::new(screen, handle, view_cpu, cx))
     });
     let (arrivals, arrived) = async_channel::unbounded::<Instant>();
     std::thread::spawn({
         let source = source.clone();
         move || send_frames(&source, frames + WARM_UP, &arrivals)
     });
-    cx.spawn(async move |cx| {
+    cx.spawn(async move |cx: &mut AsyncApp| {
         let window = match opened.await {
             Ok(window) => window,
             Err(e) => {
@@ -90,29 +94,45 @@ fn send_frames(source: &SyntheticScreen, frames: usize, arrivals: &async_channel
 }
 
 fn report(latency: &[Duration], cpu: &[Duration], presented: u64) {
-    let measured = latency.get(WARM_UP.min(latency.len())..).unwrap_or_default();
+    let measured = |samples: &[Duration]| Percentiles::of(samples.get(WARM_UP.min(samples.len())..).unwrap_or_default());
     println!("remote screen {}x{}, {} pictures shown", SCREEN.width, SCREEN.height, presented);
-    match Percentiles::of(measured) {
-        Some(p) => println!("arrival (before decoding) → end of painting:  {p}"),
-        None => println!("no picture was painted"),
+    match measured(latency) {
+        Some(p) => println!("arrival (before decoding) → end of drawing:  {p}"),
+        None => println!("no picture was drawn"),
     }
-    if let Some(p) = Percentiles::of(cpu.get(WARM_UP.min(cpu.len())..).unwrap_or_default()) {
-        println!("drawing thread CPU per frame:               {p}");
+    if let Some(p) = measured(cpu) {
+        println!("drawing thread CPU per drawing:             {p}");
     }
 }
 
+type CpuLog = Rc<std::cell::RefCell<Vec<Duration>>>;
+
+/// Draws the hidden window whenever the screen view has something new, and times each drawing.
 struct BenchRoot {
     screen: Entity<RemoteScreenView>,
-    cpu: Rc<RefCell<Vec<Duration>>>,
-    last_cpu: Option<Duration>,
+    _redraw: Subscription,
+}
+
+impl BenchRoot {
+    fn new(screen: Entity<RemoteScreenView>, window: AnyWindowHandle, cpu: CpuLog, cx: &mut Context<Self>) -> Self {
+        let redraw = cx.observe(&screen, move |_, _, cx| {
+            let cpu = cpu.clone();
+            cx.defer(move |cx| {
+                window
+                    .update(cx, |_, window, cx| {
+                        let started = thread_cpu_time();
+                        window.draw(cx).clear(cx);
+                        cpu.borrow_mut().push(thread_cpu_time().saturating_sub(started));
+                    })
+                    .ok();
+            });
+        });
+        Self { screen, _redraw: redraw }
+    }
 }
 
 impl Render for BenchRoot {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let now = thread_cpu_time();
-        if let Some(last) = self.last_cpu.replace(now) {
-            self.cpu.borrow_mut().push(now.saturating_sub(last));
-        }
         div().size_full().child(self.screen.clone())
     }
 }

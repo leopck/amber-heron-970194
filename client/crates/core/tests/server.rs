@@ -241,7 +241,9 @@ const APNS_TOKEN: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b
 fn stored_push_token(server: &Server, device: &str) -> Option<String> {
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
     let db = rusqlite::Connection::open_with_flags(server.database(), flags).unwrap();
-    db.query_row("SELECT push_token FROM devices WHERE id = ?1", [device], |r| r.get(0)).unwrap()
+    // No row yet: the device has not said hello.
+    let row = db.query_row("SELECT push_token FROM devices WHERE id = ?1", [device], |r| r.get::<_, Option<String>>(0));
+    rusqlite::OptionalExtension::optional(row).unwrap().flatten()
 }
 
 async fn wait_push_token(server: &Server, device: &str, want: Option<&str>) {
@@ -339,4 +341,50 @@ async fn a_question_arrives_once_and_is_marked_answered() {
         _ => None,
     });
     assert_eq!(answered, NotificationStatus::Answered);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_restart_only_questions_not_yet_told_arrive() {
+    let server = Server::start();
+    let (client, events, data_dir) = client(&server, "a", device("core-test-device-a", "A"));
+    sign_in(&client).await;
+    let project = client.create_project("Questions").await.unwrap();
+    let first = client.create_conversation(&project.id, None).await.unwrap().id;
+    client.send(&first, "chunks=2 delay=5 e2e:question", &[], &[]).await.unwrap();
+    let told = events.wait_for("the first question", TURN_TIMEOUT, |e| match e {
+        Event::Notification(n) if n.conversation_id.as_deref() == Some(first.as_str()) => Some(n.id.clone()),
+        _ => None,
+    });
+    let conversation = client.create_conversation(&project.id, None).await.unwrap();
+    drop(client);
+
+    // While the app is closed, the agent asks again (through another client of the same person).
+    let (other, other_events, _) = common::client(&server, "other", device("core-test-device-b", "B"));
+    sign_in(&other).await;
+    let turn = other.send(&conversation.id, "chunks=2 delay=5 e2e:question", &[], &[]).await.unwrap();
+    other_events.wait_for("the second question's turn", TURN_TIMEOUT, |e| match e {
+        Event::Turn { turn: t, change: TurnChange::Finished(_), .. } if t.id == turn.id => Some(()),
+        _ => None,
+    });
+
+    // The app starts again: the new question arrives once, the one it was told about before does not.
+    let (_again, events) = client_in(&server, &data_dir, device("core-test-device-a", "A"));
+    let mut seen = Vec::new();
+    events.wait_for("the question asked while closed", TURN_TIMEOUT, |e| match e {
+        Event::Notification(n) => {
+            seen.push(n.id.clone());
+            (n.conversation_id.as_deref() == Some(conversation.id.as_str())).then_some(())
+        }
+        _ => None,
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    events.wait_for_none("more notifications", Duration::from_millis(500), |e| match e {
+        Event::Notification(n) => {
+            seen.push(n.id.clone());
+            Some(())
+        }
+        _ => None,
+    });
+    assert!(!seen.contains(&told), "the question told before the restart did not arrive again: {seen:?}");
+    assert_eq!(seen.len(), 1, "{seen:?}");
 }

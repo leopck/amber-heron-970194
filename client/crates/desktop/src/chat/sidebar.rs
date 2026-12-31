@@ -45,6 +45,13 @@ impl ConversationList {
         Self { library, search, active: None, _subscriptions: subscriptions }
     }
 
+    /// Types `query` into the search field, as the person would.
+    #[cfg(all(debug_assertions, feature = "window-pictures"))]
+    pub fn search_for(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |input, cx| input.set_value(query, window, cx));
+        self.library.update(cx, |library, cx| library.set_search(query.to_owned().into(), cx));
+    }
+
     pub fn set_active(&mut self, conversation: Option<String>, cx: &mut Context<Self>) {
         if self.active != conversation {
             self.active = conversation;

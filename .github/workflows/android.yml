@@ -195,6 +195,8 @@ jobs:
           target: google_apis
           arch: x86_64
           ram-size: 4096M
+          # The default data partition is too small for the app, its tests and the benchmark APKs.
+          disk-size: 8G
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
           script: bash client/android/ci/emulator-tests.sh apks "$RUNNER_TEMP/emulator-results"

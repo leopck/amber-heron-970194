@@ -278,6 +278,7 @@ async fn run(shared: Arc<Shared>) {
             continue;
         }
         emit(&shared, ConnectionState::Connecting);
+        access.mark_unchanged();
         let ended = tokio::select! {
             ended = connect_and_serve(&shared, &mut failures) => ended,
             _ = enabled.changed() => Ended::Lost("disabled".into()),
@@ -290,8 +291,8 @@ async fn run(shared: Arc<Shared>) {
                     continue;
                 }
             }
+            // A cookie handed over since the attempt started counts: `changed` then returns at once.
             Ended::NeedsAccess => {
-                access.mark_unchanged();
                 tokio::select! {
                     _ = access.changed() => {}
                     _ = enabled.changed() => {}

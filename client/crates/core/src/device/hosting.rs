@@ -296,8 +296,13 @@ impl Hosting {
         });
     }
 
+    /// Input counts only once the session's first picture went out: before that, capture may not run yet (Android
+    /// still shows its screen-sharing consent, which input must never reach).
     pub(crate) fn on_input(&self, id: u32, events: Vec<InputEvent>) {
-        let allowed = lock(&self.inner.sessions).get(&id).is_some_and(|s| lock(s).control);
+        let allowed = lock(&self.inner.sessions).get(&id).is_some_and(|s| {
+            let session = lock(s);
+            session.control && session.seq > 0
+        });
         let Some(host) = self.host().filter(|_| allowed) else { return };
         self.inner.runtime.spawn_blocking(move || {
             if let Err(e) = host.input(&events) {
@@ -557,6 +562,7 @@ mod tests {
         let stop = Arc::new(PendingStop::load(Arc::new(crate::net::credentials::Credentials::load(secrets).unwrap())));
         let hosting = Hosting::new(outbox, Arc::new(|_| {}), Handle::current(), Arc::new(Mutex::new(device)), stop);
         let host = Arc::new(CapturingHost::default());
+        let _ = &host.inputs;
         hosting.set_host(Some(host.clone()));
         hosting.accept(7, "Viewer".into(), false).unwrap();
         let sink = lock(&host.sink).clone().expect("capture started");

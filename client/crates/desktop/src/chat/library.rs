@@ -331,6 +331,9 @@ impl Library {
     }
 
     fn connection_changed(&mut self, state: ConnectionState, cx: &mut Context<Self>) {
+        if let ConnectionState::Offline { reason } = &state {
+            log::info!("offline: {reason}");
+        }
         let back_online = state == ConnectionState::Online && self.is_offline();
         self.connection = state;
         if back_online {

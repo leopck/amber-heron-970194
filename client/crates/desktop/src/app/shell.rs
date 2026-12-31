@@ -3,7 +3,7 @@
 //! devices page and the live assistant come from `crate::devices`, which registers them with
 //! [`DevicesHooks::register`] once someone is signed in.
 
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 use gpui::{
     AnyElement, AnyView, App, AppContext, Context, Entity, FontWeight, Global, InteractiveElement, IntoElement,
@@ -22,6 +22,20 @@ use crate::{
 };
 
 const SIDEBAR_WIDTH: f32 = 272.0;
+const LOGO_SIZE: f32 = 28.0;
+/// Pixels of the logo: twice its size, sharp on high-density screens.
+const LOGO_PIXELS: u32 = 56;
+
+/// The AgentHub mark of the website's favicon, drawn once per window.
+fn logo() -> Option<Arc<gpui::RenderImage>> {
+    let mark = crate::shell::icon::color_mark(LOGO_PIXELS, false);
+    let mut bgra = mark.rgba;
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    let buffer = image::RgbaImage::from_raw(mark.size, mark.size, bgra)?;
+    Some(Arc::new(gpui::RenderImage::new([image::Frame::new(buffer)])))
+}
 
 /// Builds the devices page; called once per main window.
 pub type BuildPage = Rc<dyn Fn(&mut Window, &mut App) -> AnyView>;
@@ -85,6 +99,7 @@ struct SignedIn {
 
 pub struct Shell {
     page: Page,
+    logo: Option<Arc<gpui::RenderImage>>,
     signed_in: Option<SignedIn>,
     sign_in: Option<Entity<SignInView>>,
     _session: Subscription,
@@ -93,7 +108,7 @@ pub struct Shell {
 impl Shell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let session = cx.observe_global_in::<Session>(window, |this, window, cx| this.session_changed(window, cx));
-        let mut shell = Self { page: Page::Chats, signed_in: None, sign_in: None, _session: session };
+        let mut shell = Self { page: Page::Chats, logo: logo(), signed_in: None, sign_in: None, _session: session };
         shell.session_changed(window, cx);
         if cx.has_global::<super::PendingConversation>() {
             let pending = cx.remove_global::<super::PendingConversation>();
@@ -152,6 +167,12 @@ impl Shell {
         }
         self.page = Page::Chats;
         cx.notify();
+    }
+
+    /// The chat parts of a signed-in window, for the end-to-end tour.
+    #[cfg(all(debug_assertions, feature = "window-pictures"))]
+    pub fn chat_parts(&self) -> Option<(Entity<Library>, Entity<ConversationList>, Entity<ConversationPage>)> {
+        self.signed_in.as_ref().map(|s| (s.library.clone(), s.list.clone(), s.page.clone()))
     }
 
     /// Shows the Chats page on the conversation with this id.
@@ -245,7 +266,10 @@ impl Shell {
                     .px(px(6.))
                     .pt(px(18.))
                     .pb(px(12.))
-                    .child(div().size(px(28.)).rounded(px(8.)).bg(t.accent))
+                    .child(match self.logo.clone() {
+                        Some(logo) => gpui::img(gpui::ImageSource::Render(logo)).size(px(LOGO_SIZE)).into_any_element(),
+                        None => div().size(px(LOGO_SIZE)).rounded(px(8.)).bg(t.accent).into_any_element(),
+                    })
                     .child(div().text_size(px(16.)).font_weight(FontWeight::BOLD).text_color(t.text).child("AgentHub")),
             )
             .when_some(self.signed_in.as_ref().map(|s| s.list.clone()), |d, list| d.child(list))

@@ -94,6 +94,9 @@ fn first_news(notification: &Notification, cx: &mut App) -> bool {
 /// A notification arrived from the server: new, or a new status of one seen before.
 pub fn arrived(notification: &Notification, cx: &mut App) {
     super::session::refresh_meta(cx);
+    if !super::on_desktop(cx) {
+        return;
+    }
     if !notification.status.is_unread() {
         notify::withdraw(&notification.id);
         return;
@@ -107,7 +110,7 @@ pub fn arrived(notification: &Notification, cx: &mut App) {
 }
 
 pub fn turn_finished(turn: &Turn, status: &Status, cx: &mut App) {
-    if app_in_front(cx) {
+    if !super::on_desktop(cx) || app_in_front(cx) {
         return;
     }
     if let Some(alert) = alert_for_finished_turn(turn, status) {

@@ -92,6 +92,21 @@ impl ConversationPage {
         &self.opened
     }
 
+    #[cfg(all(debug_assertions, feature = "window-pictures"))]
+    pub fn chat(&self) -> &Entity<ChatView> {
+        &self.chat
+    }
+
+    #[cfg(all(debug_assertions, feature = "window-pictures"))]
+    pub fn composer(&self) -> &Entity<Composer> {
+        &self.composer
+    }
+
+    #[cfg(all(debug_assertions, feature = "window-pictures"))]
+    pub fn model(&self) -> &Entity<ConversationModel> {
+        &self.model
+    }
+
     pub fn open(&mut self, conversation: Conversation, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(&self.opened, Opened::Conversation(c) if c.id == conversation.id) {
             return;
@@ -531,9 +546,44 @@ fn project_file_download(project: &str, path: &str) -> (String, String) {
     (format!("/api/projects/{project}/file?{query}"), name)
 }
 
-/// `name` in `folder`, or `name (2)`, `name (3)`, … when that is taken. Reads the disk, so it runs off the UI thread.
+/// Longest file name kept, in bytes; most file systems allow 255.
+const MAX_NAME_BYTES: usize = 200;
+/// Names Windows reserves for devices, with or without an extension.
+const RESERVED_NAMES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2",
+    "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Characters that change the direction text is shown in, so `invoice‮fdp.exe` cannot pose as a PDF.
+fn is_direction_control(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// A file name from the server or an answer, made safe to save on the Mac and on Windows: no folders, no
+/// characters either system reserves, no direction controls, no device names, not empty.
+fn safe_file_name(name: &str) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let mut clean: String = last
+        .chars()
+        .filter(|c| !is_direction_control(*c))
+        .map(|c| if c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
+        .collect();
+    while clean.len() > MAX_NAME_BYTES {
+        clean.pop();
+    }
+    let clean = clean.trim().trim_end_matches(['.', ' ']).trim_start_matches('.').to_owned();
+    let stem = clean.split('.').next().unwrap_or_default().trim_end();
+    match clean.as_str() {
+        "" => "download".to_owned(),
+        _ if RESERVED_NAMES.iter().any(|r| r.eq_ignore_ascii_case(stem)) => format!("_{clean}"),
+        _ => clean,
+    }
+}
+
+/// `name`, made safe, in `folder`, or `name (2)`, `name (3)`, … when that is taken. Reads the disk, so it runs off
+/// the UI thread.
 fn free_name(folder: &Path, name: &str) -> PathBuf {
-    let name = Path::new(name).file_name().map_or_else(|| "download".into(), |n| n.to_string_lossy().into_owned());
+    let name = safe_file_name(name);
     let candidate = folder.join(&name);
     if !candidate.exists() {
         return candidate;
@@ -619,9 +669,9 @@ impl ConversationPage {
 
     fn banners(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut banners = Vec::new();
-        if let agenthub_core::ConnectionState::Offline { reason } = self.library.read(cx).connection() {
-            let text = format!("Offline — showing what this computer has kept; reconnecting… ({reason})");
-            banners.push(Self::banner("offline", text.into(), t.warn, t.panel_2).into_any_element());
+        if self.library.read(cx).is_offline() {
+            let text = "Offline — showing what this computer has kept. Reconnecting…".into();
+            banners.push(Self::banner("offline", text, t.warn, t.panel_2).into_any_element());
         }
         if let Some((turn, TurnState::Interrupted)) = self.model.read(cx).last_turn(cx) {
             let text = "Interrupted — the server restarted before this answer finished.".into();
@@ -734,5 +784,19 @@ mod tests {
         assert_eq!(free_name(&folder, "report.csv"), folder.join("report (3).csv"));
         assert_eq!(free_name(&folder, "../escape.txt"), folder.join("escape.txt"));
         std::fs::remove_dir_all(&folder).expect("cleanup");
+    }
+
+    #[test]
+    fn download_names_lose_what_either_system_could_misread() {
+        assert_eq!(safe_file_name("..\\..\\Windows\\evil.dll"), "evil.dll");
+        assert_eq!(safe_file_name("report:2024?.csv"), "report_2024_.csv");
+        assert_eq!(safe_file_name("invoice\u{202E}fdp.exe"), "invoicefdp.exe");
+        assert_eq!(safe_file_name("con.txt"), "_con.txt");
+        assert_eq!(safe_file_name("LPT1"), "_LPT1");
+        assert_eq!(safe_file_name("notes. . "), "notes");
+        assert_eq!(safe_file_name(".hidden"), "hidden");
+        assert_eq!(safe_file_name("tab\there"), "tab_here");
+        assert_eq!(safe_file_name(""), "download");
+        assert!(safe_file_name(&"x".repeat(400)).len() <= MAX_NAME_BYTES);
     }
 }

@@ -27,15 +27,6 @@ pub struct AssistantBar {
     _subscriptions: Vec<Subscription>,
 }
 
-/// Whether the bar takes the keyboard when it opens.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BarKeyboard {
-    /// Opened by the person (the shortcut, the tray): typing goes into the bar.
-    Take,
-    /// The window pictures: whatever the person types stays where it is.
-    Leave,
-}
-
 /// Opens the bar, or closes it when it is open.
 pub fn toggle(devices: &Entity<DevicesState>, cx: &mut App) {
     let assistant = devices.read(cx).assistant.clone();
@@ -43,15 +34,8 @@ pub fn toggle(devices: &Entity<DevicesState>, cx: &mut App) {
         assistant.update(cx, |assistant, cx| assistant.close_bar(cx));
         return;
     }
-    show(devices, BarKeyboard::Take, cx);
-}
-
-pub fn show(devices: &Entity<DevicesState>, keyboard: BarKeyboard, cx: &mut App) {
-    let assistant = devices.read(cx).assistant.clone();
-    if keyboard == BarKeyboard::Take {
-        native::note_keyboard_owner();
-    }
-    let Some(opening) = open(devices.clone(), assistant.clone(), keyboard, cx) else {
+    native::note_keyboard_owner();
+    let Some(opening) = open(devices.clone(), assistant.clone(), cx) else {
         log::error!("no display to show the assistant bar on");
         return;
     };
@@ -66,7 +50,6 @@ pub fn show(devices: &Entity<DevicesState>, keyboard: BarKeyboard, cx: &mut App)
 fn open(
     devices: Entity<DevicesState>,
     assistant: Entity<AssistantState>,
-    keyboard: BarKeyboard,
     cx: &mut App,
 ) -> Option<Task<gpui::Result<WindowHandle<Root>>>> {
     let display = cx.primary_display()?;
@@ -78,7 +61,7 @@ fn open(
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: None,
-        focus: keyboard == BarKeyboard::Take,
+        focus: true,
         kind: WindowKind::PopUp,
         is_resizable: false,
         is_minimizable: false,
@@ -92,7 +75,7 @@ fn open(
 }
 
 impl AssistantBar {
-    fn new(devices: Entity<DevicesState>, assistant: Entity<AssistantState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(devices: Entity<DevicesState>, assistant: Entity<AssistantState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("What should the assistant do?"));
         input.update(cx, |input, cx| input.focus(window, cx));
         let subscriptions = vec![

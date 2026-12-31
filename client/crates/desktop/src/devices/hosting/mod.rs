@@ -10,7 +10,9 @@ use std::time::Instant;
 use agenthub_core::SessionInfo;
 use agenthub_core::AgentStopper;
 use agenthub_device::{ConfirmReply, OsRect, Overlay, Question, StopReason};
-use gpui::{App, AsyncApp, Context};
+use gpui::{App, AsyncApp, Context, WeakEntity};
+
+use super::state::DevicesState;
 
 use question::{Answer, AnswerError, Choice, Questions};
 
@@ -140,15 +142,14 @@ impl OverlayState {
     }
 }
 
-/// Hands the overlay's requests to `handle` on the UI thread, until the overlay is gone.
-pub fn forward_requests(
-    received: async_channel::Receiver<OverlayRequest>,
-    handle: impl Fn(OverlayRequest, &mut App) + 'static,
-    cx: &mut App,
-) {
+/// Hands the overlay's requests to `state` on the UI thread, until the overlay or the state is gone. Holding the
+/// state only weakly lets a replaced sign-in's state, and the host and overlay it owns, go away.
+pub fn forward_requests(received: async_channel::Receiver<OverlayRequest>, state: WeakEntity<DevicesState>, cx: &mut App) {
     cx.spawn(async move |cx: &mut AsyncApp| {
         while let Ok(request) = received.recv().await {
-            cx.update(|cx| handle(request, cx));
+            if state.update(cx, |state, cx| state.overlay_request(request, cx)).is_err() {
+                return;
+            }
         }
     })
     .detach();

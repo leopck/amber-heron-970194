@@ -44,7 +44,12 @@ RestartApplications=no
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "agenthub.exe"; Flags: ignoreversion
 
 [Icons]
-Name: "{userprograms}\AgentHub"; Filename: "{app}\agenthub.exe"
+; The same id as the app's notifications (crates/desktop/src/shell/notify/windows.rs), so Windows groups them with it.
+Name: "{userprograms}\AgentHub"; Filename: "{app}\agenthub.exe"; AppUserModelID: "AgentHub.Desktop"
+
+[Registry]
+; The app writes this at every start so Windows shows its notifications; written here too, so the uninstaller owns it.
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\AgentHub.Desktop"; ValueType: string; ValueName: "DisplayName"; ValueData: "AgentHub"; Flags: uninsdeletekey
 
 [Run]
 Filename: "{app}\agenthub.exe"; Description: "Open AgentHub"; Flags: nowait postinstall skipifsilent

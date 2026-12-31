@@ -32,8 +32,8 @@ const freePort = () => new Promise((resolve, reject) => {
 });
 
 const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'agenthub-desktop-e2e-'));
-const dataDir = path.join(tmp, 'data');
-fs.mkdirSync(dataDir);
+// Each theme's tour gets a server with fresh data, so both start from the same seeded conversation.
+let dataDir = '';
 const bin = path.join(tmp, 'bin');
 fs.mkdirSync(bin);
 fs.writeFileSync(path.join(bin, 'claude'), `#!/bin/sh
@@ -96,6 +96,7 @@ async function finished(turnId) {
 async function seed() {
   cookie = (await call('POST', '/api/auth/login', { username: ADMIN.username, password: ADMIN.temp })).setCookie.split(';')[0];
   cookie = (await call('PATCH', '/api/me', { newPassword: ADMIN.password })).setCookie.split(';')[0];
+  const account = (await call('GET', '/api/meta')).data.accounts[0].id;
   const project = (await call('POST', '/api/projects', { name: 'Launch plan' })).data;
   await call('POST', '/api/projects', { name: 'Research' });
   const conversation = (await call('POST', `/api/projects/${project.id}/conversations`, { title: 'Release checklist' })).data;
@@ -105,7 +106,7 @@ async function seed() {
     'Chart the build times and write the notes. e2e:image files=9 chunks=16 delay=5',
   ];
   for (const prompt of prompts) {
-    const turn = (await call('POST', `/api/conversations/${conversation.id}/turns`, { prompt, accounts: ['claude:e2e'] })).data;
+    const turn = (await call('POST', `/api/conversations/${conversation.id}/turns`, { prompt, accounts: [account] })).data;
     await finished(turn.id);
   }
   await call('POST', `/api/projects/${project.id}/conversations`, { title: 'Pricing questions' });
@@ -131,9 +132,14 @@ function tour(theme) {
 
 fs.mkdirSync(picturesDir, { recursive: true });
 try {
-  await startServer();
-  await seed();
-  for (const theme of ['light', 'dark']) await tour(theme);
+  for (const theme of ['light', 'dark']) {
+    await stopServer();
+    dataDir = path.join(tmp, `data-${theme}`);
+    fs.mkdirSync(dataDir);
+    await startServer();
+    await seed();
+    await tour(theme);
+  }
   console.log(`[e2e] passed; pictures in ${picturesDir}`);
 } catch (e) {
   console.error(`[e2e] FAILED: ${e.message}`);

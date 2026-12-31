@@ -1,6 +1,8 @@
 //! The devices part of the app while signed in: this computer's settings and host, the person's devices, the open
 //! remote screens and the live assistant. Core's events reach it through [`DevicesState::on_event`].
 use std::collections::HashMap;
+#[cfg(test)]
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -15,9 +17,26 @@ use super::list::{NameError, valid_name};
 use super::screen::{self, RemoteScreenView};
 use super::{DeviceSettings, Persist};
 
+/// What the Devices page needs of this computer's host: what the system allows now, and asking for more. Reading
+/// never prompts; asking shows the system's prompt or settings, so only a click of the person may lead to it.
+pub trait ThisComputer: Send + Sync {
+    fn permissions(&self) -> Permissions;
+    fn request_permission(&self, permission: Permission);
+}
+
+impl ThisComputer for DesktopHost {
+    fn permissions(&self) -> Permissions {
+        DesktopHost::permissions(self)
+    }
+
+    fn request_permission(&self, permission: Permission) {
+        DesktopHost::request_permission(self, permission);
+    }
+}
+
 /// How the device crate's host came up: it fails on Windows when the system lacks what capture needs.
 pub enum HostState {
-    Ready(Arc<DesktopHost>),
+    Ready(Arc<dyn ThisComputer>),
     Failed(SharedString),
 }
 
@@ -194,6 +213,7 @@ impl DevicesState {
 
     // ------------------------------------------------------------------------------------------ permissions
 
+    /// Only the page's buttons call this, when the person clicks them.
     pub fn request_permission(&self, permission: Permission) {
         if let HostState::Ready(host) = &self.host {
             host.request_permission(permission);
@@ -283,3 +303,75 @@ impl DevicesState {
 }
 
 const PERMISSION_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use agenthub_core::{Capability, ClientConfig, DeviceInfo, Platform, PushRegistration};
+    use gpui::{AppContext, TestAppContext};
+
+    use super::*;
+    use crate::devices::hosting::OverlayState;
+    use crate::theme::{Mode, Theme};
+
+    /// A computer whose permissions are all missing, counting reads and requests.
+    #[derive(Default)]
+    struct CountingComputer {
+        reads: AtomicUsize,
+        requests: Mutex<Vec<Permission>>,
+    }
+
+    impl ThisComputer for CountingComputer {
+        fn permissions(&self) -> Permissions {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            Permissions { screen_capture: false, control: false }
+        }
+
+        fn request_permission(&self, permission: Permission) {
+            self.requests.lock().unwrap().push(permission);
+        }
+    }
+
+    fn offline_client() -> Client {
+        let device = DeviceInfo {
+            id: "permission-test-device".into(),
+            name: "Test".into(),
+            platform: Platform::Mac,
+            caps: vec![Capability::Screen, Capability::Input],
+            allow_control: false,
+            allow_agents: false,
+            push: PushRegistration::Keep,
+        };
+        let dir = std::env::temp_dir().join(format!("agenthub-permission-test-{}", std::process::id()));
+        // Nothing listens on port 9: the client stays offline.
+        Client::new(ClientConfig::new("http://127.0.0.1:9/".parse().unwrap(), dir, device), |_| {}).unwrap()
+    }
+
+    #[gpui::test]
+    fn nothing_asks_for_a_permission_until_the_person_clicks(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::new(Mode::Dark));
+            gpui_component::init(cx);
+        });
+        let computer = Arc::new(CountingComputer::default());
+        let settings = DeviceSettings { id: "permission-test-device".into(), name: "Test".into(), allow_control: false, allow_agents: false };
+        let overlay = cx.new(|_| OverlayState::default());
+        let host = HostState::Ready(computer.clone());
+        let state = cx.new(|cx| DevicesState::new(offline_client(), settings, Rc::new(|_, _| {}), host, overlay, cx));
+        state.update(cx, |state, cx| state.watch_permissions(cx));
+        let page_state = state.clone();
+        cx.add_window(move |window, cx| gpui_component::Root::new(crate::devices::page::build(page_state, window, cx), window, cx));
+        state.update(cx, |state, cx| {
+            state.on_event(&Event::Connection(ConnectionState::Online), cx);
+            state.on_event(&Event::Session(SessionEvent::Hosting(Vec::new())), cx);
+        });
+        cx.run_until_parked();
+        assert!(computer.reads.load(Ordering::SeqCst) > 0, "the page reads what the system allows");
+        assert!(computer.requests.lock().unwrap().is_empty(), "start, the page and events asked for nothing");
+        assert_eq!(state.read_with(cx, |state, _| state.permissions), Some(Permissions { screen_capture: false, control: false }));
+        state.read_with(cx, |state, _| state.request_permission(Permission::Control));
+        assert_eq!(*computer.requests.lock().unwrap(), [Permission::Control], "the button's click asks once");
+    }
+}

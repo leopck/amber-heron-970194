@@ -23,7 +23,7 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/agenthub-client/target
 
 version="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$client_dir/Cargo.toml" | head -n 1)"
 epoch="${SOURCE_DATE_EPOCH:-$(git -C "$repo_dir" log -1 --format=%ct 2>/dev/null || echo 0)}"
-stamp="$(date -u -r "$epoch" +%Y%m%d%H%M.%S)"
+stamp="$(/bin/date -u -r "$epoch" +%Y%m%d%H%M.%S)"
 
 # Paths of this machine must not end up in the binary: they differ between machines and name the user.
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$client_dir=/agenthub/client --remap-path-prefix=$HOME=/home"
@@ -50,14 +50,12 @@ done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/AgentHub.icns"
 rm -rf "$(dirname "$iconset")"
 
-find "$app" -exec touch -h -t "$stamp" {} +
-if [[ "$identity" == "-" ]]; then
-  codesign --force --sign - --timestamp=none --identifier "$bundle_id" "$app"
-else
-  codesign --force --sign "$identity" --timestamp=none --options runtime --identifier "$bundle_id" "$app"
-fi
+find "$app" -exec /usr/bin/touch -h -t "$stamp" {} +
+# The hardened runtime in every build: the app holds Screen Recording and Accessibility, so no other code may be
+# injected into it. It needs no exceptions (no JIT, no plug-ins, no Apple events), hence no entitlements file.
+codesign --force --sign "$identity" --timestamp=none --options runtime --identifier "$bundle_id" "$app"
 codesign --verify --strict "$app"
-touch -h -t "$stamp" "$app" "$app/Contents" "$app/Contents/_CodeSignature" "$app/Contents/_CodeSignature/CodeResources"
+/usr/bin/touch -h -t "$stamp" "$app" "$app/Contents" "$app/Contents/_CodeSignature" "$app/Contents/_CodeSignature/CodeResources"
 
 zip="$out_dir/AgentHub-$version-macos-arm64.zip"
 rm -f "$zip"

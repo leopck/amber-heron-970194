@@ -203,6 +203,18 @@ pub struct Events {
 }
 
 impl Events {
+    /// Fails when an event `pick` accepts arrives within `quiet`.
+    pub fn wait_for_none(&self, what: &str, quiet: Duration, mut pick: impl FnMut(&Event) -> Option<()>) {
+        let deadline = Instant::now() + quiet;
+        let receiver = self.receiver.lock().unwrap();
+        loop {
+            match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(event) => assert!(pick(&event).is_none(), "{what} arrived: {event:?}"),
+                Err(_) => return,
+            }
+        }
+    }
+
     /// Waits for an event `pick` accepts, skipping others.
     pub fn wait_for<T>(&self, what: &str, timeout: Duration, mut pick: impl FnMut(&Event) -> Option<T>) -> T {
         let deadline = Instant::now() + timeout;
@@ -250,6 +262,19 @@ pub fn client_in(server: &Server, data_dir: &Path, device_info: DeviceInfo) -> (
     })
     .unwrap();
     (client, Arc::new(Events { receiver: Mutex::new(receiver) }))
+}
+
+/// A client of the test server reached through `address` (a proxy in front of it), with its own data directory.
+pub fn client_with_server(server: &Server, address: &url::Url, name: &str, device_info: DeviceInfo) -> (Client, Arc<Events>, PathBuf) {
+    let data_dir = server.dir.join(format!("client-{name}"));
+    let (sender, receiver): (Sender<Event>, Receiver<Event>) = channel();
+    let sender = Mutex::new(sender);
+    let config = ClientConfig::new(address.clone(), data_dir.clone(), device_info);
+    let client = Client::new(config, move |event| {
+        let _ = sender.lock().unwrap().send(event);
+    })
+    .unwrap();
+    (client, Arc::new(Events { receiver: Mutex::new(receiver) }), data_dir)
 }
 
 /// Signs in as the admin, changing the temporary password the first time.

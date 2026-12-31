@@ -59,6 +59,8 @@ enum Did {
     Open(OpenTarget),
     StartCapture,
     StopCapture,
+    RequestPermission(Permission),
+    WatchPerson,
 }
 
 type InputReaction = Arc<dyn Fn(&OsInput) + Send + Sync>;
@@ -192,7 +194,9 @@ impl Platform for Shared {
         *self.0.permissions.lock().unwrap()
     }
 
-    fn request_permission(&self, _: Permission) {}
+    fn request_permission(&self, permission: Permission) {
+        self.0.lock().did.push(Did::RequestPermission(permission));
+    }
 
     fn display(&self) -> Result<Display> {
         Ok(DISPLAY)
@@ -283,7 +287,9 @@ impl Platform for Shared {
         &self,
         report: Arc<dyn Fn(PersonInput) + Send + Sync>,
     ) -> Result<Box<dyn PersonWatch>> {
-        self.0.lock().person = Some(report);
+        let mut state = self.0.lock();
+        state.person = Some(report);
+        state.did.push(Did::WatchPerson);
         Ok(Box::new(FakeWatch(Arc::clone(&self.0))))
     }
 }
@@ -559,7 +565,7 @@ fn act_runs_every_step_in_order() {
         .platform
         .did()
         .into_iter()
-        .filter(|d| !matches!(d, Did::StartCapture | Did::StopCapture))
+        .filter(|d| matches!(d, Did::Inject(_) | Did::Open(_)))
         .collect();
     assert_eq!(
         did,
@@ -1214,6 +1220,63 @@ fn without_the_control_permission_act_runs_nothing_and_look_has_no_elements() {
     let look = setup.look();
     assert!(look.elements.is_empty());
     assert!(look.note.unwrap().contains("No element list"));
+}
+
+#[test]
+fn without_permissions_nothing_asks_for_one_or_captures_watches_or_injects() {
+    use agenthub_core::host::InputEvent;
+    let setup = setup(Answer::Allow);
+    *setup.platform.permissions.lock().unwrap() = Permissions {
+        screen_capture: false,
+        control: false,
+    };
+    assert_eq!(
+        setup.host.permissions(),
+        Permissions {
+            screen_capture: false,
+            control: false
+        }
+    );
+    setup
+        .host
+        .screen()
+        .expect("the screen size needs no permission");
+    let (sink, _) = recording_sink();
+    assert!(setup.host.start_capture(sink).is_err());
+    let press = InputEvent::Down {
+        x: 1,
+        y: 1,
+        button: MouseButton::Left,
+    };
+    assert!(setup.host.input(&[press]).is_err());
+    assert!(setup.call(Call::Look { edge: 32 }).is_err());
+    assert!(
+        setup
+            .act(vec![click(Target::Point { x: 1, y: 1 })])
+            .is_err()
+    );
+    let control = SessionInfo {
+        id: 2,
+        from: "Phone".into(),
+        kind: SessionKind::Control,
+    };
+    setup.host.session_changed(&[control, agent_session()]);
+    setup.host.session_changed(&[]);
+    assert_eq!(
+        setup.platform.did(),
+        vec![],
+        "no permission request, capture, watch or input"
+    );
+}
+
+#[test]
+fn a_permission_is_requested_only_when_asked_for() {
+    let setup = setup(Answer::Allow);
+    setup.host.request_permission(Permission::ScreenCapture);
+    assert_eq!(
+        setup.platform.did(),
+        vec![Did::RequestPermission(Permission::ScreenCapture)]
+    );
 }
 
 #[test]

@@ -142,11 +142,11 @@ impl Calls {
             self.ask(question, interrupt)?;
             allowed.clone_from(&plan.recognised);
         }
-        self.run_steps(&plan.steps, confirm, &mut allowed, interrupt)?;
-        let settled = {
-            let _guard = self.person.guard(Arc::clone(interrupt))?;
-            self.feed.wait_settled(self.timing.settle, interrupt)?
-        };
+        // One watch for the person from the first step until the screen settled.
+        let mut guard = Some(self.person.guard(Arc::clone(interrupt))?);
+        self.run_steps(&plan.steps, confirm, &mut allowed, &mut guard, interrupt)?;
+        let settled = self.feed.wait_settled(self.timing.settle, interrupt)?;
+        drop(guard);
         let note = (settled == Settled::StillChanging).then(|| {
             format!(
                 "The screen was still changing {} ms after the last action",
@@ -211,22 +211,22 @@ impl Calls {
         }
     }
 
-    /// Runs `steps` with the person watched for takeover. `allowed` holds what the person already allowed in this
-    /// call.
-    fn run_steps(
-        &self,
+    /// Runs `steps` while `guard` watches the person for takeover; a checkpoint lifts it while the person answers.
+    /// `allowed` holds what the person already allowed in this call.
+    fn run_steps<'a>(
+        &'a self,
         steps: &[Step],
         confirm: Option<&str>,
         allowed: &mut Vec<String>,
+        guard: &mut Option<Guard<'a>>,
         interrupt: &Arc<Interrupt>,
     ) -> Result<()> {
         let mut held = Held::default();
-        let mut guard = Some(self.person.guard(Arc::clone(interrupt))?);
         let result = steps.iter().try_for_each(|step| {
             interrupt.check()?;
             match step {
                 Step::Check(checkpoint) => {
-                    self.check(checkpoint, confirm, allowed, &mut guard, interrupt)
+                    self.check(checkpoint, confirm, allowed, guard, interrupt)
                 }
                 Step::Inject(input) => {
                     self.platform.inject(std::slice::from_ref(input))?;

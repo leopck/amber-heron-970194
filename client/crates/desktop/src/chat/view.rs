@@ -185,6 +185,29 @@ impl ChatView {
         self.items.len()
     }
 
+    /// Scrolls so `turn` starts at the top.
+    #[cfg(all(debug_assertions, feature = "window-pictures"))]
+    pub fn scroll_to_turn(&mut self, turn: usize) {
+        self.list.set_follow_mode(FollowMode::Normal);
+        self.list.scroll_to(ListOffset { item_ix: self.items.first_item(turn), offset_in_item: px(0.) });
+    }
+
+    /// Whether a tool output of `turn` is shown whole.
+    #[cfg(all(debug_assertions, feature = "window-pictures"))]
+    pub fn shows_whole_output(&self, turn: &str) -> bool {
+        let Some(t) = self.items.turn_by_id(turn) else { return false };
+        self.items.items_of(t).filter_map(|ix| self.items.row(ix)).any(|r| {
+            matches!(r.body, RowBody::ShowAll { length: super::row::OutputLength::Whole, .. })
+        })
+    }
+
+    /// Whether a question in view can be answered now.
+    #[cfg(all(debug_assertions, feature = "window-pictures"))]
+    pub fn has_answerable_question(&self) -> bool {
+        let Some(t) = self.answerable.as_ref().and_then(|id| self.items.turn_by_id(id)) else { return false };
+        self.items.items_of(t).filter_map(|ix| self.items.row(ix)).any(|r| matches!(r.body, RowBody::Question { .. }))
+    }
+
     pub fn turn_count(&self) -> usize {
         self.items.turn_count()
     }
