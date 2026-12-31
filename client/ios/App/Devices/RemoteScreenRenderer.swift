@@ -79,15 +79,13 @@ final class RemoteScreenRenderer: NSObject, MTKViewDelegate {
         view.setNeedsDisplay()
     }
 
-    nonisolated func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
-        MainActor.assumeIsolated {
-            viewport = RemoteViewport(screen: viewport.screen, bounds: view.bounds.size)
-            view.setNeedsDisplay()
-        }
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        viewport = RemoteViewport(screen: viewport.screen, bounds: view.bounds.size)
+        view.setNeedsDisplay()
     }
 
-    nonisolated func draw(in view: MTKView) {
-        MainActor.assumeIsolated { render(in: view) }
+    func draw(in view: MTKView) {
+        render(in: view)
     }
 
     private func render(in view: MTKView) {

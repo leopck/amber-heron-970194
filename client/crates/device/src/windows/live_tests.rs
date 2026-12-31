@@ -15,7 +15,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD, GetMessageW, GetWindowRect, GetWindowTextW, MSG,
+    BS_AUTOCHECKBOX, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, HC_ACTION, LLMHF_INJECTED, MSLLHOOKSTRUCT,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD, GetMessageW, GetWindowRect, GetWindowTextW, MSG,
     PostThreadMessageW, RegisterClassW, SW_SHOW, SetForegroundWindow, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_QUIT, WNDCLASSW, WS_BORDER, WS_CHILD, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
@@ -26,6 +27,7 @@ use super::display::{PhysicalPixels, pixel_rect, primary_monitor, virtual_deskto
 use super::geometry::PixelRect;
 use super::hooks::HookWatch;
 use super::input::inject;
+use super::takeover::INJECTED_MARK;
 use super::uia::Automation;
 use crate::elements::Role;
 use crate::geometry::{OsPoint, OsRect};
@@ -64,20 +66,39 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
-/// A top-level window with a text field, a password field and a "Send" button, run by a thread of its own.
-struct TestWindow {
-    thread_id: u32,
-    thread: Option<JoinHandle<()>>,
+/// The controls of the test window, as raw window handles that may cross threads.
+#[derive(Clone, Copy)]
+struct Controls {
     field: isize,
     password: isize,
     send: isize,
+    /// Toggled for latency samples: it has no blinking caret that would change the screen by itself.
+    check: isize,
+    /// Changed directly (not through input) for latency samples.
+    label: isize,
+}
+
+/// A top-level window with a text field, a password field, a "Send" button, a check box and a label, run by a thread
+/// of its own.
+struct TestWindow {
+    thread_id: u32,
+    thread: Option<JoinHandle<()>>,
+    controls: Controls,
+}
+
+impl std::ops::Deref for TestWindow {
+    type Target = Controls;
+
+    fn deref(&self) -> &Controls {
+        &self.controls
+    }
 }
 
 fn hwnd(raw: isize) -> HWND {
     HWND(raw as *mut _)
 }
 
-fn child(parent: HWND, class: PCWSTR, text: &str, style: i32, x: i32) -> HWND {
+fn child(parent: HWND, class: PCWSTR, text: &str, style: i32, (x, y): (i32, i32)) -> isize {
     // SAFETY: creates a standard control in a window of this thread.
     unsafe {
         CreateWindowExW(
@@ -86,7 +107,7 @@ fn child(parent: HWND, class: PCWSTR, text: &str, style: i32, x: i32) -> HWND {
             &HSTRING::from(text),
             WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(style as u32),
             x,
-            20,
+            y,
             150,
             30,
             Some(parent),
@@ -95,10 +116,11 @@ fn child(parent: HWND, class: PCWSTR, text: &str, style: i32, x: i32) -> HWND {
             None,
         )
         .expect("a control is created")
+        .0 as isize
     }
 }
 
-fn run_window(created: mpsc::SyncSender<(u32, isize, isize, isize)>) {
+fn run_window(created: mpsc::SyncSender<(u32, Controls)>) {
     // SAFETY: registers a class and creates windows owned by this thread, then pumps their messages until WM_QUIT.
     unsafe {
         let instance = GetModuleHandleW(PCWSTR::null()).expect("module handle");
@@ -112,19 +134,23 @@ fn run_window(created: mpsc::SyncSender<(u32, isize, isize, isize)>) {
             100,
             100,
             600,
-            200,
+            220,
             None,
             None,
             Some(instance.into()),
             None,
         )
         .expect("the test window is created");
-        let field = child(window, w!("EDIT"), "", ES_AUTOHSCROLL, 10);
-        let password = child(window, w!("EDIT"), SECRET, ES_PASSWORD | ES_AUTOHSCROLL, 170);
-        let send = child(window, w!("BUTTON"), "Send", 0, 330);
+        let controls = Controls {
+            field: child(window, w!("EDIT"), "", ES_AUTOHSCROLL, (10, 20)),
+            password: child(window, w!("EDIT"), SECRET, ES_PASSWORD | ES_AUTOHSCROLL, (170, 20)),
+            send: child(window, w!("BUTTON"), "Send", 0, (330, 20)),
+            check: child(window, w!("BUTTON"), "Checked", BS_AUTOCHECKBOX, (10, 80)),
+            label: child(window, w!("STATIC"), "0", 0, (170, 80)),
+        };
         let _ = ShowWindow(window, SW_SHOW);
         let _ = SetForegroundWindow(window);
-        created.send((GetCurrentThreadId(), field.0 as isize, password.0 as isize, send.0 as isize)).expect("the test waits");
+        created.send((GetCurrentThreadId(), controls)).expect("the test waits");
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&message);
@@ -139,8 +165,8 @@ impl TestWindow {
         require_disposable_machine();
         let (created_tx, created_rx) = mpsc::sync_channel(1);
         let thread = std::thread::spawn(move || run_window(created_tx));
-        let (thread_id, field, password, send) = created_rx.recv().expect("the window thread reports its window");
-        let test_window = Self { thread_id, thread: Some(thread), field, password, send };
+        let (thread_id, controls) = created_rx.recv().expect("the window thread reports its window");
+        let test_window = Self { thread_id, thread: Some(thread), controls };
         // Clicking the window makes it the foreground window even when this process was not allowed to take focus.
         test_window.click(test_window.field);
         test_window
@@ -235,6 +261,61 @@ fn focus_names_the_focused_button_and_this_executable() {
     assert!(eventually(|| automation.focus().is_ok_and(|focus| focus.focused_button.is_none())));
 }
 
+/// A low-level mouse event as a hook saw it: message, flags and `dwExtraInfo`.
+type SeenMouseEvent = (u32, u32, usize);
+
+thread_local! {
+    static OBSERVED: std::cell::RefCell<Vec<SeenMouseEvent>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+unsafe extern "system" fn observing_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        // SAFETY: for HC_ACTION, Windows passes a valid MSLLHOOKSTRUCT in lparam.
+        let event = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        OBSERVED.with_borrow_mut(|seen| seen.push((wparam.0 as u32, event.flags, event.dwExtraInfo)));
+    }
+    // SAFETY: passing the event on unchanged.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// Every low-level mouse event while `during` runs and shortly after, exactly as Windows hands it to hooks.
+fn observe_mouse(during: impl FnOnce()) -> Vec<SeenMouseEvent> {
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let observer = std::thread::spawn(move || {
+        // SAFETY: a low-level hook of this thread, pumped by this thread's message loop until WM_QUIT, then removed.
+        unsafe {
+            let module = GetModuleHandleW(PCWSTR::null()).expect("module handle");
+            let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(observing_hook), Some(module.into()), 0).expect("the hook goes in");
+            ready_tx.send(GetCurrentThreadId()).expect("the test waits");
+            let mut message = MSG::default();
+            while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+                DispatchMessageW(&message);
+            }
+            let _ = UnhookWindowsHookEx(hook);
+        }
+        OBSERVED.take()
+    });
+    let thread_id = ready_rx.recv().expect("the observer starts");
+    during();
+    std::thread::sleep(Duration::from_millis(500));
+    // SAFETY: posting to the observer thread started above.
+    unsafe { PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) }.expect("the observer is told to stop");
+    observer.join().expect("the observer ends")
+}
+
+#[test]
+#[ignore = "needs a Windows desktop; see the module documentation"]
+fn injected_mouse_events_reach_hooks_flagged_and_marked() {
+    let window = TestWindow::open();
+    let _pixels = PhysicalPixels::enter();
+    let at = window.centre(window.password);
+    let seen = observe_mouse(|| inject(&[OsInput::Move(at), OsInput::Wheel { at, dx: 0, dy: 100 }]).expect("input is injected"));
+    println!("low-level mouse events (message, flags, dwExtraInfo): {seen:x?}");
+    assert!(!seen.is_empty(), "the hook saw nothing");
+    let unmarked: Vec<_> = seen.iter().filter(|(_, flags, extra)| flags & LLMHF_INJECTED == 0 || *extra != INJECTED_MARK).collect();
+    assert!(unmarked.is_empty(), "events without the injected flag or this crate's mark: {unmarked:x?} of {seen:x?}");
+}
+
 #[test]
 #[ignore = "needs a Windows desktop; see the module documentation"]
 fn the_watch_ignores_our_own_input_and_reports_anyone_elses() {
@@ -246,7 +327,8 @@ fn the_watch_ignores_our_own_input_and_reports_anyone_elses() {
     let at = window.centre(window.password);
     inject(&[OsInput::Move(at), OsInput::Wheel { at, dx: 0, dy: 100 }]).expect("input is injected");
     std::thread::sleep(Duration::from_millis(500));
-    assert!(seen.lock().unwrap_or_else(PoisonError::into_inner).is_empty(), "our own input was reported");
+    let reported = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert!(reported.is_empty(), "our own input was reported as the person's: {reported:?}");
     // A relative move without this crate's mark, as another program (or a person) would cause.
     let foreign = INPUT {
         r#type: INPUT_MOUSE,
@@ -258,33 +340,124 @@ fn the_watch_ignores_our_own_input_and_reports_anyone_elses() {
     drop(watch);
 }
 
+/// One frame a test capture delivered: when it arrived, its size and what changed.
+struct RecordedFrame {
+    arrived: Instant,
+    width: u32,
+    height: u32,
+    changed: Vec<PixelRect>,
+}
+
+/// A running capture that keeps a record of every frame, for tests to look through.
+struct FrameRecorder {
+    frames: Arc<Mutex<Vec<RecordedFrame>>>,
+    capture: Capture,
+}
+
+impl FrameRecorder {
+    fn start() -> Self {
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&frames);
+        let capture = Capture::start(move |frame| {
+            let recorded = RecordedFrame { arrived: Instant::now(), width: frame.width, height: frame.height, changed: frame.changed.to_vec() };
+            sink.lock().unwrap_or_else(PoisonError::into_inner).push(recorded);
+        })
+        .expect("screen capture opens");
+        println!("capture method: {}", capture.method());
+        let recorder = Self { frames, capture };
+        assert!(eventually(|| recorder.count() > 0), "no first frame");
+        recorder
+    }
+
+    fn count(&self) -> usize {
+        self.frames.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    /// When the first frame after the first `skip` ones arrived whose changes touch `area` (screen pixels).
+    fn first_change(&self, skip: usize, area: PixelRect) -> Option<Instant> {
+        let frames = self.frames.lock().unwrap_or_else(PoisonError::into_inner);
+        let touches = |frame: &&RecordedFrame| frame.changed.iter().any(|rect| rect.clipped_to(area).is_some());
+        frames.iter().skip(skip).find(touches).map(|frame| frame.arrived)
+    }
+
+    /// How long after `change` ran the capture delivered a frame whose changes touch `area`.
+    fn latency(&self, area: PixelRect, change: impl FnOnce()) -> Duration {
+        let skip = self.count();
+        let started = Instant::now();
+        change();
+        let mut seen = None;
+        assert!(eventually(|| { seen = self.first_change(skip, area); seen.is_some() }), "the change never reached a captured frame");
+        seen.expect("checked above") - started
+    }
+}
+
+/// `control`'s rectangle in pixels of the captured screen. The caller holds a PhysicalPixels scope.
+fn on_screen(window: &TestWindow, control: isize) -> PixelRect {
+    let screen = primary_monitor().expect("a primary display").bounds;
+    let rect = window.rect(control);
+    PixelRect { left: rect.left - screen.left, top: rect.top - screen.top, right: rect.right - screen.left, bottom: rect.bottom - screen.top }
+}
+
+/// Prints `samples` as median, 90th percentile and maximum, and adds them to the CI job summary when there is one.
+fn publish(what: &str, mut samples: Vec<Duration>) {
+    samples.sort();
+    let at = |fraction: f64| samples[((samples.len() - 1) as f64 * fraction).round() as usize].as_secs_f64() * 1000.0;
+    let line = format!("| {what} | {} | {:.1} ms | {:.1} ms | {:.1} ms |", samples.len(), at(0.5), at(0.9), at(1.0));
+    println!("{line}");
+    if let Some(summary) = std::env::var_os("GITHUB_STEP_SUMMARY") {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().append(true).create(true).open(summary).expect("the job summary opens");
+        writeln!(file, "\n| Windows | samples | median | p90 | max |\n|---|---|---|---|---|\n{line}").expect("the job summary takes a line");
+    }
+}
+
+const LATENCY_SAMPLES: usize = 30;
+/// Between samples, so that one change has reached the screen before the next starts.
+const SAMPLE_PAUSE: Duration = Duration::from_millis(150);
+
 #[test]
 #[ignore = "needs a Windows desktop; see the module documentation"]
 fn capture_delivers_the_whole_screen_first_and_then_what_changed() {
     let window = TestWindow::open();
     let _pixels = PhysicalPixels::enter();
     let screen = primary_monitor().expect("a primary display").bounds;
-    let frames = Arc::new(Mutex::new(Vec::<(u32, u32, Vec<PixelRect>)>::new()));
-    let sink = Arc::clone(&frames);
-    let capture = Capture::start(move |frame| {
-        sink.lock().unwrap_or_else(PoisonError::into_inner).push((frame.width, frame.height, frame.changed.to_vec()));
-    })
-    .expect("desktop duplication opens");
-    assert!(eventually(|| !frames.lock().unwrap_or_else(PoisonError::into_inner).is_empty()), "no first frame");
-    let (width, height, changed) = frames.lock().unwrap_or_else(PoisonError::into_inner)[0].clone();
-    assert_eq!((width as i32, height as i32), (screen.width(), screen.height()));
-    assert_eq!(changed, [PixelRect { left: 0, top: 0, right: width as i32, bottom: height as i32 }]);
-    let field = window.rect(window.field);
-    let field_on_screen = PixelRect { left: field.left - screen.left, top: field.top - screen.top, right: field.right - screen.left, bottom: field.bottom - screen.top };
-    let seen_before = frames.lock().unwrap_or_else(PoisonError::into_inner).len();
+    let recorder = FrameRecorder::start();
+    {
+        let frames = recorder.frames.lock().unwrap_or_else(PoisonError::into_inner);
+        let first = &frames[0];
+        assert_eq!((first.width as i32, first.height as i32), (screen.width(), screen.height()));
+        assert_eq!(first.changed, [PixelRect { left: 0, top: 0, right: first.width as i32, bottom: first.height as i32 }]);
+    }
     window.click(window.field);
-    inject(&[OsInput::Text("changed".into())]).expect("text is injected");
-    let field_reported = || {
-        let frames = frames.lock().unwrap_or_else(PoisonError::into_inner);
-        frames[seen_before..].iter().flat_map(|(_, _, changed)| changed).any(|rect| rect.clipped_to(field_on_screen).is_some())
-    };
-    assert!(eventually(field_reported), "the field's change was not among the changed rectangles");
-    drop(capture);
+    let typed = recorder.latency(on_screen(&window, window.field), || inject(&[OsInput::Text("changed".into())]).expect("text is injected"));
+    assert!(typed < SETTLE);
+}
+
+#[test]
+#[ignore = "needs a Windows desktop; see the module documentation"]
+fn latency_from_a_screen_change_and_from_input_to_the_captured_frame() {
+    let window = TestWindow::open();
+    let _pixels = PhysicalPixels::enter();
+    let recorder = FrameRecorder::start();
+    let (label, check) = (on_screen(&window, window.label), on_screen(&window, window.check));
+    // Focus on the check box: from then on nothing on the window blinks, and Space toggles the box.
+    window.click(window.check);
+    std::thread::sleep(SAMPLE_PAUSE);
+    let mut drawn = Vec::with_capacity(LATENCY_SAMPLES);
+    let mut toggled = Vec::with_capacity(LATENCY_SAMPLES);
+    for sample in 0..LATENCY_SAMPLES {
+        let text = HSTRING::from(sample.to_string());
+        // SAFETY: sets the text of a control of the test window, whose thread answers the message.
+        drawn.push(recorder.latency(label, || unsafe { SetWindowTextW(hwnd(window.label), &text).expect("the label takes text") }));
+        std::thread::sleep(SAMPLE_PAUSE);
+        let space = [OsInput::Key { key: KeyCode::Space, down: true }, OsInput::Key { key: KeyCode::Space, down: false }];
+        toggled.push(recorder.latency(check, || inject(&space).expect("Space is injected")));
+        std::thread::sleep(SAMPLE_PAUSE);
+    }
+    // Figures from the fallback say nothing about desktop duplication, which a normal PC uses: label every row.
+    let method = recorder.capture.method();
+    publish(&format!("screen change → captured frame (label redrawn by its app), {method}"), drawn);
+    publish(&format!("input → visible change in a captured frame (Space toggles a check box), {method}"), toggled);
 }
 
 #[test]

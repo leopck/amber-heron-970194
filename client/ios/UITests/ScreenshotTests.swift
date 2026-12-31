@@ -20,18 +20,18 @@ final class ScreenshotTests: XCTestCase {
     }
 
     func testScreens() throws {
-        let projects = app.descendants(matching: .any)["projects"]
+        let projects = element("projects")
         XCTAssertTrue(projects.waitForExistence(timeout: 20), "the projects list appears after signing in")
         snapshot("1-projects")
 
-        app.buttons["Demo"].firstMatch.tap()
-        app.buttons["Welcome"].firstMatch.tap()
-        XCTAssertTrue(app.descendants(matching: .any)["question-card"].waitForExistence(timeout: 15),
+        element("Demo").tap()
+        element("Welcome").tap()
+        XCTAssertTrue(element("question-card").waitForExistence(timeout: 15),
                       "the conversation with a question shows the question card")
         snapshot("2-question")
 
         goBackToConversations()
-        app.buttons["Long conversation"].firstMatch.tap()
+        element("Long conversation").tap()
         let chat = app.collectionViews["chat"]
         XCTAssertTrue(chat.waitForExistence(timeout: 15))
         chat.swipeDown(velocity: .fast)
@@ -43,9 +43,9 @@ final class ScreenshotTests: XCTestCase {
         snapshot("4-devices")
 
         app.staticTexts["Stand-in desktop"].tap()
-        XCTAssertTrue(app.otherElements["Remote screen"].waitForExistence(timeout: 15), "the remote screen opens")
+        XCTAssertTrue(element("Remote screen").waitForExistence(timeout: 15), "the remote screen opens")
         sleep(1)
-        app.otherElements["Remote screen"].tap()
+        element("Remote screen").tap()
         snapshot("5-remote-screen")
     }
 
@@ -72,6 +72,10 @@ final class ScreenshotTests: XCTestCase {
     private func goBackToConversations() {
         let back = app.navigationBars.buttons.element(boundBy: 0)
         if UIDevice.current.userInterfaceIdiom == .phone, back.exists { back.tap() }
+    }
+
+    private func element(_ identifier: String) -> XCUIElement {
+        app.descendants(matching: .any)[identifier].firstMatch
     }
 
     private func snapshot(_ name: String) {

@@ -15,7 +15,7 @@ use super::row::Row;
 pub enum Item {
     Row(Arc<Row>),
     /// A turn that is not loaded, drawn as an empty block of its estimated height.
-    Placeholder { turn: usize },
+    Placeholder,
 }
 
 #[derive(Clone, Debug)]
@@ -112,7 +112,7 @@ pub struct Items {
 impl Items {
     /// Every turn as a placeholder.
     pub fn reset(&mut self, turns: Vec<(SharedString, f32)>) {
-        self.items = (0..turns.len()).map(|turn| Item::Placeholder { turn }).collect();
+        self.items = vec![Item::Placeholder; turns.len()];
         self.counts = Fenwick::from_values(turns.iter().map(|_| 1i64));
         self.heights = Fenwick::from_values(turns.iter().map(|(_, h)| *h as f64));
         self.turns = turns.into_iter().map(|(id, estimate)| TurnEntry { id, estimate, loaded: false }).collect();
@@ -133,7 +133,7 @@ impl Items {
     pub fn row(&self, ix: usize) -> Option<&Arc<Row>> {
         match self.items.get(ix)? {
             Item::Row(row) => Some(row),
-            Item::Placeholder { .. } => None,
+            Item::Placeholder => None,
         }
     }
 
@@ -175,15 +175,15 @@ impl Items {
 
     /// Puts `rows` in place of whatever `turn` showed.
     pub fn load(&mut self, turn: usize, rows: Vec<Arc<Row>>) -> Splice {
-        let new: Vec<Item> = if rows.is_empty() { vec![Item::Placeholder { turn }] } else { rows.into_iter().map(Item::Row).collect() };
-        self.turns[turn].loaded = !matches!(new[0], Item::Placeholder { .. });
+        let new: Vec<Item> = if rows.is_empty() { vec![Item::Placeholder] } else { rows.into_iter().map(Item::Row).collect() };
+        self.turns[turn].loaded = !matches!(new[0], Item::Placeholder);
         self.replace(turn, new)
     }
 
     /// Drops `turn`'s rows, leaving a placeholder.
     pub fn unload(&mut self, turn: usize) -> Splice {
         self.turns[turn].loaded = false;
-        self.replace(turn, vec![Item::Placeholder { turn }])
+        self.replace(turn, vec![Item::Placeholder])
     }
 
     fn replace(&mut self, turn: usize, new: Vec<Item>) -> Splice {
@@ -199,7 +199,7 @@ impl Items {
         let turn = self.turns.len();
         let at = self.items.len();
         self.turns.push(TurnEntry { id, estimate, loaded: false });
-        self.items.push(Item::Placeholder { turn });
+        self.items.push(Item::Placeholder);
         self.counts.push(1);
         self.heights.push(estimate as f64);
         (turn, Splice { range: at..at, new_len: 1 })
@@ -266,7 +266,7 @@ mod tests {
         assert_eq!(items.items_of(2), 2..6);
         assert_eq!(items.turn_of_item(5), 2);
         assert_eq!(items.turn_of_item(6), 3);
-        assert!(matches!(items.item(6), Some(Item::Placeholder { turn: 3 })));
+        assert!(matches!(items.item(6), Some(Item::Placeholder)));
     }
 
     #[test]

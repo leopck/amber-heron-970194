@@ -1,4 +1,5 @@
 //! AgentHub for Mac and Windows.
+mod app;
 mod bench;
 mod chat;
 mod images;
@@ -13,6 +14,7 @@ use pictures::Pictures;
 /// What the command line asked for.
 #[derive(Debug)]
 enum Command {
+    App,
     BenchScroll(bench::Options),
 }
 
@@ -32,10 +34,11 @@ fn number(value: Option<String>, flag: &'static str) -> Result<usize, ArgsError>
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, ArgsError> {
     let mut options = bench::Options::default();
+    let mut bench = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--bench-scroll" => {}
+            "--bench-scroll" => bench = true,
             "--turns" => options.turns = number(args.next(), "--turns")?,
             "--frames" => options.frames_per_phase = number(args.next(), "--frames")?,
             "--pictures" => {
@@ -44,7 +47,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, ArgsErr
             other => return Err(ArgsError::Unknown(other.to_owned())),
         }
     }
-    Ok(Command::BenchScroll(options))
+    Ok(if bench { Command::BenchScroll(options) } else { Command::App })
 }
 
 fn main() -> ExitCode {
@@ -56,6 +59,11 @@ fn main() -> ExitCode {
         }
     };
     match command {
+        Command::App => {
+            let application = gpui_platform::application();
+            application.on_reopen(app::open_main_window);
+            application.run(app::run);
+        }
         Command::BenchScroll(options) => gpui_platform::application().run(move |cx| bench::run(options, cx)),
     }
     ExitCode::SUCCESS

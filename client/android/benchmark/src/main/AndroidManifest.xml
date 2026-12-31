@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- The benchmark opens the app and talks to the stand-in over plain HTTP in the emulator's own network. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <queries>
+        <package android:name="com.agenthub.android" />
+    </queries>
+</manifest>

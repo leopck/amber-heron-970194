@@ -99,6 +99,7 @@ private struct MainView: View {
         ForEach(Array([Tab.chats, .devices, .house, .notifications, .settings].enumerated()), id: \.offset) { index, target in
             Button("") { tab = target }
                 .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
+                .disabled(hub.devices.remote != nil) // keys then go to the controlled device
                 .hidden()
         }
     }

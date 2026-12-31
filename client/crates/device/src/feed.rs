@@ -10,7 +10,7 @@ use agenthub_core::screen::Frame;
 use crate::error::{DeviceError, Result, StopReason};
 use crate::geometry::Display;
 use crate::interrupt::Interrupt;
-use crate::platform::{CaptureStream, CapturedFrame, FrameReceiver, Platform};
+use crate::platform::{CaptureMethod, CaptureStream, CapturedFrame, FrameReceiver, Platform};
 
 /// The capture keeps running this long after the last call, so an agent's next step does not wait for it to start
 /// again; then it stops, and with it the system's recording indicator.
@@ -183,6 +183,14 @@ impl ScreenFeed {
             }
             interrupt.sleep(quiet_until.min(deadline) - now)?;
         }
+    }
+
+    /// How the running capture works; `None` when nothing is captured.
+    pub fn capture_method(&self) -> Option<CaptureMethod> {
+        self.lock()
+            .stream
+            .as_ref()
+            .map(|(stream, _)| stream.method())
     }
 
     fn newest_frame(&self) -> Option<Arc<dyn CapturedFrame>> {

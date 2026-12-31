@@ -12,7 +12,6 @@ import android.os.SystemClock
 import com.agenthub.kit.FrameSink
 import com.agenthub.kit.control.CaptureGeometry
 import java.nio.ByteBuffer
-import java.nio.ByteOrder
 
 /**
  * This phone's screen through MediaProjection, scaled to the capture size, handed to the core as BGRA frames on a
@@ -31,7 +30,7 @@ class ScreenCapture(
     private val densityDpi = context.resources.displayMetrics.densityDpi
     private var display: VirtualDisplay? = null
     private var lastFrameMs = 0L
-    private var bgra: ByteBuffer = ByteBuffer.allocateDirect(0)
+    private var bgra = ByteArray(0)
 
     private val callback = object : MediaProjection.Callback() {
         // The person ended sharing from the system's own controls (or the system did).
@@ -75,18 +74,18 @@ class ScreenCapture(
         }
     }
 
-    /** ImageReader gives RGBA; the core's encoder takes BGRA: red and blue swap places, in a reused buffer. */
-    private fun toBgra(rgba: ByteBuffer, size: Int): ByteBuffer {
-        if (bgra.capacity() < size) bgra = ByteBuffer.allocateDirect(size).order(ByteOrder.nativeOrder())
-        val source = rgba.duplicate().order(ByteOrder.LITTLE_ENDIAN).asIntBuffer()
-        bgra.clear()
-        val target = bgra.order(ByteOrder.LITTLE_ENDIAN).asIntBuffer()
-        val count = minOf(size / 4, source.remaining())
-        for (i in 0 until count) {
-            val p = source.get(i) // little endian: 0xAABBGGRR
-            target.put(i, (p and 0xFF00FF00.toInt()) or ((p and 0xFF) shl 16) or ((p ushr 16) and 0xFF))
+    /** ImageReader gives RGBA; the core's encoder takes BGRA: red and blue swap places, into a reused array. */
+    private fun toBgra(rgba: ByteBuffer, size: Int): ByteArray {
+        val length = minOf(size, rgba.remaining())
+        if (bgra.size != length) bgra = ByteArray(length)
+        rgba.duplicate().get(bgra, 0, length)
+        var i = 0
+        while (i + 3 < length) {
+            val red = bgra[i]
+            bgra[i] = bgra[i + 2]
+            bgra[i + 2] = red
+            i += 4
         }
-        bgra.limit(count * 4)
         return bgra
     }
 

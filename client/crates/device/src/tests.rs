@@ -21,8 +21,8 @@ use crate::keys::KeyCode;
 use crate::overlay::{ConfirmReply, Overlay, Question};
 use crate::plan::Pauses;
 use crate::platform::{
-    CaptureStream, CapturedFrame, Focus, Foreground, FrameReceiver, KeyKind, OpenTarget, OsInput,
-    Permission, Permissions, PersonInput, PersonWatch, Platform,
+    CaptureMethod, CaptureStream, CapturedFrame, Focus, Foreground, FrameReceiver, KeyKind,
+    OpenTarget, OsInput, Permission, Permissions, PersonInput, PersonWatch, Platform,
 };
 
 const DISPLAY: Display = Display {
@@ -140,7 +140,11 @@ impl FakePlatform {
 
 struct FakeCapture(Arc<FakePlatform>);
 
-impl CaptureStream for FakeCapture {}
+impl CaptureStream for FakeCapture {
+    fn method(&self) -> CaptureMethod {
+        CaptureMethod::ScreenCaptureKit
+    }
+}
 
 impl Drop for FakeCapture {
     fn drop(&mut self) {
@@ -902,10 +906,16 @@ fn show_frames_elements_and_rectangles_in_os_units() {
 #[test]
 fn the_capture_stops_a_while_after_the_last_call() {
     let setup = setup(Answer::Allow);
+    assert_eq!(setup.host.capture_method(), None);
     setup.look();
+    assert_eq!(
+        setup.host.capture_method(),
+        Some(CaptureMethod::ScreenCaptureKit)
+    );
     wait_until("the capture stopped", || {
         setup.platform.did().contains(&Did::StopCapture)
     });
+    assert_eq!(setup.host.capture_method(), None);
 }
 
 #[test]

@@ -21,7 +21,11 @@ use gpui::{
 };
 
 use crate::{
-    chat::{model::ConversationModel, view::ChatView},
+    chat::{
+        model::ConversationModel,
+        source::{SourceError, SourceFuture, TurnSource, TurnSummary},
+        view::ChatView,
+    },
     images::{Decoded, ImageLoader, ImageStore, LoadError, LoadFuture, PICTURE_BUDGET_BYTES},
     pictures::Pictures,
     metrics::{Percentiles, heap_bytes, process_memory_bytes, thread_cpu_time},
@@ -144,10 +148,10 @@ enum Step {
 
 struct Report {
     turns: usize,
-    rows: usize,
-    generate: Duration,
+    items: usize,
+    loaded_turns: usize,
     shown_after: Duration,
-    memory_turns: MemoryAt,
+    memory_empty: MemoryAt,
     memory_loaded: MemoryAt,
     memory_end: MemoryAt,
     image_bytes: usize,
@@ -163,9 +167,8 @@ struct BenchRoot {
     rng: Rng,
     stream: Option<StreamState>,
     started: Instant,
-    generate: Duration,
     shown_after: Duration,
-    memory_turns: MemoryAt,
+    memory_empty: Option<MemoryAt>,
     memory_loaded: MemoryAt,
 }
 
@@ -185,7 +188,10 @@ impl BenchRoot {
                     eprintln!("agenthub --bench-scroll: {e}");
                     std::process::exit(3);
                 }
-                if self.chat.read(cx).row_count() > 0 {
+                if self.memory_empty.is_none() {
+                    self.memory_empty = Some(MemoryAt::now());
+                }
+                if self.model.read(cx).loaded_count() > 0 {
                     self.shown_after = self.started.elapsed();
                     self.step = Step::Settling(0);
                 }
@@ -239,8 +245,8 @@ impl BenchRoot {
         match phase {
             Phase::Fling => list.scroll_by(px(-FLING_PX_PER_FRAME)),
             Phase::Jump => {
-                let rows = self.chat.read(cx).row_count();
-                list.scroll_to(ListOffset { item_ix: self.rng.below(rows.max(1)), offset_in_item: px(0.) });
+                let items = self.chat.read(cx).item_count();
+                list.scroll_to(ListOffset { item_ix: self.rng.below(items.max(1)), offset_in_item: px(0.) });
             }
             Phase::Stream => {
                 let Some(stream) = self.stream.as_mut() else { return };
@@ -253,11 +259,11 @@ impl BenchRoot {
     fn finish(&mut self, cx: &mut Context<Self>) {
         let images = self.chat.read(cx).images().read(cx);
         let report = Report {
-            turns: self.options.turns,
-            rows: self.chat.read(cx).row_count(),
-            generate: self.generate,
+            turns: self.chat.read(cx).turn_count(),
+            items: self.chat.read(cx).item_count(),
+            loaded_turns: self.model.read(cx).loaded_count(),
             shown_after: self.shown_after,
-            memory_turns: self.memory_turns,
+            memory_empty: self.memory_empty.unwrap_or_default(),
             memory_loaded: self.memory_loaded,
             memory_end: MemoryAt::now(),
             image_bytes: images.used_bytes(),
@@ -373,16 +379,51 @@ fn bench_turn(index: usize, prompt: &str, answer: &str, status: Status, with_too
     }
 }
 
-/// The generated conversation, oldest first.
-pub fn conversation(turns: usize) -> Vec<Arc<Turn>> {
-    let mut rng = Rng::new(0x5eed);
-    (0..turns)
-        .map(|i| {
-            let prompt = generate::prompt(i, &mut rng);
-            let answer = generate::answer(i, &mut rng);
-            Arc::new(bench_turn(i, &prompt, &answer, Status::Done, i % 6 == 0))
+/// The generated conversation as a store would give it: the index at once, turns on demand. Every turn is generated
+/// from its own seed, so loading a turn again gives the same turn.
+struct GeneratedTurns {
+    count: usize,
+}
+
+const TURN_ID_PREFIX: &str = "turn-";
+
+fn turn_text(index: usize) -> (String, String) {
+    let mut rng = Rng::new(0x5eed ^ (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let prompt = generate::prompt(index, &mut rng);
+    let answer = generate::answer(index, &mut rng);
+    (prompt, answer)
+}
+
+fn generated_turn(index: usize) -> Arc<Turn> {
+    let (prompt, answer) = turn_text(index);
+    Arc::new(bench_turn(index, &prompt, &answer, Status::Done, index.is_multiple_of(6)))
+}
+
+impl TurnSource for GeneratedTurns {
+    fn index(&self) -> SourceFuture<Vec<TurnSummary>> {
+        let count = self.count;
+        Box::pin(async move {
+            Ok((0..count)
+                .map(|i| {
+                    let (prompt, answer) = turn_text(i);
+                    TurnSummary { id: format!("{TURN_ID_PREFIX}{i}").into(), weight: (prompt.len() + answer.len()) as u32 }
+                })
+                .collect())
         })
-        .collect()
+    }
+
+    fn load(&self, ids: Vec<SharedString>) -> SourceFuture<Vec<Arc<Turn>>> {
+        Box::pin(async move {
+            ids.iter()
+                .map(|id| {
+                    id.strip_prefix(TURN_ID_PREFIX)
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .map(generated_turn)
+                        .ok_or_else(|| SourceError(format!("not a generated turn: {id}")))
+                })
+                .collect()
+        })
+    }
 }
 
 fn mib(bytes: u64) -> f64 {
@@ -415,11 +456,11 @@ impl std::fmt::Display for MemoryAt {
 /// Prints the numbers, marking phases whose p99 is over the budget.
 fn print_report(r: &Report, phases: &[(Phase, Samples)]) {
     println!("agenthub --bench-scroll");
-    println!("conversation: {} turns, {} rows", r.turns, r.rows);
-    println!("generated and parsed off the drawing thread in {:.0} ms; first frame with rows after {:.0} ms", ms(r.generate), ms(r.shown_after));
+    println!("conversation: {} turns; at the end {} list items, {} turns loaded", r.turns, r.items, r.loaded_turns);
+    println!("first rows on screen {:.0} ms after start (index and turns read off the drawing thread)", ms(r.shown_after));
     println!("memory (whole process / heap in use, i.e. the app's own data):");
-    println!("  turns generated     {}", r.memory_turns);
-    println!("  rows drawn          {}", r.memory_loaded);
+    println!("  empty window        {}", r.memory_empty);
+    println!("  conversation open   {}", r.memory_loaded);
     println!("  end                 {}", r.memory_end);
     println!("  pictures            {:.1} MiB in {} decoded", mib(r.image_bytes as u64), r.images);
     println!("budget: {:.0} ms per frame on the drawing thread", ms(BUDGET));
@@ -453,7 +494,8 @@ pub fn run(options: Options, cx: &mut App) {
         move |window, cx| {
             let images = cx.new(|_| ImageStore::new(Arc::new(BenchImages), PICTURE_BUDGET_BYTES));
             let chat = cx.new(|cx| ChatView::new(images, cx));
-            let model = cx.new(|_| ConversationModel::new(chat.clone()));
+            let source: Arc<dyn TurnSource> = Arc::new(GeneratedTurns { count: turns });
+            let model = cx.new(|cx| ConversationModel::new(chat.clone(), source, cx));
             cx.new(|cx| {
                 cx.on_next_frame(window, |this: &mut BenchRoot, window, cx| this.tick(window, cx));
                 BenchRoot {
@@ -465,19 +507,13 @@ pub fn run(options: Options, cx: &mut App) {
                     rng: Rng::new(42),
                     stream: None,
                     started,
-                    generate: Duration::ZERO,
                     shown_after: Duration::ZERO,
-                    memory_turns: MemoryAt::default(),
+                    memory_empty: None,
                     memory_loaded: MemoryAt::default(),
                 }
             })
         },
     );
-    let generated = cx.background_spawn(async move {
-        let t = Instant::now();
-        let conversation = conversation(turns);
-        (conversation, t.elapsed())
-    });
     cx.spawn(async move |cx| {
         let window = match open.await {
             Ok(w) => w,
@@ -486,12 +522,10 @@ pub fn run(options: Options, cx: &mut App) {
                 std::process::exit(2);
             }
         };
-        let (conversation, took) = generated.await;
         window
             .update(cx, |root, _, cx| {
-                root.generate = took;
-                root.memory_turns = MemoryAt::now();
-                root.model.update(cx, |model, cx| model.open(conversation, false, cx));
+                let source: Arc<dyn TurnSource> = Arc::new(GeneratedTurns { count: turns });
+                root.model.update(cx, |model, cx| model.open(source, cx));
             })
             .ok();
     })
@@ -516,9 +550,19 @@ mod tests {
     }
 
     #[test]
-    fn the_generated_conversation_has_the_requested_turns() {
-        let turns = conversation(12);
-        assert_eq!(turns.len(), 12);
+    fn a_generated_turn_loads_the_same_every_time() {
+        let source = GeneratedTurns { count: 12 };
+        let index = futures_lite_block_on(source.index()).expect("index");
+        assert_eq!(index.len(), 12);
+        let ids = vec![index[6].id.clone(), index[6].id.clone()];
+        let turns = futures_lite_block_on(source.load(ids)).expect("turns");
+        assert_eq!(turns[0].prompt, turns[1].prompt);
         assert!(matches!(turns[0].responses[0].parts[0], Part::Tool(_)), "every 6th turn has tool steps");
+        let Part::Text { text, .. } = &turns[0].responses[0].parts[3] else { panic!("text part") };
+        assert_eq!((turns[0].prompt.len() + text.len()) as u32, index[6].weight);
+    }
+
+    fn futures_lite_block_on<T>(future: SourceFuture<T>) -> Result<T, SourceError> {
+        gpui::block_on(future)
     }
 }

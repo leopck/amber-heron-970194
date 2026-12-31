@@ -75,7 +75,7 @@ final class RemoteSessionModel {
 
     func close() {
         view?.stopSending()
-        screen?.close()
+        screen?.end()
         screen = nil
         if case .ended = state { return }
         state = .ended(reason: String(localized: "Closed"))

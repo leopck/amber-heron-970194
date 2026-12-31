@@ -29,7 +29,7 @@ use objc2_screen_capture_kit::{
 
 use crate::error::{DeviceError, Result};
 use crate::geometry::Display;
-use crate::platform::{CaptureStream, CapturedFrame, FrameReceiver};
+use crate::platform::{CaptureMethod, CaptureStream, CapturedFrame, FrameReceiver};
 
 const FRAMES_PER_SECOND: i32 = 60;
 /// Frames ScreenCaptureKit may have out at once: the newest one kept by the shared part, one with core's encoder,
@@ -47,7 +47,11 @@ pub(super) struct MacCapture {
 // own queue after it was added.
 unsafe impl Send for MacCapture {}
 
-impl CaptureStream for MacCapture {}
+impl CaptureStream for MacCapture {
+    fn method(&self) -> CaptureMethod {
+        CaptureMethod::ScreenCaptureKit
+    }
+}
 
 impl MacCapture {
     pub fn start(display: &Display, frames: Arc<dyn FrameReceiver>) -> Result<Self> {

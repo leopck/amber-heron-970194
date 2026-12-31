@@ -33,4 +33,4 @@ pub use error::{DeviceError, StopReason};
 pub use geometry::OsRect;
 pub use host::DesktopHost;
 pub use overlay::{ConfirmReply, Overlay, Question};
-pub use platform::{Permission, Permissions};
+pub use platform::{CaptureMethod, Permission, Permissions};

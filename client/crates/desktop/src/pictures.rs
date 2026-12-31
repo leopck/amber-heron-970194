@@ -7,10 +7,13 @@ use gpui::Window;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PictureError {
+    #[cfg_attr(feature = "window-pictures", expect(dead_code, reason = "only builds without window pictures fail this way"))]
     #[error("this build cannot save window pictures; build with `--features window-pictures`")]
     NotBuiltIn,
+    #[cfg_attr(not(feature = "window-pictures"), expect(dead_code, reason = "only built-in window pictures fail this way"))]
     #[error("rendering the window: {0}")]
     Render(String),
+    #[cfg_attr(not(feature = "window-pictures"), expect(dead_code, reason = "only built-in window pictures fail this way"))]
     #[error("writing {path}: {message}")]
     Write { path: PathBuf, message: String },
 }
@@ -24,10 +27,6 @@ pub struct Pictures {
 impl Pictures {
     pub fn into_dir(dir: PathBuf) -> Self {
         Self { dir: Some(dir) }
-    }
-
-    pub fn wanted(&self) -> bool {
-        self.dir.is_some()
     }
 
     /// Saves the window as `<dir>/<name>.png` when pictures were asked for.

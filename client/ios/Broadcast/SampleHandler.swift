@@ -17,9 +17,9 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
             guard settings.allowViewing else { throw BroadcastError.viewingNotAllowed }
             let host = try BroadcastHost(settings: settings)
             link = try HubDeviceLink(
-                server: server.absoluteString, device: settings.deviceInfo(name: UIDevice.current.name, push: .keep),
+                server: server.absoluteString, device: settings.deviceInfo(push: .keep),
                 secrets: CoreSecrets(keychain: Keychain(accessGroup: settings.keychainGroup)),
-                host: host, listener: LinkListener(handler: self))
+                host: host, listener: LinkListener { [weak self] reason in self?.connectionEnded(reason) })
             self.host = host
             self.settings = settings
             startHeartbeat(settings)
@@ -46,7 +46,7 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
     private func end() {
         heartbeat?.cancel()
         heartbeat = nil
-        link?.close()
+        link?.end()
         link = nil
         if let settings { BroadcastLease.release(in: settings.defaults) }
         DarwinSignal.post(BroadcastSignal.ended.rawValue)
@@ -75,20 +75,20 @@ enum BroadcastError: Error, LocalizedError {
 
 /// Ends the broadcast when the connection cannot continue: signed out, or refused by the server.
 private final class LinkListener: HubEventListener {
-    private weak var handler: SampleHandler?
+    private let ended: @Sendable (String) -> Void
 
-    init(handler: SampleHandler) {
-        self.handler = handler
+    init(ended: @escaping @Sendable (String) -> Void) {
+        self.ended = ended
     }
 
     func onEvent(event: HubEvent) {
         switch event {
         case .signedOut:
-            handler?.connectionEnded(String(localized: "Signed out of AgentHub."))
+            ended(String(localized: "Signed out of AgentHub."))
         case .connection(.refused(let reason)):
-            handler?.connectionEnded(reason)
+            ended(reason)
         case .connection(.replaced):
-            handler?.connectionEnded(String(localized: "The AgentHub app took the connection back."))
+            ended(String(localized: "The AgentHub app took the connection back."))
         default:
             break
         }

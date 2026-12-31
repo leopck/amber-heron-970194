@@ -94,23 +94,23 @@ fn list(rng: &mut Rng, out: &mut String) {
 /// Markdown of the answer to turn `index`. Every 7th answer has a picture, every 3rd a code block, every 5th a table.
 pub fn answer(index: usize, rng: &mut Rng) -> String {
     let mut out = String::new();
-    if index % 4 == 0 {
+    if index.is_multiple_of(4) {
         out.push_str(&format!("## Step {index}\n\n"));
     }
     paragraph(rng, &mut out);
-    if index % 3 == 0 {
+    if index.is_multiple_of(3) {
         code(rng, &mut out);
     }
-    if index % 2 == 0 {
+    if index.is_multiple_of(2) {
         list(rng, &mut out);
     }
-    if index % 5 == 0 {
+    if index.is_multiple_of(5) {
         table(rng, &mut out);
     }
-    if index % 7 == 0 {
+    if index.is_multiple_of(7) {
         out.push_str(&format!("![chart {index}](bench://image/{index})\n\n"));
     }
-    if index % 9 == 0 {
+    if index.is_multiple_of(9) {
         out.push_str("长对话也要流畅地滚动，*图片*和**代码**都不会卡顿。 Mixed text with emoji 🚀✅📈 and `代码`.\n\n");
     }
     paragraph(rng, &mut out);
@@ -130,7 +130,7 @@ pub fn picture(n: u64, max_px: u32) -> (u32, u32, Vec<u8>) {
     let mut rgba = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
         for x in 0..width {
-            let stripe = ((x + y + n as u32 * 13) / 24) % 2 == 0;
+            let stripe = ((x + y + n as u32 * 13) / 24).is_multiple_of(2);
             let r = (x * 255 / width) as u8;
             let g = (y * 255 / height) as u8;
             let b = if stripe { 200 } else { (n * 37 % 255) as u8 };

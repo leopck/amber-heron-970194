@@ -217,6 +217,8 @@ struct Arrival {
     dirty: Option<Vec<Rect>>,
     width: u32,
     height: u32,
+    /// The BGRA pixel at the recorder's probe, when one is set.
+    probe: Option<[u8; 4]>,
 }
 
 #[derive(Default)]
@@ -224,6 +226,8 @@ struct Recorder {
     arrivals: Mutex<Vec<Arrival>>,
     arrived: Condvar,
     newest: Mutex<Option<Arc<dyn CapturedFrame>>>,
+    /// A pixel (x, y) whose colour every arrival records.
+    probe: Mutex<Option<(u32, u32)>>,
 }
 
 impl FrameReceiver for Recorder {
