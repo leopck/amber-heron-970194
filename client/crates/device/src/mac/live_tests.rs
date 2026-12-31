@@ -1051,8 +1051,9 @@ fn time_from_injected_click_to_changed_frame() {
             Some(arrival) => latencies.push(arrival.at - clicked_at),
             None => misses.push(format!(
                 "round {round}: the window reported {down} but no frame changed the pad's colour {colour:?}; frames since \
-                 the click: {:?}",
-                recorder.probes_since(before)
+                 the click: {:?}; macOS's own screenshot of that pixel (BGR): {:?}",
+                recorder.probes_since(before),
+                screenshot_pixel(pad.x + 10.0, pad.y + 10.0)
             )),
         }
     }
@@ -1080,9 +1081,9 @@ fn a_panel_can_have_the_keyboard_while_another_app_is_in_front() {
     thread::sleep(Duration::from_secs(1));
     window.command("panel");
     let panel = window.next("panel");
-    let frontmost = objc2_app_kit::NSWorkspace::sharedWorkspace()
-        .frontmostApplication()
-        .map(|app| app.processIdentifier());
+    // Asked through the window list rather than NSWorkspace: a test process runs no main run loop, so NSWorkspace
+    // would keep this answer for every later test.
+    let frontmost = frontmost_window_owner();
     report(format!(
         "non-activating panel: {panel}; frontmost app's process {frontmost:?}, the panel's {window_pid}"
     ));
@@ -1104,6 +1105,49 @@ fn a_panel_can_have_the_keyboard_while_another_app_is_in_front() {
         "text injected while another app was frontmost reached the panel: {typed}"
     ));
     assert_eq!(typed["value"], "hi");
+}
+
+/// The owner of the frontmost ordinary window (layer 0).
+fn frontmost_window_owner() -> Option<i32> {
+    use objc2_core_graphics::{
+        CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowLayer, kCGWindowOwnerPID,
+    };
+    let option =
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    let windows = CGWindowListCopyWindowInfo(option, 0)?;
+    (0..windows.count()).find_map(|i| {
+        // SAFETY: the window list holds one CFDictionary per window, keyed by CFStrings.
+        unsafe {
+            let window = windows
+                .value_at_index(i)
+                .cast::<objc2_core_foundation::CFDictionary>()
+                .as_ref()?;
+            let number = |key: &objc2_core_foundation::CFString| {
+                window
+                    .value((key as *const objc2_core_foundation::CFString).cast())
+                    .cast::<objc2_core_foundation::CFNumber>()
+                    .as_ref()?
+                    .as_i64()
+            };
+            (number(kCGWindowLayer)? == 0)
+                .then(|| number(kCGWindowOwnerPID).map(|pid| pid as i32))
+                .flatten()
+        }
+    })
+}
+
+/// One pixel as macOS's own screenshot tool sees it, to tell a capture problem from a window that did not draw.
+fn screenshot_pixel(x: f64, y: f64) -> Option<[u8; 3]> {
+    let file = std::env::temp_dir().join(format!("agenthub-probe-{}.bmp", std::process::id()));
+    let region = format!("{},{},1,1", x.round(), y.round());
+    let made = Command::new("screencapture")
+        .args(["-x", "-t", "bmp", "-R", &region])
+        .arg(&file)
+        .status()
+        .ok()?;
+    let bmp = std::fs::read(&file).ok().filter(|_| made.success())?;
+    let start = u32::from_le_bytes(bmp.get(10..14)?.try_into().ok()?) as usize;
+    bmp.get(start..start + 3).map(|p| [p[0], p[1], p[2]])
 }
 
 // ---------------------------------------------------------------- watching the person

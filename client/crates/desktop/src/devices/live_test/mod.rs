@@ -14,8 +14,8 @@ mod os;
 use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use agenthub_core::{
     Capability, Client, ClientConfig, DeviceHost, DeviceInfo, Event, FrameSink, Platform, PushRegistration, SessionEvent, SessionInfo, SessionKind,
@@ -48,6 +48,11 @@ const COLOR_TOLERANCE: u8 = 48;
 const MARK: (f32, f32, f32, f32) = (120., 520., 260., 90.);
 /// Where the indicator's middle is, below the display's top edge.
 const INDICATOR_MIDDLE: f32 = 60.;
+/// Half the question window (`hosting::windows`), and the Refuse button's middle from its bottom right corner.
+const QUESTION_HALF: (f32, f32) = (260., 200.);
+const REFUSE_FROM_CORNER: (f32, f32) = (50., 34.);
+/// A point of the test window right of and below the question.
+const CONTROL_FROM_MIDDLE: (f32, f32) = (420., 320.);
 const THIS_ID: &str = "overlay-live-test";
 /// Nothing listens there, so the client stays offline.
 const CLOSED_PORT: &str = "http://127.0.0.1:9/";
@@ -147,7 +152,11 @@ struct Places {
     mark: Bounds<Pixels>,
     question_middle: Point<Pixels>,
     question_title: Point<Pixels>,
+    /// The question's Refuse button, the last at the bottom right.
+    refuse: Point<Pixels>,
     indicator_middle: Point<Pixels>,
+    /// On the test window, away from every overlay window: shows when the capture has the test window in it.
+    control: Point<Pixels>,
 }
 
 impl Places {
@@ -160,7 +169,9 @@ impl Places {
             mark,
             question_middle: middle,
             question_title: point(middle.x, middle.y - px(165.)),
+            refuse: point(middle.x + px(QUESTION_HALF.0 - REFUSE_FROM_CORNER.0), middle.y + px(QUESTION_HALF.1 - REFUSE_FROM_CORNER.1)),
             indicator_middle: point(middle.x, display.origin.y + px(INDICATOR_MIDDLE)),
+            control: middle + point(px(CONTROL_FROM_MIDDLE.0), px(CONTROL_FROM_MIDDLE.1)),
         }
     }
 
@@ -232,9 +243,10 @@ impl Desk {
 
     async fn indicator_and_question(&self, cx: &mut AsyncApp) -> Vec<Check> {
         let question = Question::Act { device_sees: vec!["Press \u{201c}Send\u{201d}".into()], agent_says: None, steps_ran: false };
+        let answer = RecordedAnswer::default();
         self.overlay.update(cx, |overlay, cx| {
             overlay.set_sessions(vec![SessionInfo { id: 1, from: "Overlay live test".into(), kind: SessionKind::Control }], cx);
-            overlay.ask(&question, Box::new(Unanswered), cx);
+            overlay.ask(&question, Box::new(answer.clone()), cx);
         });
         self.bring_target_to_front(cx).await;
         let places = &self.places;
@@ -258,6 +270,20 @@ impl Desk {
         checks.push(self.keyboard_stays(cx, "clicking the question and the indicator leaves the keyboard with the window in front"));
         let points = [places.question_middle, places.indicator_middle];
         checks.push(self.not_captured(cx, "the question and the indicator are not in the captured picture", &points).await);
+        let keys = self.target_state(cx, |target| target.keys.len());
+        // The key right behind the click, as a person types on at once.
+        os::click(places.refuse, self.scale);
+        os::press_key();
+        cx.background_executor().timer(SETTLE).await;
+        let given = answer.given();
+        checks.push(Check::new("a click on Refuse answers the question", given == Some(false), || format!("the question got {given:?}")));
+        let typed = self.target_state(cx, |target| target.keys[keys..].to_vec());
+        checks.push(Check::new(
+            "a key typed right after the click on Refuse reaches the window in front",
+            typed.iter().any(|key| key == os::PRESSED_KEY),
+            || format!("the test window got the keys {typed:?}"),
+        ));
+        checks.push(self.keyboard_stays(cx, "a click on Refuse leaves the keyboard with the window in front"));
         checks
     }
 
@@ -277,6 +303,8 @@ impl Desk {
         cx.update(|cx| assistant::bar::toggle(&self.devices, cx));
         cx.background_executor().timer(SETTLE).await;
         checks.push(Check::new("the assistant bar opens when nobody controls this computer", self.bar_open(cx), || "it stayed closed".into()));
+        let bar_keyboard = self.bar_has_keyboard(cx);
+        checks.push(Check::new("the assistant bar takes the keyboard when it opens", bar_keyboard, || "another window kept it".into()));
         self.set_hosting(controlled, cx);
         cx.background_executor().timer(SETTLE).await;
         checks.push(Check::new("the assistant bar closes when another device starts controlling this computer", !self.bar_open(cx), || {
@@ -291,6 +319,11 @@ impl Desk {
 
     fn bar_open(&self, cx: &mut AsyncApp) -> bool {
         cx.update(|cx| self.devices.read(cx).assistant.read(cx).bar().is_some())
+    }
+
+    fn bar_has_keyboard(&self, cx: &mut AsyncApp) -> bool {
+        let bar = cx.update(|cx| self.devices.read(cx).assistant.read(cx).bar());
+        bar.and_then(|bar| bar.update(cx, |_, window, _| window.is_window_active()).ok()).unwrap_or(false)
     }
 
     async fn bring_target_to_front(&self, cx: &mut AsyncApp) {
@@ -341,7 +374,7 @@ impl Desk {
     }
 
     async fn not_captured(&self, cx: &mut AsyncApp, name: &'static str, points: &[Point<Pixels>]) -> Check {
-        let colors = self.captured_colors(cx, points).await;
+        let colors = self.captured_colors(cx, &[&[self.places.control], points].concat()).await;
         let outcome = colors.and_then(|colors| match colors.iter().all(|&color| near(color, TARGET_COLOR)) {
             true => Ok(()),
             false => Err(format!("the capture shows {colors:06x?} where the test window is {TARGET_COLOR:06x}")),
@@ -361,17 +394,14 @@ impl Desk {
                 )
             })
             .collect();
-        let (sender, received) = async_channel::bounded(1);
+        let (sender, received) = async_channel::unbounded();
         let sink = FrameSink::from_fn(move |frame| {
             let _ = sender.try_send(shares.iter().map(|&(x, y)| pixel(frame, x, y)).collect::<Vec<u32>>());
         });
         self.host.start_capture(sink).map_err(|e| format!("the capture did not start: {e}"))?;
-        let colors = received.recv().with_timeout(CAPTURE_WAIT, cx.background_executor()).await;
+        let colors = first_picture_with_target(&received, cx).await;
         self.host.stop_capture();
-        match colors {
-            Ok(Ok(colors)) => Ok(colors),
-            Ok(Err(_)) | Err(_) => Err(format!("no picture within {CAPTURE_WAIT:?}")),
-        }
+        colors
     }
 }
 
@@ -383,11 +413,39 @@ enum Expected {
     Overlay,
 }
 
-/// A question nobody answers here.
-struct Unanswered;
+/// The answer a click gave the question.
+#[derive(Clone, Default)]
+struct RecordedAnswer(Arc<Mutex<Option<bool>>>);
 
-impl Answer for Unanswered {
-    fn give(self: Box<Self>, _: bool) {}
+impl RecordedAnswer {
+    fn given(&self) -> Option<bool> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Answer for RecordedAnswer {
+    fn give(self: Box<Self>, allowed: bool) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(allowed);
+    }
+}
+
+/// The colours at the asked points of the first picture whose first point (the control point) shows the test window:
+/// the first pictures of a capture may still show the screen from before it.
+async fn first_picture_with_target(pictures: &async_channel::Receiver<Vec<u32>>, cx: &mut AsyncApp) -> Result<Vec<u32>, String> {
+    let deadline = Instant::now() + CAPTURE_WAIT;
+    let mut control = None;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match pictures.recv().with_timeout(left, cx.background_executor()).await {
+            Ok(Ok(colors)) if near(colors[0], TARGET_COLOR) => return Ok(colors[1..].to_vec()),
+            Ok(Ok(colors)) => control = Some(colors[0]),
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
+    Err(match control {
+        Some(color) => format!("in {CAPTURE_WAIT:?} no picture showed the test window: {color:06x} where it is"),
+        None => format!("no picture within {CAPTURE_WAIT:?}"),
+    })
 }
 
 /// The overlay's windows and state, with this computer's host and the devices state that opens the assistant bar.
