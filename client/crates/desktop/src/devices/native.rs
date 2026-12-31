@@ -83,14 +83,28 @@ mod imp {
 
     use gpui::Window;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, LWA_ALPHA, SW_HIDE, SW_SHOWNOACTIVATE, SetForegroundWindow,
-        SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+        GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, LWA_ALPHA, MA_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, SetForegroundWindow,
+        SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_MOUSEACTIVATE,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
     };
 
     use super::Clicks;
+
+    /// Names this module's subclass of an overlay window.
+    const NO_ACTIVATION_SUBCLASS: usize = 1;
+
+    /// Answers `WM_MOUSEACTIVATE` before gpui does: gpui activates every window it is asked about, which would give an
+    /// overlay window the keyboard when it is clicked, despite `WS_EX_NOACTIVATE`. The click itself still arrives.
+    unsafe extern "system" fn refuse_mouse_activation(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
+        if message == WM_MOUSEACTIVATE {
+            return MA_NOACTIVATE as LRESULT;
+        }
+        // SAFETY: hands every other message on to the window's own procedure, as a subclass must.
+        unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+    }
 
     thread_local! {
         /// The window that had the keyboard before the assistant bar took it.
@@ -116,6 +130,9 @@ mod imp {
             }
             let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | extra as isize);
+            if SetWindowSubclass(hwnd, Some(refuse_mouse_activation), NO_ACTIVATION_SUBCLASS, 0) == 0 {
+                log::warn!("a click on an overlay window may give it the keyboard");
+            }
             if clicks == Clicks::PassThrough {
                 SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
             }

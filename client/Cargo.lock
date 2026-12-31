@@ -94,6 +94,7 @@ dependencies = [
  "async-channel",
  "block2 0.6.2",
  "dirs 6.0.0",
+ "embed-resource",
  "global-hotkey",
  "gpui",
  "gpui-component",
