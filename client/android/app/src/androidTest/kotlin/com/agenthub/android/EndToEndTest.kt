@@ -56,10 +56,18 @@ class EndToEndTest {
     private val server = arguments.getString("server") ?: error("Pass -e server <address of the stand-in>")
     private val packageName = instrumentation.targetContext.packageName
 
-    /** A failed test leaves a picture of the screen as it was then. */
+    /**
+     * A failed test leaves a picture of the screen as it was then, and what every thread of the app (whose process
+     * this test shares) was doing, for an agent's call that never answered.
+     */
     @get:Rule
     val screenOnFailure = object : TestWatcher() {
-        override fun failed(e: Throwable, description: Description) = screenshot("failed-${description.methodName}")
+        override fun failed(e: Throwable, description: Description) {
+            screenshot("failed-${description.methodName}")
+            record("threads-${description.methodName}.txt", Thread.getAllStackTraces().entries.joinToString("\n\n") { (thread, stack) ->
+                "${thread.name} (${thread.state})\n" + stack.joinToString("\n") { "    at $it" }
+            })
+        }
     }
 
     @Test
@@ -255,19 +263,25 @@ class EndToEndTest {
             Intent(instrumentation.context, ScreenCaptureRequestActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
         )
         val dialog = find(By.pkg("com.android.systemui").clickable(true), timeoutMs = 10_000)
-        SystemClock.sleep(1000)
-        val parts = device.findObjects(By.pkg("com.android.systemui"))
-        record("systemui-dialog.txt", parts.joinToString("\n") { "${it.className} id=${it.resourceName} text=${it.text} clickable=${it.isClickable}" })
-        screenshot("17-recording-consent")
-        val positive = parts.firstOrNull { it.resourceName == "android:id/button1" } ?: dialog
-        val label = positive.text ?: positive.contentDescription
-        val element = elementLabelled(look(phone), label) ?: throw AssertionError("The agent does not see \"$label\"")
-        val tapped = act(phone, JSONObject().put("type", "click").put("element", element).put("button", "left").put("count", 1))
-        assertTrue(
-            "an agent's tap on System UI's \"$label\" is refused as a permission dialog: $tapped",
-            tapped.optString("error").contains("cannot answer Android's permission dialogs"),
-        )
-        device.pressBack()
+        try {
+            SystemClock.sleep(1000)
+            val parts = device.findObjects(By.pkg("com.android.systemui"))
+            record("systemui-dialog.txt", parts.joinToString("\n") { "${it.className} id=${it.resourceName} text=${it.text} clickable=${it.isClickable}" })
+            screenshot("17-recording-consent")
+            val positive = parts.firstOrNull { it.resourceName == "android:id/button1" } ?: dialog
+            val label = positive.text ?: positive.contentDescription
+            val element = elementLabelled(look(phone), label) ?: throw AssertionError("The agent does not see \"$label\"")
+            val tapped = act(phone, JSONObject().put("type", "click").put("element", element).put("button", "left").put("count", 1))
+            assertTrue(
+                "an agent's tap on System UI's \"$label\" is refused as a permission dialog: $tapped",
+                tapped.optString("error").contains("cannot answer Android's permission dialogs"),
+            )
+        } finally {
+            // The dialog would otherwise stay over every later test.
+            val cancel = device.findObject(By.pkg("com.android.systemui").res("android:id/button2"))
+            if (cancel != null) cancel.click() else device.pressBack()
+            device.wait(Until.gone(By.pkg("com.android.systemui").res("android:id/button1")), 5_000)
+        }
 
         post("/standin/notify", JSONObject().put("title", "Shade check").put("body", "A notification to tap"))
         SystemClock.sleep(2000)
