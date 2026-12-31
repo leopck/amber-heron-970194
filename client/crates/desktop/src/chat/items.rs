@@ -15,7 +15,7 @@ use super::row::Row;
 pub enum Item {
     Row(Arc<Row>),
     /// A turn that is not loaded, drawn as an empty block of its estimated height.
-    Placeholder { turn: usize },
+    Placeholder,
 }
 
 #[derive(Clone, Debug)]
@@ -112,7 +112,7 @@ pub struct Items {
 impl Items {
     /// Every turn as a placeholder.
     pub fn reset(&mut self, turns: Vec<(SharedString, f32)>) {
-        self.items = (0..turns.len()).map(|turn| Item::Placeholder { turn }).collect();
+        self.items = vec![Item::Placeholder; turns.len()];
         self.counts = Fenwick::from_values(turns.iter().map(|_| 1i64));
         self.heights = Fenwick::from_values(turns.iter().map(|(_, h)| *h as f64));
         self.turns = turns.into_iter().map(|(id, estimate)| TurnEntry { id, estimate, loaded: false }).collect();
@@ -133,7 +133,7 @@ impl Items {
     pub fn row(&self, ix: usize) -> Option<&Arc<Row>> {
         match self.items.get(ix)? {
             Item::Row(row) => Some(row),
-            Item::Placeholder { .. } => None,
+            Item::Placeholder => None,
         }
     }
 
@@ -175,15 +175,15 @@ impl Items {
 
     /// Puts `rows` in place of whatever `turn` showed.
     pub fn load(&mut self, turn: usize, rows: Vec<Arc<Row>>) -> Splice {
-        let new: Vec<Item> = if rows.is_empty() { vec![Item::Placeholder { turn }] } else { rows.into_iter().map(Item::Row).collect() };
-        self.turns[turn].loaded = !matches!(new[0], Item::Placeholder { .. });
+        let new: Vec<Item> = if rows.is_empty() { vec![Item::Placeholder] } else { rows.into_iter().map(Item::Row).collect() };
+        self.turns[turn].loaded = !matches!(new[0], Item::Placeholder);
         self.replace(turn, new)
     }
 
     /// Drops `turn`'s rows, leaving a placeholder.
     pub fn unload(&mut self, turn: usize) -> Splice {
         self.turns[turn].loaded = false;
-        self.replace(turn, vec![Item::Placeholder { turn }])
+        self.replace(turn, vec![Item::Placeholder])
     }
 
     fn replace(&mut self, turn: usize, new: Vec<Item>) -> Splice {
@@ -194,12 +194,27 @@ impl Items {
         Splice { range, new_len }
     }
 
+    /// Older turns before the first one, as placeholders. Rare (history arriving from the server), so the trees are
+    /// rebuilt.
+    pub fn prepend(&mut self, turns: Vec<(SharedString, f32)>) -> Splice {
+        let added = turns.len();
+        let counts: Vec<i64> = std::iter::repeat_n(1, added)
+            .chain((0..self.turns.len()).map(|t| self.items_of(t).len() as i64))
+            .collect();
+        let entries: Vec<TurnEntry> = turns.into_iter().map(|(id, estimate)| TurnEntry { id, estimate, loaded: false }).collect();
+        self.turns.splice(0..0, entries);
+        self.counts = Fenwick::from_values(counts);
+        self.heights = Fenwick::from_values(self.turns.iter().map(|t| t.estimate as f64));
+        self.items.splice(0..0, std::iter::repeat_n(Item::Placeholder, added));
+        Splice { range: 0..0, new_len: added }
+    }
+
     /// A turn after the last one, as a placeholder until it is loaded.
     pub fn push(&mut self, id: SharedString, estimate: f32) -> (usize, Splice) {
         let turn = self.turns.len();
         let at = self.items.len();
         self.turns.push(TurnEntry { id, estimate, loaded: false });
-        self.items.push(Item::Placeholder { turn });
+        self.items.push(Item::Placeholder);
         self.counts.push(1);
         self.heights.push(estimate as f64);
         (turn, Splice { range: at..at, new_len: 1 })
@@ -266,7 +281,7 @@ mod tests {
         assert_eq!(items.items_of(2), 2..6);
         assert_eq!(items.turn_of_item(5), 2);
         assert_eq!(items.turn_of_item(6), 3);
-        assert!(matches!(items.item(6), Some(Item::Placeholder { turn: 3 })));
+        assert!(matches!(items.item(6), Some(Item::Placeholder)));
     }
 
     #[test]
@@ -288,6 +303,17 @@ mod tests {
         assert_eq!(items.turn_at(99.), 0);
         assert_eq!(items.turn_at(399.), 1);
         assert_eq!(items.turn_at(10_000.), 3);
+    }
+
+    #[test]
+    fn older_turns_go_before_the_first_and_keep_loaded_rows() {
+        let mut items = items(2);
+        items.load(1, rows(3));
+        let splice = items.prepend(vec![("old".into(), 40.)]);
+        assert_eq!(splice, Splice { range: 0..0, new_len: 1 });
+        assert_eq!(items.turn_by_id("old"), Some(0));
+        assert_eq!(items.items_of(2), 2..5);
+        assert_eq!(items.estimated_top(1), 40.);
     }
 
     #[test]

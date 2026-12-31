@@ -143,6 +143,10 @@ final class Hub {
             if case .needsAccessLogin(let url) = state { accessLogin = URL(string: url) }
         case .conversation(let id, let page):
             conversation(id)?.applyNewest(page)
+        case .indexGrew:
+            // The chat list pages through history with `earlierTurns` as the person scrolls up, so a longer index
+            // changes nothing on screen.
+            break
         case .turn(let conversationID, let turn, let change):
             conversation(conversationID)?.apply(turn, change: change)
         case .notification(let notification):

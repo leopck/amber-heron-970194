@@ -5,7 +5,6 @@ import com.agenthub.core.MdBlock
 import com.agenthub.core.MdInline
 import com.agenthub.core.MdListItem
 import com.agenthub.core.MdTokenKind
-import com.agenthub.kit.Utf8Offsets
 import com.agenthub.kit.model.Align
 import com.agenthub.kit.model.Block
 import com.agenthub.kit.model.Inline
@@ -15,20 +14,17 @@ import com.agenthub.kit.model.TextStyle
 import com.agenthub.kit.model.Token
 import com.agenthub.kit.model.TokenKind
 
-/** The core's Markdown rows as kit blocks, with byte offsets turned into Kotlin string offsets once, here. */
+/** The core's Markdown rows as kit blocks; spans and tokens use the core's UTF-16 offsets, as Kotlin strings do. */
 internal object Markdown {
     fun toKit(block: MdBlock): Block = when (block) {
         is MdBlock.Paragraph -> Block.Paragraph(inline(block.text))
         is MdBlock.Heading -> Block.Heading(block.level.toInt(), inline(block.text))
-        is MdBlock.Code -> {
-            val offsets = Utf8Offsets(block.text)
-            Block.Code(
-                block.lang, block.text,
-                block.tokens.map { Token(offsets.toUtf16(it.start.toInt()), offsets.toUtf16(it.end.toInt()), tokenKind(it.kind)) },
-                block.firstLine.toInt(),
-            )
-        }
-        is MdBlock.List -> Block.Bullets(block.start?.toLong(), block.items.map(::item))
+        is MdBlock.Code -> Block.Code(
+            block.lang, block.text,
+            block.tokens.map { Token(it.startUtf16.toInt(), it.endUtf16.toInt(), tokenKind(it.kind)) },
+            block.firstLine.toInt(),
+        )
+        is MdBlock.ListBlock -> Block.Bullets(block.start?.toLong(), block.items.map(::item))
         is MdBlock.Quote -> Block.Quote(block.blocks.map(::toKit))
         is MdBlock.Table -> Block.Table(block.align.map(::align), block.header?.map(::inline), block.rows.map { row -> row.map(::inline) })
         is MdBlock.Image -> Block.Image(block.url, block.alt, block.title)
@@ -39,7 +35,6 @@ internal object Markdown {
     private fun item(item: MdListItem) = ListItem(item.task, item.blocks.map(::toKit))
 
     private fun inline(inline: MdInline): Inline {
-        val offsets = Utf8Offsets(inline.text)
         val spans = inline.spans.map { span ->
             var bits = 0
             if (span.bold) bits = bits or TextStyle.Bold.bits
@@ -47,7 +42,7 @@ internal object Markdown {
             if (span.strike) bits = bits or TextStyle.Strike.bits
             if (span.code) bits = bits or TextStyle.Code.bits
             if (span.link != null) bits = bits or TextStyle.Link.bits
-            Span(offsets.toUtf16(span.start.toInt()), offsets.toUtf16(span.end.toInt()), TextStyle(bits), span.link?.toInt())
+            Span(span.startUtf16.toInt(), span.endUtf16.toInt(), TextStyle(bits), span.link?.toInt())
         }
         return Inline(inline.text, spans, inline.links)
     }

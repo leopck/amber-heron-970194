@@ -1,15 +1,20 @@
-//! The scrolling conversation: a virtual list of rows with selection across rows, follow-the-end while streaming, and
-//! a stable position when older turns are put in front.
+//! The scrolling conversation: a virtual list of the rows of loaded turns and placeholders for the others, with
+//! selection across rows, follow-the-end while streaming, and a scrollbar over the whole conversation.
+//!
+//! Positions are anchored to list items, so loading or dropping turns away from the visible ones never moves what
+//! the reader sees.
 
-use std::{ops::Range, sync::Arc};
+use std::sync::Arc;
 
 use gpui::{
     App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, FollowMode, InteractiveElement,
-    IntoElement, KeyBinding, ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, SharedString, Styled, Window, actions, canvas, div, list, px,
+    IntoElement, KeyBinding, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, Render, SharedString, Styled, Window, actions, canvas, div, list, px,
 };
 
 use super::{
+    items::{Item, Items, Splice},
+    prepare::estimate_row,
     render,
     row::Row,
     selection::{HitMap, SelectableRows, Selection, TextPoint},
@@ -18,14 +23,13 @@ use crate::images::ImageStore;
 
 actions!(chat, [CopySelection, ClearSelection]);
 
-/// Rows drawn beyond the visible area, so a slow scroll never shows rows appearing.
+/// Rows laid out beyond the visible area. Small, because a jump lays out the whole visible area plus this.
 const OVERDRAW: Pixels = px(150.);
-/// Ask for older turns when fewer rows than this are above the visible ones.
-const EARLIER_THRESHOLD_ROWS: usize = 40;
 /// How far one autoscroll step moves while a selection is dragged past the edge.
 const DRAG_SCROLL_STEP: Pixels = px(24.);
-
 const COPY_KEY: &str = if cfg!(target_os = "macos") { "cmd-c" } else { "ctrl-c" };
+const SCROLLBAR_WIDTH: f32 = 10.0;
+const THUMB_MIN: f32 = 28.0;
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -34,31 +38,32 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
-/// What the reader asked for in the conversation; the owner of the turns acts on it.
+/// What the reader did in the conversation; the owner of the turns acts on it.
 #[derive(Clone, Debug)]
 pub enum ChatEvent {
     ToggleFold { turn: SharedString, group: SharedString },
     Answer { turn: SharedString, response: SharedString, text: SharedString },
-    NeedEarlier,
     OpenLink(SharedString),
+    /// Turns `first..=last` are visible: load what is near them, drop what is far.
+    Viewport { first: usize, last: usize },
 }
 
-struct TurnSpan {
-    id: SharedString,
-    len: usize,
+#[derive(Clone, Copy, PartialEq)]
+enum Drag {
+    None,
+    Selecting,
+    Scrollbar,
 }
 
 pub struct ChatView {
-    rows: Vec<Arc<Row>>,
-    turns: Vec<TurnSpan>,
+    items: Items,
     list: ListState,
     selection: Selection,
-    dragging: bool,
+    drag: Drag,
     hits: HitMap,
     images: Entity<ImageStore>,
     focus: FocusHandle,
-    has_earlier: bool,
-    earlier_requested: bool,
+    reported: Option<(usize, usize)>,
 }
 
 impl EventEmitter<ChatEvent> for ChatView {}
@@ -69,44 +74,38 @@ impl Focusable for ChatView {
     }
 }
 
-struct Rows<'a>(&'a [Arc<Row>]);
+struct Rows<'a>(&'a Items);
 
 impl SelectableRows for Rows<'_> {
     fn row_text(&self, row: usize) -> Option<&str> {
-        self.0.get(row)?.copy_text()
+        self.0.row(row)?.copy_text()
     }
     fn joiner_before(&self, row: usize) -> &'static str {
-        self.0.get(row).map_or("\n\n", |r| r.joiner_before())
+        self.0.row(row).map_or("\n\n", |r| r.joiner_before())
     }
 }
 
 impl ChatView {
     pub fn new(images: Entity<ImageStore>, cx: &mut Context<Self>) -> Self {
-        let list = ListState::new(0, ListAlignment::Top, OVERDRAW);
-        list.set_follow_mode(FollowMode::Tail);
-        let this = cx.entity().downgrade();
-        list.set_scroll_handler(move |event, _, cx| {
-            if event.visible_range.start < EARLIER_THRESHOLD_ROWS {
-                this.update(cx, |this, cx| this.ask_for_earlier(cx)).ok();
-            }
-        });
         cx.observe(&images, |_, _, cx| cx.notify()).detach();
         Self {
-            rows: Vec::new(),
-            turns: Vec::new(),
-            list,
+            items: Items::default(),
+            list: ListState::new(0, ListAlignment::Top, OVERDRAW),
             selection: Selection::default(),
-            dragging: false,
+            drag: Drag::None,
             hits: HitMap::default(),
             images,
             focus: cx.focus_handle(),
-            has_earlier: false,
-            earlier_requested: false,
+            reported: None,
         }
     }
 
-    pub fn row_count(&self) -> usize {
-        self.rows.len()
+    pub fn item_count(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn turn_count(&self) -> usize {
+        self.items.turn_count()
     }
 
     pub fn list_state(&self) -> &ListState {
@@ -117,79 +116,128 @@ impl ChatView {
         &self.images
     }
 
-    /// Shows a different conversation, scrolled to its end.
-    pub fn replace(&mut self, turns: Vec<(SharedString, Vec<Arc<Row>>)>, has_earlier: bool, cx: &mut Context<Self>) {
-        self.rows.clear();
-        self.turns.clear();
-        for (id, rows) in turns {
-            self.turns.push(TurnSpan { id, len: rows.len() });
-            self.rows.extend(rows);
-        }
-        self.list.reset(self.rows.len());
+    pub fn turn_by_id(&self, id: &str) -> Option<usize> {
+        self.items.turn_by_id(id)
+    }
+
+    pub fn turn_id(&self, turn: usize) -> Option<SharedString> {
+        self.items.turn(turn).map(|t| t.id.clone())
+    }
+
+    pub fn is_loaded(&self, turn: usize) -> bool {
+        self.items.turn(turn).is_some_and(|t| t.loaded)
+    }
+
+    pub fn loaded_turns(&self) -> Vec<usize> {
+        self.items.loaded_turns().collect()
+    }
+
+    /// Shows a conversation of these turns (oldest first, with estimated heights), none loaded, at its end.
+    pub fn reset(&mut self, turns: Vec<(SharedString, f32)>, cx: &mut Context<Self>) {
+        self.items.reset(turns);
+        self.list.reset(self.items.len());
         self.list.set_follow_mode(FollowMode::Tail);
         self.selection.clear();
-        self.has_earlier = has_earlier;
-        self.earlier_requested = false;
+        self.reported = None;
         cx.notify();
     }
 
-    /// Puts older turns in front without moving what the reader sees.
-    pub fn prepend(&mut self, turns: Vec<(SharedString, Vec<Arc<Row>>)>, has_earlier: bool, cx: &mut Context<Self>) {
-        let mut rows = Vec::new();
-        let mut spans = Vec::with_capacity(turns.len());
-        for (id, turn_rows) in turns {
-            spans.push(TurnSpan { id, len: turn_rows.len() });
-            rows.extend(turn_rows);
-        }
-        let count = rows.len();
-        self.rows.splice(0..0, rows);
-        self.turns.splice(0..0, spans);
-        self.list.splice(0..0, count);
-        self.selection.rows_inserted(0, count);
-        self.has_earlier = has_earlier;
-        self.earlier_requested = false;
-        cx.notify();
-    }
-
-    /// Replaces a turn's rows, or adds the turn at the end. Only rows that differ are measured again.
-    pub fn set_turn(&mut self, id: SharedString, rows: Vec<Arc<Row>>, cx: &mut Context<Self>) {
-        let Some((index, start)) = self.turn_start(&id) else {
-            let start = self.rows.len();
-            self.turns.push(TurnSpan { id, len: rows.len() });
-            self.list.splice(start..start, rows.len());
-            self.rows.extend(rows);
-            cx.notify();
+    /// Older turns before the first, not loaded yet. What the reader sees stays where it is.
+    pub fn prepend_turns(&mut self, turns: Vec<(SharedString, f32)>, cx: &mut Context<Self>) {
+        if turns.is_empty() {
             return;
-        };
-        let old = &self.rows[start..start + self.turns[index].len];
-        let Some(changed) = changed_span(old, &rows) else { return };
-        let old_range = start + changed.start..start + old.len() - changed.end_unchanged;
-        let new_rows = rows[changed.start..rows.len() - changed.end_unchanged].to_vec();
-        let new_len = new_rows.len();
-        self.list.splice(old_range.clone(), new_len);
-        self.rows.splice(old_range.clone(), new_rows);
-        self.turns[index].len = rows.len();
-        if new_len != old_range.len() {
-            self.selection.clear();
         }
+        let splice = self.items.prepend(turns);
+        self.apply(splice);
+        self.reported = None;
         cx.notify();
     }
 
-    /// The turn's index and its first row. Searched from the end, where streaming turns are.
-    fn turn_start(&self, id: &str) -> Option<(usize, usize)> {
-        let index = self.turns.iter().rposition(|t| t.id.as_ref() == id)?;
-        Some((index, self.turns[..index].iter().map(|t| t.len).sum()))
+    /// A new turn at the end, not loaded yet.
+    pub fn push_turn(&mut self, id: SharedString, estimate: f32, cx: &mut Context<Self>) -> usize {
+        let (turn, splice) = self.items.push(id, estimate);
+        self.apply(splice);
+        cx.notify();
+        turn
     }
 
-    fn ask_for_earlier(&mut self, cx: &mut Context<Self>) {
-        if self.has_earlier && !self.earlier_requested {
-            self.earlier_requested = true;
-            cx.emit(ChatEvent::NeedEarlier);
+    /// Shows `rows` for `turn`. A turn already shown has only its changed rows replaced.
+    pub fn load_turn(&mut self, turn: usize, rows: Vec<Arc<Row>>, cx: &mut Context<Self>) {
+        if turn >= self.items.turn_count() {
+            return;
+        }
+        self.items.set_estimate(turn, super::prepare::estimate_rows(&rows));
+        let anchor = self.list.logical_scroll_top();
+        let before = self.items.items_of(turn);
+        let old: Vec<Arc<Row>> = before.clone().filter_map(|ix| self.items.row(ix).cloned()).collect();
+        let was_loaded = self.items.turn(turn).is_some_and(|t| t.loaded);
+        let new_rows = rows.clone();
+        let splice = self.items.load(turn, rows);
+        let splice = if was_loaded { narrow(&old, &new_rows, splice) } else { splice };
+        let Some(splice) = splice else { return };
+        self.apply(splice.clone());
+        self.keep_anchor(anchor, &splice, &new_rows, before.start);
+        cx.notify();
+    }
+
+    /// Drops `turn`'s rows; it shows as a placeholder again.
+    pub fn unload_turn(&mut self, turn: usize, cx: &mut Context<Self>) {
+        if !self.is_loaded(turn) {
+            return;
+        }
+        let splice = self.items.unload(turn);
+        self.apply(splice);
+        cx.notify();
+    }
+
+    fn apply(&mut self, splice: Splice) {
+        self.list.splice(splice.range.clone(), splice.new_len);
+        self.selection.rows_spliced(splice.range, splice.new_len);
+    }
+
+    /// gpui moves an anchor inside replaced items to their start. Put it back on the same row, or, for a turn that
+    /// was a placeholder, on the row at the same distance into the turn.
+    fn keep_anchor(&self, anchor: ListOffset, splice: &Splice, rows: &[Arc<Row>], turn_start: usize) {
+        if !splice.range.contains(&anchor.item_ix) || self.list.is_following_tail() {
+            return;
+        }
+        let target = if splice.range.start == turn_start && splice.range.len() == 1 && splice.new_len >= 1 {
+            let mut offset = anchor.offset_in_item.as_f32();
+            let mut ix = 0;
+            while ix + 1 < rows.len() && offset > estimate_row(&rows[ix]) {
+                offset -= estimate_row(&rows[ix]);
+                ix += 1;
+            }
+            ListOffset { item_ix: turn_start + ix, offset_in_item: px(offset) }
+        } else {
+            let last = splice.range.start + splice.new_len.saturating_sub(1);
+            ListOffset { item_ix: anchor.item_ix.min(last), offset_in_item: anchor.offset_in_item }
+        };
+        self.list.scroll_to(target);
+    }
+
+    /// The first and last turn in view, by item and estimated height.
+    fn visible_turns(&self) -> (usize, usize) {
+        let top = self.list.logical_scroll_top();
+        let first = self.items.turn_of_item(top.item_ix.min(self.items.len().saturating_sub(1)));
+        let height = self.list.viewport_bounds().size.height.as_f32();
+        let last = self.items.turn_at(self.items.estimated_top(first) + top.offset_in_item.as_f32() + height);
+        (first, last.max(first))
+    }
+
+    fn report_viewport(&mut self, cx: &mut Context<Self>) {
+        if self.items.turn_count() == 0 {
+            return;
+        }
+        let visible = self.visible_turns();
+        if self.reported != Some(visible) {
+            self.reported = Some(visible);
+            cx.emit(ChatEvent::Viewport { first: visible.0, last: visible.1 });
         }
     }
 
     pub fn selected_text(&self) -> String {
-        self.selection.text(&Rows(&self.rows))
+        self.selection.text(&Rows(&self.items))
     }
 
     fn copy(&mut self, _: &CopySelection, _: &mut Window, cx: &mut Context<Self>) {
@@ -206,36 +254,44 @@ impl ChatView {
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
-        match self.hits.point_at(event.position) {
-            Some(at) => {
-                self.selection.start(at);
-                self.dragging = true;
-            }
-            None => self.selection.clear(),
+        if self.on_scrollbar(event.position) {
+            self.drag = Drag::Scrollbar;
+            self.scroll_to_scrollbar(event.position);
+        } else if let Some(at) = self.hits.point_at(event.position) {
+            self.selection.start(at);
+            self.drag = Drag::Selecting;
+        } else {
+            self.selection.clear();
         }
         cx.notify();
     }
 
     fn mouse_dragged(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        let viewport = self.list.viewport_bounds();
-        if position.y < viewport.top() {
-            self.list.scroll_by(-DRAG_SCROLL_STEP);
-        } else if position.y > viewport.bottom() {
-            self.list.scroll_by(DRAG_SCROLL_STEP);
-        }
-        if let Some(at) = self.hits.point_at(position) {
-            self.selection.extend_to(at);
+        match self.drag {
+            Drag::None => return,
+            Drag::Scrollbar => self.scroll_to_scrollbar(position),
+            Drag::Selecting => {
+                let viewport = self.list.viewport_bounds();
+                if position.y < viewport.top() {
+                    self.list.scroll_by(-DRAG_SCROLL_STEP);
+                } else if position.y > viewport.bottom() {
+                    self.list.scroll_by(DRAG_SCROLL_STEP);
+                }
+                if let Some(at) = self.hits.point_at(position) {
+                    self.selection.extend_to(at);
+                }
+            }
         }
         cx.notify();
     }
 
     fn mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
-        self.dragging = false;
-        if !self.selection.is_empty() {
+        let drag = std::mem::replace(&mut self.drag, Drag::None);
+        if drag != Drag::Selecting || !self.selection.is_empty() {
             return;
         }
         let Some(TextPoint { row, offset }) = self.hits.point_at(event.position) else { return };
-        let link = self.rows.get(row).and_then(|r| r.selectable_text()).and_then(|t| t.link_at(offset)).cloned();
+        let link = self.items.row(row).and_then(|r| r.selectable_text()).and_then(|t| t.link_at(offset)).cloned();
         if let Some(url) = link {
             cx.emit(ChatEvent::OpenLink(url));
         }
@@ -245,28 +301,89 @@ impl ChatView {
         cx.emit(event);
     }
 
-    fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let Some(row) = self.rows.get(ix).cloned() else { return div().into_any_element() };
-        let continues = self.rows.get(ix + 1).is_some_and(|next| render::continues_code(&row, next));
+    fn scrollbar(&self) -> Option<Scrollbar> {
+        let viewport = self.list.viewport_bounds();
+        let height = viewport.size.height.as_f32();
+        let total = self.items.estimated_total();
+        if total <= height || self.items.turn_count() == 0 {
+            return None;
+        }
+        let top = self.list.logical_scroll_top();
+        let first = self.items.turn_of_item(top.item_ix.min(self.items.len().saturating_sub(1)));
+        let turn_items = self.items.items_of(first);
+        let within = (top.item_ix.saturating_sub(turn_items.start)) as f32 / turn_items.len().max(1) as f32;
+        let position = if self.list.is_following_tail() {
+            total - height
+        } else {
+            self.items.estimated_top(first) + within * self.items.turn(first).map_or(0., |t| t.estimate)
+        };
+        let thumb = (height * height / total).max(THUMB_MIN);
+        let fraction = (position / (total - height)).clamp(0., 1.);
+        Some(Scrollbar { track: viewport, thumb_top: viewport.top().as_f32() + fraction * (height - thumb), thumb })
+    }
+
+    fn on_scrollbar(&self, position: Point<Pixels>) -> bool {
+        let viewport = self.list.viewport_bounds();
+        self.scrollbar().is_some() && position.x >= viewport.right() - px(SCROLLBAR_WIDTH + 4.) && viewport.contains(&position)
+    }
+
+    /// Scrolls so the thumb's centre follows `position`.
+    fn scroll_to_scrollbar(&mut self, position: Point<Pixels>) {
+        let Some(bar) = self.scrollbar() else { return };
+        let height = bar.track.size.height.as_f32();
+        let fraction = ((position.y.as_f32() - bar.track.top().as_f32() - bar.thumb / 2.) / (height - bar.thumb)).clamp(0., 1.);
+        if fraction >= 0.999 {
+            self.list.set_follow_mode(FollowMode::Tail);
+            return;
+        }
+        self.list.set_follow_mode(FollowMode::Normal);
+        let y = fraction * (self.items.estimated_total() - height);
+        let turn = self.items.turn_at(y);
+        let into = (y - self.items.estimated_top(turn)).max(0.);
+        let start = self.items.first_item(turn);
+        match self.items.item(start) {
+            Some(Item::Placeholder) => self.list.scroll_to(ListOffset { item_ix: start, offset_in_item: px(into) }),
+            _ => self.list.scroll_to(ListOffset { item_ix: start, offset_in_item: px(0.) }),
+        }
+    }
+
+    fn render_item(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let row = match self.items.item(ix) {
+            Some(Item::Row(row)) => row.clone(),
+            Some(Item::Placeholder) => {
+                let estimate = self.items.turn(self.items.turn_of_item(ix)).map_or(0., |t| t.estimate);
+                return render::placeholder(estimate, cx);
+            }
+            None => return div().into_any_element(),
+        };
+        let continues = self.items.row(ix + 1).is_some_and(|next| render::continues_code(&row, next));
         let selected = row.selectable_text().and_then(|t| self.selection.range_in_row(ix, t.text.len()));
         let whole_selected = self.selection.range_in_row(ix, 1).is_some();
         render::row(
-            render::RowContext { ix, row: &row, continues_code: continues, selected, whole_selected, hits: &self.hits, images: &self.images },
+            render::RowContext {
+                ix,
+                row: &row,
+                continues_code: continues,
+                selected,
+                whole_selected,
+                hits: &self.hits,
+                images: &self.images,
+            },
             window,
             cx,
         )
     }
 
+    /// Window-wide mouse moves while dragging, so a drag continues outside the conversation.
     fn drag_listener(&self, cx: &mut Context<Self>) -> impl gpui::Element {
         let entity = cx.entity().downgrade();
-        let dragging = self.dragging;
+        let dragging = self.drag != Drag::None;
         canvas(
             |_, _, _| (),
             move |_, _, window, _| {
                 if !dragging {
                     return;
                 }
-                let entity = entity.clone();
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
                     if phase != gpui::DispatchPhase::Bubble || event.pressed_button != Some(MouseButton::Left) {
                         return;
@@ -280,30 +397,35 @@ impl ChatView {
     }
 }
 
-/// Rows that differ between `old` and `new`: how many match at the start, and how many at the end after those.
-struct Changed {
-    start: usize,
-    end_unchanged: usize,
+struct Scrollbar {
+    track: gpui::Bounds<Pixels>,
+    thumb_top: f32,
+    thumb: f32,
 }
 
 fn same(a: &Arc<Row>, b: &Arc<Row>) -> bool {
     Arc::ptr_eq(a, b) || **a == **b
 }
 
-fn changed_span(old: &[Arc<Row>], new: &[Arc<Row>]) -> Option<Changed> {
+/// Narrows a whole-turn splice to the rows that differ: streaming changes only the last rows of a turn.
+fn narrow(old: &[Arc<Row>], new: &[Arc<Row>], whole: Splice) -> Option<Splice> {
     let start = old.iter().zip(new).take_while(|(a, b)| same(a, b)).count();
     if start == old.len() && start == new.len() {
         return None;
     }
     let max_end = old.len().min(new.len()) - start;
-    let end_unchanged = old.iter().rev().zip(new.iter().rev()).take(max_end).take_while(|(a, b)| same(a, b)).count();
-    Some(Changed { start, end_unchanged })
+    let end = old.iter().rev().zip(new.iter().rev()).take(max_end).take_while(|(a, b)| same(a, b)).count();
+    let first = whole.range.start;
+    Some(Splice { range: first + start..first + old.len() - end, new_len: new.len() - start - end })
 }
 
 impl Render for ChatView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.hits.clear();
+        self.report_viewport(cx);
         let theme = crate::theme::theme(cx);
+        let (bg, thumb_color) = (theme.bg, theme.border_2);
+        let bar = self.scrollbar();
         div()
             .id("chat")
             .key_context("Chat")
@@ -312,22 +434,28 @@ impl Render for ChatView {
             .on_action(cx.listener(Self::clear_selection))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, e, _, cx| this.mouse_up(e, cx)))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.dragging = false))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.drag = Drag::None))
             .size_full()
             .relative()
-            .bg(theme.bg)
-            .child(list(self.list.clone(), cx.processor(Self::render_row)).size_full())
+            .bg(bg)
+            .child(list(self.list.clone(), cx.processor(Self::render_item)).size_full())
+            .when_some(bar, |d, bar| {
+                d.child(
+                    div()
+                        .absolute()
+                        .right(px(3.))
+                        .top(px(bar.thumb_top - bar.track.top().as_f32()))
+                        .w(px(SCROLLBAR_WIDTH - 4.))
+                        .h(px(bar.thumb))
+                        .rounded_full()
+                        .bg(thumb_color),
+                )
+            })
             .child(self.drag_listener(cx))
     }
 }
 
-impl ChatView {
-    /// Range of rows of turn `id`, for tests and the benchmark.
-    pub fn turn_rows(&self, id: &str) -> Option<Range<usize>> {
-        let (index, start) = self.turn_start(id)?;
-        Some(start..start + self.turns[index].len)
-    }
-}
+use gpui::prelude::FluentBuilder;
 
 #[cfg(test)]
 mod tests {
@@ -347,26 +475,28 @@ mod tests {
         })
     }
 
+    fn whole(start: usize, old: usize, new: usize) -> Splice {
+        Splice { range: start..start + old, new_len: new }
+    }
+
     #[test]
-    fn streaming_into_the_last_row_changes_only_that_row() {
+    fn streaming_into_the_last_row_replaces_only_that_row() {
         let old = vec![row(1, "a"), row(2, "b"), row(3, "c")];
         let new = vec![old[0].clone(), old[1].clone(), row(3, "cd")];
-        let c = changed_span(&old, &new).expect("changed");
-        assert_eq!((c.start, c.end_unchanged), (2, 0));
+        assert_eq!(narrow(&old, &new, whole(10, 3, 3)), Some(Splice { range: 12..13, new_len: 1 }));
     }
 
     #[test]
     fn a_new_row_in_the_middle_keeps_rows_after_it() {
         let old = vec![row(1, "a"), row(3, "c")];
         let new = vec![old[0].clone(), row(2, "b"), old[1].clone()];
-        let c = changed_span(&old, &new).expect("changed");
-        assert_eq!((c.start, c.end_unchanged), (1, 1));
+        assert_eq!(narrow(&old, &new, whole(0, 2, 3)), Some(Splice { range: 1..1, new_len: 1 }));
     }
 
     #[test]
     fn equal_rows_built_again_are_not_a_change() {
         let old = vec![row(1, "a"), row(2, "b")];
         let new = vec![row(1, "a"), row(2, "b")];
-        assert!(changed_span(&old, &new).is_none());
+        assert_eq!(narrow(&old, &new, whole(0, 2, 2)), None);
     }
 }

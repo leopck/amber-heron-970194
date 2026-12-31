@@ -74,11 +74,17 @@ impl Selection {
         (from < to).then_some(from..to)
     }
 
-    /// Keeps the selection on the same text after `count` rows were inserted before row `at`.
-    pub fn rows_inserted(&mut self, at: usize, count: usize) {
+    /// Keeps the selection on the same text after rows `range` were replaced by `new_len` rows. A selection that
+    /// starts or ends in the replaced rows is dropped, since that text is gone.
+    pub fn rows_spliced(&mut self, range: Range<usize>, new_len: usize) {
+        let hits = |p: &Option<TextPoint>| p.is_some_and(|p| range.contains(&p.row));
+        if hits(&self.anchor) || hits(&self.head) {
+            self.clear();
+            return;
+        }
         for point in [&mut self.anchor, &mut self.head].into_iter().flatten() {
-            if point.row >= at {
-                point.row += count;
+            if point.row >= range.end {
+                point.row = point.row + new_len - range.len();
             }
         }
     }
@@ -146,10 +152,6 @@ impl HitMap {
             Ok(i) | Err(i) => i,
         };
         Some(TextPoint { row: hit.row, offset })
-    }
-
-    pub fn contains_row(&self, row: usize) -> bool {
-        self.0.borrow().iter().any(|r| r.row == row)
     }
 }
 
@@ -315,12 +317,21 @@ mod tests {
     }
 
     #[test]
-    fn loading_older_rows_keeps_the_selection_on_the_same_text() {
+    fn loading_rows_above_keeps_the_selection_on_the_same_text() {
         let mut s = Selection::default();
-        s.start(at(0, 1));
-        s.extend_to(at(1, 2));
-        s.rows_inserted(0, 5);
-        assert_eq!(s.ordered(), Some((at(5, 1), at(6, 2))));
+        s.start(at(3, 1));
+        s.extend_to(at(4, 2));
+        s.rows_spliced(1..2, 5);
+        assert_eq!(s.ordered(), Some((at(7, 1), at(8, 2))));
+    }
+
+    #[test]
+    fn replacing_selected_rows_drops_the_selection() {
+        let mut s = Selection::default();
+        s.start(at(3, 1));
+        s.extend_to(at(6, 2));
+        s.rows_spliced(6..7, 1);
+        assert!(s.is_empty());
     }
 
     #[test]

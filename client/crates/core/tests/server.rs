@@ -119,6 +119,25 @@ async fn a_conversation_opens_from_the_store_then_from_the_server() {
     assert!(!newest.has_more);
     let earlier = again.earlier_turns(&conversation.id, &newest.turns[1].id).await.unwrap();
     assert_eq!(earlier.turns.iter().map(|t| t.id.clone()).collect::<Vec<_>>(), [newest.turns[0].id.clone()]);
+    drop(again);
+
+    // A device that never saw the conversation: the index fills from the server, then turns load by id.
+    let fresh_dir = server.dir.join("client-fresh");
+    std::fs::create_dir_all(fresh_dir.join("secrets")).unwrap();
+    std::fs::copy(data_dir.join("secrets/session"), fresh_dir.join("secrets/session")).unwrap();
+    let (fresh, events) = client_in(&server, &fresh_dir, device("core-test-device-b", "B"));
+    assert!(fresh.turn_index(&conversation.id).await.unwrap().is_empty());
+    events.wait_for("the index to grow", TURN_TIMEOUT, |e| match e {
+        Event::Conversation { id, change: ConversationChange::IndexGrew } if *id == conversation.id => Some(()),
+        _ => None,
+    });
+    let index = fresh.turn_index(&conversation.id).await.unwrap();
+    let ids: Vec<String> = index.iter().map(|t| t.id.clone()).collect();
+    assert_eq!(ids, newest.turns.iter().map(|t| t.id.clone()).collect::<Vec<_>>());
+    assert!(index.iter().all(|t| t.status == Status::Done && t.weight > 0));
+    let reversed: Vec<String> = ids.iter().rev().cloned().collect();
+    let loaded = fresh.turns(&reversed).await.unwrap();
+    assert_eq!(loaded.iter().map(|t| answer_text(t)).collect::<Vec<_>>(), [words(4), words(3)]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

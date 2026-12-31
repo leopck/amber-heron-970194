@@ -60,8 +60,7 @@ final class ChatListController: UIViewController, UICollectionViewDelegate, UITe
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
-                show(self.model.rows)
-                observeRows()
+                self.observeRows()
             }
         }
         show(model.rows)
@@ -223,6 +222,16 @@ final class ChatListController: UIViewController, UICollectionViewDelegate, UITe
         guard let id = dataSource.itemIdentifier(for: indexPath), case .detail = id else { return false }
         Task { await model.toggle(id) }
         return false
+    }
+
+    func collectionView(_ collectionView: UICollectionView, contextMenuConfigurationForItemsAt indexPaths: [IndexPath], point: CGPoint) -> UIContextMenuConfiguration? {
+        guard let indexPath = indexPaths.first, let id = dataSource.itemIdentifier(for: indexPath),
+              let text = model.text(of: id) else { return nil }
+        return UIContextMenuConfiguration(actionProvider: { _ in
+            UIMenu(children: [UIAction(title: String(localized: "Copy answer"), image: UIImage(systemName: "doc.on.doc")) { _ in
+                UIPasteboard.general.string = text
+            }])
+        })
     }
 
     func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem, defaultAction: UIAction) -> UIAction? {

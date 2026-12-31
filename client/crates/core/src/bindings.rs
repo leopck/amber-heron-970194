@@ -602,10 +602,13 @@ pub struct HubWebCookie {
 
 // ------------------------------------------------------------------------------------------------ Markdown
 
+/// Offsets are given twice: in UTF-8 bytes (Rust, Swift's `utf8` view) and in UTF-16 units (Kotlin, `NSString`).
 #[derive(uniffi::Record)]
 pub struct MdSpan {
     pub start: u32,
     pub end: u32,
+    pub start_utf16: u32,
+    pub end_utf16: u32,
     pub bold: bool,
     pub italic: bool,
     pub strike: bool,
@@ -620,15 +623,48 @@ pub struct MdInline {
     pub links: Vec<String>,
 }
 
+/// Converts UTF-8 byte offsets of `text` into UTF-16 offsets, in one pass over the text.
+struct Utf16Offsets {
+    bytes: Vec<u32>,
+    units: Vec<u32>,
+}
+
+impl Utf16Offsets {
+    fn new(text: &str, offsets: impl Iterator<Item = u32>) -> Self {
+        let mut bytes: Vec<u32> = offsets.collect();
+        bytes.sort_unstable();
+        bytes.dedup();
+        let mut units = Vec::with_capacity(bytes.len());
+        let (mut byte, mut unit) = (0u32, 0u32);
+        let mut chars = text.chars();
+        for &wanted in &bytes {
+            while byte < wanted {
+                let Some(c) = chars.next() else { break };
+                byte += c.len_utf8() as u32;
+                unit += c.len_utf16() as u32;
+            }
+            units.push(unit);
+        }
+        Self { bytes, units }
+    }
+
+    fn get(&self, byte: u32) -> u32 {
+        self.bytes.binary_search(&byte).map_or(0, |i| self.units[i])
+    }
+}
+
 impl From<&markdown::Inline> for MdInline {
     fn from(inline: &markdown::Inline) -> Self {
         use markdown::Style;
+        let utf16 = Utf16Offsets::new(&inline.text, inline.spans.iter().flat_map(|s| [s.start, s.end]));
         let spans = inline
             .spans
             .iter()
             .map(|s| MdSpan {
                 start: s.start,
                 end: s.end,
+                start_utf16: utf16.get(s.start),
+                end_utf16: utf16.get(s.end),
                 bold: s.style.contains(Style::BOLD),
                 italic: s.style.contains(Style::ITALIC),
                 strike: s.style.contains(Style::STRIKE),
@@ -658,6 +694,8 @@ pub enum MdTokenKind {
 pub struct MdToken {
     pub start: u32,
     pub end: u32,
+    pub start_utf16: u32,
+    pub end_utf16: u32,
     pub kind: MdTokenKind,
 }
 
@@ -717,12 +755,21 @@ impl From<&Block> for MdBlock {
         match block {
             Block::Paragraph(text) => MdBlock::Paragraph { text: text.into() },
             Block::Heading { level, text } => MdBlock::Heading { level: *level, text: text.into() },
-            Block::Code(code) => MdBlock::Code {
-                lang: code.lang.clone(),
-                text: code.text.to_string(),
-                tokens: code.spans.iter().map(|t| MdToken { start: t.start, end: t.end, kind: token_kind(t.kind) }).collect(),
-                first_line: code.first_line,
-            },
+            Block::Code(code) => {
+                let utf16 = Utf16Offsets::new(&code.text, code.spans.iter().flat_map(|t| [t.start, t.end]));
+                let tokens = code
+                    .spans
+                    .iter()
+                    .map(|t| MdToken {
+                        start: t.start,
+                        end: t.end,
+                        start_utf16: utf16.get(t.start),
+                        end_utf16: utf16.get(t.end),
+                        kind: token_kind(t.kind),
+                    })
+                    .collect();
+                MdBlock::Code { lang: code.lang.clone(), text: code.text.to_string(), tokens, first_line: code.first_line }
+            }
             Block::List(list) => MdBlock::ListBlock {
                 start: list.start,
                 items: list

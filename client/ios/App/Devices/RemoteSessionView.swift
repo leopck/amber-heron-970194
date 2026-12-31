@@ -36,8 +36,8 @@ struct RemoteSessionView: View {
 
     private var bar: some View {
         HStack(spacing: 16) {
+            // No keyboard shortcut: while controlling, every key belongs to the other device.
             Button("Close", systemImage: "xmark") { dismiss() }
-                .keyboardShortcut(.cancelAction)
             Text(session.device.name).font(.headline).lineLimit(1)
             Spacer()
             if case .open(_, true) = session.state {
