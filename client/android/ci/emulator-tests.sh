@@ -19,19 +19,28 @@ instrument() {
   grep -q '^OK (' "$out/$name.txt"
 }
 
-# Android's system services answer only some time after sys.boot_completed, and on new images system_server may
-# restart once right after boot ("Failure calling service package: Broken pipe"). Waits until the package service
-# answers, then installs; a broken pipe during an install is tried again after the services are back.
+# Whatever happens, the last log goes with the results.
+trap 'adb logcat -d >"$out/logcat-last.txt" 2>/dev/null || true' EXIT
+
+# Answers when the package and activity services and shared storage all work.
+system_answers() {
+  adb shell pm path android >/dev/null 2>&1 &&
+    adb shell cmd activity get-current-user >/dev/null 2>&1 &&
+    adb shell ls /sdcard/Android >/dev/null 2>&1
+}
+
+# Android's services settle only some time after sys.boot_completed: on new images they restart right after boot
+# ("Failure calling service package: Broken pipe", "/sdcard: Transport endpoint is not connected"). Waits until
+# everything has answered three times in a row, 2 s apart (at most 3 minutes).
 wait_for_system() {
+  local stable=0
   for _ in $(seq 90); do
     adb wait-for-device
-    if adb shell pm path android >/dev/null 2>&1 && adb shell cmd activity get-current-user >/dev/null 2>&1; then
-      return 0
-    fi
+    if system_answers; then stable=$((stable + 1)); else stable=0; fi
+    [[ $stable -ge 3 ]] && return 0
     sleep 2
   done
-  echo "Android's package and activity services did not answer within 3 minutes" >&2
-  adb logcat -d >"$out/logcat-boot.txt" || true
+  echo "Android's services did not settle within 3 minutes" >&2
   return 1
 }
 
@@ -51,6 +60,7 @@ install() {
 adb wait-for-device
 # shellcheck disable=SC2016 # expanded by the emulator's shell, not here
 adb shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 1; done'
+wait_for_system
 status=0
 
 install -g "$apks/agenthub-debug.apk"
@@ -63,6 +73,7 @@ shots="/sdcard/Android/data/$APP/files/screenshots"
 for theme in light dark; do
   night=no
   [[ $theme == dark ]] && night=yes
+  wait_for_system
   adb shell cmd uimode night "$night"
   adb shell rm -rf "$shots"
   adb logcat -c

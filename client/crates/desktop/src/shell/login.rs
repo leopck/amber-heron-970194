@@ -152,6 +152,7 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    #[cfg_attr(not(feature = "repository-tests"), ignore = "needs the AgentHub repository around client/ (feature repository-tests)")]
     fn signs_in_with_a_temporary_password_restarts_signed_in_and_signs_out() {
         let server = Server::start();
         let secrets = Arc::new(MemorySecretStore::default());
@@ -189,6 +190,7 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    #[cfg_attr(not(feature = "repository-tests"), ignore = "needs the AgentHub repository around client/ (feature repository-tests)")]
     fn a_login_the_server_no_longer_accepts_restores_as_signed_out() {
         let server = Server::start();
         let secrets = Arc::new(MemorySecretStore::default());

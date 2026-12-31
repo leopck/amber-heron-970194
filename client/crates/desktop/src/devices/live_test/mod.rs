@@ -26,9 +26,9 @@ use gpui::{
     MouseButton, MouseDownEvent, Pixels, Point, Render, Styled, Window, WindowBounds, WindowHandle, WindowOptions, div, point, px, rgb,
 };
 
-use super::hosting::question::Answer;
+use super::hosting::question::{ARM_DELAY, Answer};
 use super::hosting::windows::{self as overlay_windows, WindowNumbers};
-use super::hosting::{DesktopOverlay, OverlayState};
+use super::hosting::{DesktopOverlay, OverlayState, QuestionButtons};
 use super::state::{DevicesState, HostState};
 use super::{DeviceSettings, assistant};
 use crate::theme::Mode;
@@ -48,9 +48,8 @@ const COLOR_TOLERANCE: u8 = 48;
 const MARK: (f32, f32, f32, f32) = (120., 520., 260., 90.);
 /// Where the indicator's middle is, below the display's top edge.
 const INDICATOR_MIDDLE: f32 = 60.;
-/// Half the question window (`hosting::windows`), and the Refuse button's middle from its bottom right corner.
-const QUESTION_HALF: (f32, f32) = (260., 200.);
-const REFUSE_FROM_CORNER: (f32, f32) = (50., 34.);
+/// Beyond the question's delay before its buttons take clicks.
+const ARM_MARGIN: Duration = Duration::from_millis(300);
 /// A point of the test window right of and below the question.
 const CONTROL_FROM_MIDDLE: (f32, f32) = (420., 320.);
 const THIS_ID: &str = "overlay-live-test";
@@ -152,8 +151,6 @@ struct Places {
     mark: Bounds<Pixels>,
     question_middle: Point<Pixels>,
     question_title: Point<Pixels>,
-    /// The question's Refuse button, the last at the bottom right.
-    refuse: Point<Pixels>,
     indicator_middle: Point<Pixels>,
     /// On the test window, away from every overlay window: shows when the capture has the test window in it.
     control: Point<Pixels>,
@@ -169,7 +166,6 @@ impl Places {
             mark,
             question_middle: middle,
             question_title: point(middle.x, middle.y - px(165.)),
-            refuse: point(middle.x + px(QUESTION_HALF.0 - REFUSE_FROM_CORNER.0), middle.y + px(QUESTION_HALF.1 - REFUSE_FROM_CORNER.1)),
             indicator_middle: point(middle.x, display.origin.y + px(INDICATOR_MIDDLE)),
             control: middle + point(px(CONTROL_FROM_MIDDLE.0), px(CONTROL_FROM_MIDDLE.1)),
         }
@@ -216,6 +212,8 @@ impl Desk {
     async fn checks(&self, cx: &mut AsyncApp) -> Vec<Check> {
         let mut checks = self.frames_of_show(cx).await;
         checks.extend(self.indicator_and_question(cx).await);
+        checks.extend(self.question_buttons(cx).await);
+        checks.extend(self.escape_twice(cx).await);
         checks.extend(self.assistant_bar(cx).await);
         checks
     }
@@ -270,21 +268,77 @@ impl Desk {
         checks.push(self.keyboard_stays(cx, "clicking the question and the indicator leaves the keyboard with the window in front"));
         let points = [places.question_middle, places.indicator_middle];
         checks.push(self.not_captured(cx, "the question and the indicator are not in the captured picture", &points).await);
-        let keys = self.target_state(cx, |target| target.keys.len());
-        // The key right behind the click, as a person types on at once.
-        os::click(places.refuse, self.scale);
-        os::press_key();
+        checks.push(Check::new("clicks beside the buttons leave the question open", answer.given().is_none(), || {
+            format!("the question got {:?}", answer.given())
+        }));
+        self.overlay.update(cx, |overlay, cx| overlay.withdraw(cx));
+        checks
+    }
+
+    /// Refuse and Allow, each clicked with the mouse on a question of its own, and a key typed right behind the click.
+    async fn question_buttons(&self, cx: &mut AsyncApp) -> Vec<Check> {
+        let mut checks = Vec::new();
+        for button in [Button::Refuse, Button::Allow] {
+            let answer = self.open_question(cx).await;
+            let Some(buttons) = self.overlay.read_with(cx, |overlay, _| overlay.question_buttons) else {
+                checks.push(Check { name: button.answers(), outcome: Err("the question's buttons were never laid out".into()) });
+                continue;
+            };
+            let bounds = button.bounds(&buttons);
+            let at = bounds.center();
+            let shown_for = self.question_shown_for(cx);
+            let keys = self.target_state(cx, |target| target.keys.len());
+            // The key right behind the click, as a person types on at once.
+            os::click(at, self.scale);
+            os::press_key();
+            cx.background_executor().timer(SETTLE).await;
+            let given = answer.given();
+            println!("{button:?}: clicked {at:?}; the button is at {bounds:?}; the question was first drawn {shown_for:?} before; it got {given:?}");
+            checks.push(Check::new(button.answers(), given == Some(button.allowed()), || {
+                format!("clicked {at:?} on the button at {bounds:?}, {shown_for:?} after the first drawing; the question got {given:?}")
+            }));
+            let typed = self.target_state(cx, |target| target.keys[keys..].to_vec());
+            checks.push(Check::new(button.key_after(), typed.iter().any(|key| key == os::PRESSED_KEY), || {
+                format!("the test window got the keys {typed:?}")
+            }));
+            checks.push(self.keyboard_stays(cx, button.keyboard_after()));
+        }
+        checks
+    }
+
+    /// Esc pressed twice while a question is open and another device controls this computer.
+    async fn escape_twice(&self, cx: &mut AsyncApp) -> Vec<Check> {
+        self.host.session_changed(&[SessionInfo { id: 3, from: "Overlay live test".into(), kind: SessionKind::Control }]);
+        let answer = self.open_question(cx).await;
+        os::press_escape();
+        os::press_escape();
         cx.background_executor().timer(SETTLE).await;
         let given = answer.given();
-        checks.push(Check::new("a click on Refuse answers the question", given == Some(false), || format!("the question got {given:?}")));
-        let typed = self.target_state(cx, |target| target.keys[keys..].to_vec());
-        checks.push(Check::new(
-            "a key typed right after the click on Refuse reaches the window in front",
-            typed.iter().any(|key| key == os::PRESSED_KEY),
-            || format!("the test window got the keys {typed:?}"),
-        ));
-        checks.push(self.keyboard_stays(cx, "a click on Refuse leaves the keyboard with the window in front"));
-        checks
+        let notice = self.overlay.read_with(cx, |overlay, _| overlay.notice);
+        self.host.session_changed(&[]);
+        vec![
+            Check::new("Esc twice refuses the open question", given == Some(false), || format!("the question got {given:?}")),
+            Check::new("Esc twice says that everything stopped", notice.is_some(), || "no notice".into()),
+        ]
+    }
+
+    /// Asks a new question with the test window in front, and waits until its buttons take clicks.
+    async fn open_question(&self, cx: &mut AsyncApp) -> RecordedAnswer {
+        let question = Question::Act { device_sees: vec!["Press \u{201c}Send\u{201d}".into()], agent_says: None, steps_ran: false };
+        let answer = RecordedAnswer::default();
+        self.overlay.update(cx, |overlay, cx| overlay.ask(&question, Box::new(answer.clone()), cx));
+        self.bring_target_to_front(cx).await;
+        let armed_at = self.overlay.read_with(cx, |overlay, _| overlay.questions.armed_at());
+        if let Some(at) = armed_at {
+            cx.background_executor().timer(at.saturating_duration_since(Instant::now()) + ARM_MARGIN).await;
+        }
+        answer
+    }
+
+    /// How long ago the open question was first drawn.
+    fn question_shown_for(&self, cx: &mut AsyncApp) -> Option<Duration> {
+        let armed_at = self.overlay.read_with(cx, |overlay, _| overlay.questions.armed_at())?;
+        Some(Instant::now().saturating_duration_since(armed_at.checked_sub(ARM_DELAY)?))
     }
 
     async fn assistant_bar(&self, cx: &mut AsyncApp) -> Vec<Check> {
@@ -402,6 +456,47 @@ impl Desk {
         let colors = first_picture_with_target(&received, cx).await;
         self.host.stop_capture();
         colors
+    }
+}
+
+/// A button of the question.
+#[derive(Clone, Copy, Debug)]
+enum Button {
+    Refuse,
+    Allow,
+}
+
+impl Button {
+    fn bounds(self, buttons: &QuestionButtons) -> Bounds<Pixels> {
+        match self {
+            Self::Refuse => buttons.refuse,
+            Self::Allow => buttons.allow,
+        }
+    }
+
+    fn allowed(self) -> bool {
+        matches!(self, Self::Allow)
+    }
+
+    fn answers(self) -> &'static str {
+        match self {
+            Self::Refuse => "a click on Refuse refuses the question",
+            Self::Allow => "a click on Allow allows the question",
+        }
+    }
+
+    fn key_after(self) -> &'static str {
+        match self {
+            Self::Refuse => "a key typed right after the click on Refuse reaches the window in front",
+            Self::Allow => "a key typed right after the click on Allow reaches the window in front",
+        }
+    }
+
+    fn keyboard_after(self) -> &'static str {
+        match self {
+            Self::Refuse => "a click on Refuse leaves the keyboard with the window in front",
+            Self::Allow => "a click on Allow leaves the keyboard with the window in front",
+        }
     }
 }
 
