@@ -1,0 +1,275 @@
+//! The devices part of the app while signed in: this computer's settings and host, the person's devices, the open
+//! remote screens and the live assistant. Core's events reach it through [`DevicesState::on_event`].
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+
+use agenthub_core::api::Device;
+use agenthub_core::{AssistEvent, Client, ConnectionState, Event, Platform, SessionEvent, SessionInfo, SessionKind};
+use agenthub_device::{DesktopHost, Permission, Permissions, StopReason};
+use gpui::{App, AppContext, Context, Entity, SharedString, Task, WeakEntity, WindowHandle};
+
+use super::assistant::AssistantState;
+use super::hosting::{OverlayRequest, OverlayState};
+use super::list::{NameError, valid_name};
+use super::screen::{self, RemoteScreenView};
+use super::{DeviceSettings, Persist};
+
+/// How the device crate's host came up: it fails on Windows when the system lacks what capture needs.
+pub enum HostState {
+    Ready(Arc<DesktopHost>),
+    Failed(SharedString),
+}
+
+pub struct DevicesState {
+    pub client: Client,
+    pub settings: DeviceSettings,
+    persist: Persist,
+    pub devices: Vec<Device>,
+    pub connection: ConnectionState,
+    pub host: HostState,
+    pub permissions: Option<Permissions>,
+    pub hosting: Vec<SessionInfo>,
+    pub overlay: Entity<OverlayState>,
+    pub assistant: Entity<AssistantState>,
+    /// The last thing that went wrong on the Devices page.
+    pub problem: Option<SharedString>,
+    screens: HashMap<u32, WeakEntity<RemoteScreenView>>,
+    windows: Vec<WindowHandle<RemoteScreenView>>,
+    _permission_check: Option<Task<()>>,
+}
+
+impl DevicesState {
+    pub fn new(
+        client: Client,
+        settings: DeviceSettings,
+        persist: Persist,
+        host: HostState,
+        overlay: Entity<OverlayState>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let devices = client.known_devices();
+        let assistant = cx.new(|_| AssistantState::default());
+        Self {
+            client,
+            settings,
+            persist,
+            devices,
+            connection: ConnectionState::Connecting,
+            host,
+            permissions: None,
+            hosting: Vec::new(),
+            overlay,
+            assistant,
+            problem: None,
+            screens: HashMap::new(),
+            windows: Vec::new(),
+            _permission_check: None,
+        }
+    }
+
+    pub fn on_event(&mut self, event: &Event, cx: &mut Context<Self>) {
+        match event {
+            Event::Devices(devices) => self.devices = devices.clone(),
+            Event::Connection(state) => self.connection = state.clone(),
+            Event::Session(SessionEvent::Hosting(sessions)) => self.hosting = sessions.clone(),
+            Event::Session(SessionEvent::Picture { session } | SessionEvent::Resized { session, .. }) => {
+                self.picture_arrived(*session, cx);
+                return;
+            }
+            Event::Session(SessionEvent::Closed { session, reason }) => self.screen_closed(*session, reason.clone().into(), cx),
+            Event::Assist { assist, event } => {
+                self.assist_event(assist, event.clone(), cx);
+                return;
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn picture_arrived(&mut self, session: u32, cx: &mut Context<Self>) {
+        let arrived = Instant::now();
+        if let Some(view) = self.screens.get(&session).and_then(WeakEntity::upgrade) {
+            view.update(cx, |view, cx| view.picture_arrived(arrived, cx));
+        }
+    }
+
+    fn screen_closed(&mut self, session: u32, reason: SharedString, cx: &mut Context<Self>) {
+        if let Some(view) = self.screens.remove(&session).and_then(|v| v.upgrade()) {
+            view.update(cx, |view, cx| view.closed(reason, cx));
+        }
+    }
+
+    fn assist_event(&mut self, assist: &str, event: AssistEvent, cx: &mut Context<Self>) {
+        self.assistant.update(cx, |assistant, cx| assistant.event(assist, event, cx));
+    }
+
+    pub fn this_platform() -> Platform {
+        if cfg!(target_os = "macos") { Platform::Mac } else { Platform::Windows }
+    }
+
+    // ------------------------------------------------------------------------------------------ this computer
+
+    fn save(&mut self, cx: &mut Context<Self>) {
+        (self.persist)(&self.settings, cx);
+        cx.notify();
+    }
+
+    pub fn set_allow_control(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.allow_control = on;
+        self.client.set_device(self.settings.allow_control, self.settings.allow_agents);
+        self.save(cx);
+    }
+
+    /// Off also ends the agents' calls here and withdraws their approvals (core says hello with `allowAgents: false`).
+    pub fn set_allow_agents(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.allow_agents = on;
+        self.client.set_device(self.settings.allow_control, self.settings.allow_agents);
+        self.save(cx);
+    }
+
+    pub fn rename(&mut self, typed: &str, cx: &mut Context<Self>) -> Result<(), NameError> {
+        let name = valid_name(typed)?;
+        self.client.set_device_name(&name);
+        self.settings.name = name;
+        self.save(cx);
+        Ok(())
+    }
+
+    pub fn remove_device(&mut self, id: String, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let removed = client.remove_device(&id).await;
+            this.update(cx, |this, cx| {
+                match removed {
+                    Ok(()) => this.devices.retain(|d| d.id != id),
+                    Err(e) => this.problem = Some(format!("Could not remove the device: {e}").into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn end_hosted_session(&mut self, session: u32, cx: &mut Context<Self>) {
+        if let Err(e) = self.client.end_hosted_session(session) {
+            self.problem = Some(format!("Could not end the session: {e}").into());
+            cx.notify();
+        }
+    }
+
+    /// Stop, the tray's "Stop sharing" and Esc twice: every agent stops and loses its approval here, and every
+    /// viewer's session ends. The switches stay as they are.
+    pub fn stop_everything(&mut self, cx: &mut Context<Self>) {
+        self.client.stop_agents();
+        self.end_viewer_sessions();
+        self.overlay.update(cx, |overlay, cx| overlay.stopped(cx));
+    }
+
+    fn end_viewer_sessions(&self) {
+        for session in self.client.hosted_sessions().iter().filter(|s| s.kind != SessionKind::Agent) {
+            if let Err(e) = self.client.end_hosted_session(session.id) {
+                log::warn!("session {} could not be ended: {e}", session.id);
+            }
+        }
+    }
+
+    pub fn overlay_request(&mut self, request: OverlayRequest, cx: &mut Context<Self>) {
+        // Esc twice ends the viewers' control too; taking over with the mouse or keyboard stops only the agents.
+        if matches!(request, OverlayRequest::Stopped(StopReason::EscapeTwice)) {
+            self.end_viewer_sessions();
+        }
+        self.overlay.update(cx, |overlay, cx| match request {
+            OverlayRequest::Show { text, marks } => overlay.show(text, marks, cx),
+            OverlayRequest::Ask(question, reply) => overlay.ask(&question, reply, cx),
+            OverlayRequest::Withdraw => overlay.withdraw(cx),
+            OverlayRequest::Sessions(sessions) => overlay.set_sessions(sessions, cx),
+            OverlayRequest::Stopped(_) => overlay.stopped(cx),
+        });
+    }
+
+    // ------------------------------------------------------------------------------------------ permissions
+
+    pub fn request_permission(&self, permission: Permission) {
+        if let HostState::Ready(host) = &self.host {
+            host.request_permission(permission);
+        }
+    }
+
+    /// Reads the permissions off the drawing thread now and then, while `watching` is alive.
+    pub fn watch_permissions(&mut self, cx: &mut Context<Self>) {
+        let HostState::Ready(host) = &self.host else { return };
+        let host = host.clone();
+        self._permission_check = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let host = host.clone();
+                let now = cx.background_spawn(async move { host.permissions() }).await;
+                let alive = this
+                    .update(cx, |this, cx| {
+                        if this.permissions != Some(now) {
+                            this.permissions = Some(now);
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    return;
+                }
+                cx.background_executor().timer(PERMISSION_CHECK_EVERY).await;
+            }
+        }));
+    }
+
+    // ------------------------------------------------------------------------------------------ other devices
+
+    /// Opens a window for `device`'s screen at once; it shows the screen, or why the device refused.
+    pub fn open_screen(&mut self, device: &Device, control: bool, cx: &mut Context<Self>) {
+        let Some(window) = screen::open_window(device.name.clone().into(), device.platform, cx) else {
+            self.problem = Some("The window for the screen could not be opened".into());
+            cx.notify();
+            return;
+        };
+        self.windows.retain(|w| w.read(cx).is_ok());
+        self.windows.push(window);
+        let (client, id) = (self.client.clone(), device.id.clone());
+        cx.spawn(async move |this, cx| {
+            let opened = client.open_device(&id, control).await;
+            this.update(cx, |this, cx| this.screen_opened(window, opened, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn screen_opened(&mut self, window: WindowHandle<RemoteScreenView>, opened: agenthub_core::Result<agenthub_core::RemoteScreen>, cx: &mut App) {
+        let Ok(view) = window.entity(cx) else {
+            // The person closed the window while it was opening.
+            if let Ok(screen) = opened {
+                screen.close();
+            }
+            return;
+        };
+        match opened {
+            Ok(remote) => {
+                self.screens.insert(remote.session(), view.downgrade());
+                let size = remote.size();
+                view.update(cx, |view, cx| view.opened(Arc::new(remote), cx));
+                screen::fit_window(window, size, cx);
+            }
+            Err(e) => view.update(cx, |view, cx| view.refused(e.to_string().into(), cx)),
+        }
+    }
+
+    /// Closes every window this state opened (sign-out, or a new sign-in).
+    pub fn close_windows(&mut self, cx: &mut App) {
+        for window in self.windows.drain(..) {
+            window.update(cx, |_, window, _| window.remove_window()).ok();
+        }
+        self.screens.clear();
+        self.assistant.update(cx, |assistant, cx| assistant.close_bar(cx));
+    }
+}
+
+const PERMISSION_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+pub type Shared = Rc<Entity<DevicesState>>;

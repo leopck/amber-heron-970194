@@ -99,7 +99,7 @@ pub async fn sign_out(client: &Client) -> Result<(), LoginError> {
 
 #[cfg(test)]
 mod tests {
-    #[path = "../../../../core/tests/common/mod.rs"]
+    #[path = "../../../../../core/tests/common/mod.rs"]
     mod common;
 
     use std::sync::Arc;
@@ -116,21 +116,24 @@ mod tests {
         Client::new(config, |_| {}).unwrap()
     }
 
+    /// A client of a server address where nothing listens, with its own data directory.
+    fn offline_client(name: &str, secrets: &Arc<MemorySecretStore>) -> (Client, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("agenthub-login-{name}-{}", std::process::id()));
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let server = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+        let mut config = ClientConfig::new(server, dir.clone(), common::device("desktop-shell-test", "Test"));
+        config.secrets = Some(secrets.clone() as Arc<dyn SecretStore>);
+        (Client::new(config, |_| {}).unwrap(), dir)
+    }
+
     #[test]
-    fn refuses_empty_fields_before_asking_the_server() {
-        let server_less = pollster::block_on(async {
-            let secrets = Arc::new(MemorySecretStore::default());
-            let dir = std::env::temp_dir().join(format!("agenthub-login-empty-{}", std::process::id()));
-            let mut config =
-                ClientConfig::new(Url::parse("http://127.0.0.1:9/").unwrap(), dir.clone(), common::device("desktop-shell-test", "Test"));
-            config.secrets = Some(secrets as Arc<dyn SecretStore>);
-            let client = Client::new(config, |_| {}).unwrap();
-            let result = (sign_in(&client, "  ", "x").await, replace_temporary_password(&client, "a", "b").await);
-            drop(client);
-            std::fs::remove_dir_all(dir).ok();
-            result
-        });
-        assert_eq!(server_less, (Err(LoginError::Missing), Err(LoginError::PasswordsDiffer)));
+    fn refuses_empty_fields_and_differing_passwords_before_asking_the_server() {
+        let (client, dir) = offline_client("empty", &Arc::new(MemorySecretStore::default()));
+        assert_eq!(pollster::block_on(sign_in(&client, "  ", "x")), Err(LoginError::Missing));
+        assert_eq!(pollster::block_on(sign_in(&client, "admin", "")), Err(LoginError::Missing));
+        assert_eq!(pollster::block_on(replace_temporary_password(&client, "a", "b")), Err(LoginError::PasswordsDiffer));
+        drop(client);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -187,15 +190,7 @@ mod tests {
     fn an_unreachable_server_leaves_the_saved_login_unchecked() {
         let secrets = Arc::new(MemorySecretStore::default());
         secrets.set("session", "saved.cookie.value").unwrap();
-        let dir = std::env::temp_dir().join(format!("agenthub-login-offline-{}", std::process::id()));
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let mut config = ClientConfig::new(
-            Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap(),
-            dir.clone(),
-            common::device("desktop-shell-test", "Test"),
-        );
-        config.secrets = Some(secrets.clone() as Arc<dyn SecretStore>);
-        let client = Client::new(config, |_| {}).unwrap();
+        let (client, dir) = offline_client("offline", &secrets);
         assert_eq!(pollster::block_on(restore(&client)), Ok(Restored::Unchecked));
         assert_eq!(secrets.keys(), ["session"], "an unreachable server does not cost the login");
         drop(client);

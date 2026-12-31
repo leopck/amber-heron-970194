@@ -1,14 +1,17 @@
-//! Whether Windows lets this process put input into a window. User Interface Privilege Isolation drops input sent to a
-//! process with a higher integrity level (an app "run as administrator", Task Manager, an installer) without telling
-//! the sender, and nothing reaches the secure desktop (sign-in, lock screen, administrator prompts). Both are reported as
-//! refusals; working around them is not this module's business.
+//! Whether input may go to a window, checked before every injection.
+//!
+//! AgentHub never puts input into its own windows: otherwise an agent or a viewer could answer AgentHub's own questions
+//! (Allow, Stop) or change its switches. Windows itself refuses the rest: User Interface Privilege Isolation drops input
+//! sent to a process with a higher integrity level (an app "run as administrator", Task Manager, an installer) without
+//! telling the sender, and nothing reaches the secure desktop (sign-in, lock screen, administrator prompts). All of
+//! these are reported as refusals; working around them is not this module's business.
 
 use std::sync::LazyLock;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, POINT};
 use windows::Win32::Security::{GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel};
 use windows::Win32::System::StationsAndDesktops::{CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, OpenInputDesktop};
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, WindowFromPoint};
 
 use super::integrity::{IntegrityLevel, accepts_input_from};
@@ -16,6 +19,8 @@ use super::process;
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InputRefusal {
+    #[error("AgentHub does not put input into its own windows")]
+    OwnWindow,
     #[error("{app} runs as administrator, and Windows does not let AgentHub control it unless AgentHub runs as administrator too")]
     Elevated { app: String },
     #[error("Windows shows a secure screen (sign-in, lock screen or an administrator prompt), which no app can control")]
@@ -93,6 +98,10 @@ fn check_window(window: HWND) -> Result<(), InputRefusal> {
         return Ok(());
     }
     let Some(pid) = window_process(window) else { return Ok(()) };
+    // SAFETY: plain query.
+    if pid == unsafe { GetCurrentProcessId() } {
+        return Err(InputRefusal::OwnWindow);
+    }
     if accepts_input_from(process_integrity(pid), own_integrity()) {
         return Ok(());
     }
@@ -100,7 +109,7 @@ fn check_window(window: HWND) -> Result<(), InputRefusal> {
     Err(InputRefusal::Elevated { app })
 }
 
-/// Whether keys and text reach the window in front.
+/// Whether keys and text may go to the window in front.
 pub fn check_keyboard_target() -> Result<(), InputRefusal> {
     if !input_desktop_is_ours() {
         return Err(InputRefusal::SecureDesktop);
@@ -109,8 +118,8 @@ pub fn check_keyboard_target() -> Result<(), InputRefusal> {
     check_window(unsafe { GetForegroundWindow() })
 }
 
-/// Whether clicks and wheel turns at `point` (virtual-desktop pixels) reach the window there. The caller must hold a
-/// `PhysicalPixels` scope.
+/// Whether clicks and wheel turns at `point` (virtual-desktop pixels) may go to the window there. The caller must hold
+/// a `PhysicalPixels` scope.
 pub fn check_pointer_target(point: POINT) -> Result<(), InputRefusal> {
     if !input_desktop_is_ours() {
         return Err(InputRefusal::SecureDesktop);

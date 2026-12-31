@@ -368,7 +368,7 @@ impl Hosting {
     }
 
     /// The person stopped the agents on this device: every call under way ends with an error now.
-    pub(crate) fn stop_agent_calls(&self) {
+    pub(crate) fn end_agent_calls(&self) {
         let calls: Vec<(u32, CancelToken)> = lock(&self.inner.calls).drain().collect();
         for (id, token) in calls {
             token.cancel();

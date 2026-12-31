@@ -26,6 +26,9 @@ status=0
 
 adb install -r -g "$apks/agenthub-debug.apk"
 adb install -r "$apks/agenthub-e2e.apk"
+# On this throwaway emulator the test turns AgentHub control on directly; on a phone the person does it in Settings.
+adb shell settings put secure enabled_accessibility_services "$APP/$APP.device.ControlService"
+adb shell settings put secure accessibility_enabled 1
 adb logcat -c
 instrument e2e -e server "$SERVER" "${ACCOUNT[@]}" "$APP.test/androidx.test.runner.AndroidJUnitRunner" || status=1
 adb pull "/sdcard/Android/data/$APP/files/screenshots" "$out/" || status=1

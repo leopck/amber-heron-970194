@@ -5,9 +5,13 @@
 //!
 //! One at a time, because they share the one pointer, keyboard focus and screen. Without that environment variable they
 //! refuse to start, so `--ignored` alone on someone's own PC does not take over their mouse and keyboard.
+//!
+//! The test window runs in a second process (this test binary started again for `serve_test_window`), because input
+//! never goes into windows of the process that injects it.
 
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -16,8 +20,8 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput};
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_AUTOCHECKBOX, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, HC_ACTION, LLMHF_INJECTED, MSLLHOOKSTRUCT,
-    SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD, GetMessageW, GetWindowRect, GetWindowTextW, MSG,
-    PostThreadMessageW, RegisterClassW, SW_SHOW, SetForegroundWindow, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD, GetMessageW, GetWindowRect, MSG, SendMessageW, WM_GETTEXT, WM_SETTEXT,
+    PostThreadMessageW, RegisterClassW, SW_SHOW, SetForegroundWindow, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_QUIT, WNDCLASSW, WS_BORDER, WS_CHILD, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
@@ -26,7 +30,8 @@ use super::capture::Capture;
 use super::display::{PhysicalPixels, pixel_rect, primary_monitor, virtual_desktop};
 use super::geometry::PixelRect;
 use super::hooks::HookWatch;
-use super::input::inject;
+use super::input::{InjectError, inject};
+use super::input_target::InputRefusal;
 use super::takeover::INJECTED_MARK;
 use super::uia::Automation;
 use crate::elements::Role;
@@ -78,11 +83,10 @@ struct Controls {
     label: isize,
 }
 
-/// A top-level window with a text field, a password field, a "Send" button, a check box and a label, run by a thread
-/// of its own.
+/// A top-level window with a text field, a password field, a "Send" button, a check box and a label, run by a second
+/// process.
 struct TestWindow {
-    thread_id: u32,
-    thread: Option<JoinHandle<()>>,
+    server: Child,
     controls: Controls,
 }
 
@@ -120,7 +124,8 @@ fn child(parent: HWND, class: PCWSTR, text: &str, style: i32, (x, y): (i32, i32)
     }
 }
 
-fn run_window(created: mpsc::SyncSender<(u32, Controls)>) {
+/// Opens the test window on this thread, hands its controls to `announce`, then pumps its messages until WM_QUIT.
+fn run_window(announce: impl FnOnce(Controls)) {
     // SAFETY: registers a class and creates windows owned by this thread, then pumps their messages until WM_QUIT.
     unsafe {
         let instance = GetModuleHandleW(PCWSTR::null()).expect("module handle");
@@ -150,7 +155,7 @@ fn run_window(created: mpsc::SyncSender<(u32, Controls)>) {
         };
         let _ = ShowWindow(window, SW_SHOW);
         let _ = SetForegroundWindow(window);
-        created.send((GetCurrentThreadId(), controls)).expect("the test waits");
+        announce(controls);
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&message);
@@ -160,14 +165,46 @@ fn run_window(created: mpsc::SyncSender<(u32, Controls)>) {
     }
 }
 
+/// Set for the second process that only serves the test window.
+const SERVER_VARIABLE: &str = "AGENTHUB_DEVICE_TEST_WINDOW_SERVER";
+/// The line the window process prints, followed by the five control handles.
+const CONTROLS_LINE: &str = "test-window-controls";
+
+/// Not a test of its own: the body of the window process that `TestWindow::open` starts. It does nothing in a normal run.
+#[test]
+#[ignore = "needs a Windows desktop; see the module documentation"]
+fn serve_test_window() {
+    if std::env::var_os(SERVER_VARIABLE).is_none() {
+        return;
+    }
+    run_window(|c| {
+        println!("{CONTROLS_LINE} {} {} {} {} {}", c.field, c.password, c.send, c.check, c.label);
+    });
+}
+
+fn parse_controls(line: &str) -> Option<Controls> {
+    let mut numbers = line.strip_prefix(CONTROLS_LINE)?.split_whitespace().map(str::parse::<isize>);
+    let mut next = || numbers.next()?.ok();
+    Some(Controls { field: next()?, password: next()?, send: next()?, check: next()?, label: next()? })
+}
+
 impl TestWindow {
     fn open() -> Self {
         require_disposable_machine();
-        let (created_tx, created_rx) = mpsc::sync_channel(1);
-        let thread = std::thread::spawn(move || run_window(created_tx));
-        let (thread_id, controls) = created_rx.recv().expect("the window thread reports its window");
-        let test_window = Self { thread_id, thread: Some(thread), controls };
-        // Clicking the window makes it the foreground window even when this process was not allowed to take focus.
+        let mut server = Command::new(std::env::current_exe().expect("this test binary"))
+            .args(["windows::live_tests::serve_test_window", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
+            .env(SERVER_VARIABLE, "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("the window process starts");
+        let output = BufReader::new(server.stdout.take().expect("piped output"));
+        let controls = output
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|line| parse_controls(&line))
+            .expect("the window process reports its controls");
+        let test_window = Self { server, controls };
+        // Clicking the window makes it the foreground window even when its process was not allowed to take focus.
         test_window.click(test_window.field);
         test_window
     }
@@ -191,22 +228,55 @@ impl TestWindow {
         inject(&[OsInput::Move(at), press(true), press(false)]).expect("the click is injected");
     }
 
+    /// The text of a control in the window process; WM_GETTEXT, because GetWindowText reads no other process's controls.
     fn text(&self, control: isize) -> String {
         let mut buffer = [0u16; 256];
-        // SAFETY: the buffer's length is passed with it.
-        let len = unsafe { GetWindowTextW(hwnd(control), &mut buffer) };
-        String::from_utf16_lossy(&buffer[..len.max(0) as usize])
+        // SAFETY: Windows copies at most `buffer.len()` units into the buffer for a standard control.
+        let len = unsafe { SendMessageW(hwnd(control), WM_GETTEXT, Some(WPARAM(buffer.len())), Some(LPARAM(buffer.as_mut_ptr() as isize))) };
+        String::from_utf16_lossy(&buffer[..len.0.clamp(0, buffer.len() as isize) as usize])
+    }
+
+    /// Sets a control's text in the window process, the way its own program would.
+    fn set_text(&self, control: isize, text: &str) {
+        let text = HSTRING::from(text);
+        // SAFETY: Windows copies the NUL-terminated string across to the control's process during the call.
+        unsafe { SendMessageW(hwnd(control), WM_SETTEXT, None, Some(LPARAM(text.as_ptr() as isize))) };
     }
 }
 
 impl Drop for TestWindow {
     fn drop(&mut self) {
-        // SAFETY: posting to the window thread this value owns.
-        let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        // The window process waits for nothing but its end; it may already be gone if a test closed it.
+        let _ = self.server.kill();
+        let _ = self.server.wait();
     }
+}
+
+#[test]
+#[ignore = "needs a Windows desktop; see the module documentation"]
+fn input_into_a_window_of_this_process_is_refused() {
+    require_disposable_machine();
+    let (opened_tx, opened_rx) = mpsc::sync_channel(1);
+    let thread = std::thread::spawn(move || {
+        // SAFETY: plain query.
+        let thread_id = unsafe { GetCurrentThreadId() };
+        run_window(|controls| opened_tx.send((thread_id, controls)).expect("the test waits"));
+    });
+    let (thread_id, controls) = opened_rx.recv().expect("the window thread reports its window");
+    let _pixels = PhysicalPixels::enter();
+    let rect = {
+        let mut rect = RECT::default();
+        // SAFETY: `rect` is a valid out-parameter.
+        unsafe { GetWindowRect(hwnd(controls.send), &mut rect) }.expect("the button has a rectangle");
+        pixel_rect(rect)
+    };
+    let at = OsPoint { x: f64::from(rect.left + rect.width() / 2), y: f64::from(rect.top + rect.height() / 2) };
+    let press = [OsInput::Move(at), OsInput::Button { at, button: MouseButton::Left, down: true, clicks: 1 }];
+    let refused = inject(&press);
+    // SAFETY: posting to the window thread started above.
+    unsafe { PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) }.expect("the window thread is told to stop");
+    thread.join().expect("the window thread ends");
+    assert!(matches!(refused, Err(InjectError::Refused(InputRefusal::OwnWindow))), "{refused:?}");
 }
 
 #[test]
@@ -231,8 +301,7 @@ fn typed_text_and_keys_arrive_in_the_focused_field() {
 fn ui_automation_lists_the_controls_and_never_a_password() {
     let window = TestWindow::open();
     let _pixels = PhysicalPixels::enter();
-    // SAFETY: sets the text of a control of the test window, whose thread answers the message.
-    unsafe { SetWindowTextW(hwnd(window.field), w!("visible text")).expect("the field takes text") };
+    window.set_text(window.field, "visible text");
     let desktop = virtual_desktop();
     let display = OsRect { x: f64::from(desktop.left), y: f64::from(desktop.top), w: f64::from(desktop.width()), h: f64::from(desktop.height()) };
     let foreground = Automation::default().foreground(display, 150).expect("UI Automation answers");
@@ -246,6 +315,24 @@ fn ui_automation_lists_the_controls_and_never_a_password() {
     let password = find(Role::PasswordField).expect("the password field is listed");
     assert_eq!(password.value, None);
     assert!(!format!("{foreground:?}").contains(SECRET));
+}
+
+#[test]
+#[ignore = "needs a Windows desktop; see the module documentation"]
+fn the_element_under_a_click_is_the_control_there_and_nothing_over_plain_text() {
+    let window = TestWindow::open();
+    let _pixels = PhysicalPixels::enter();
+    let automation = Automation::default();
+    let point = |control: isize| {
+        let at = window.centre(control);
+        windows::Win32::Foundation::POINT { x: at.x as i32, y: at.y as i32 }
+    };
+    let send = automation.element_at(point(window.send)).expect("UI Automation answers").expect("the Send button is found");
+    assert_eq!((send.role, send.label.as_str()), (Role::Button, "Send"));
+    assert!(send.frame.w > 0.0 && send.frame.h > 0.0);
+    assert_eq!(automation.element_at(point(window.label)).expect("UI Automation answers"), None);
+    let field = automation.element_at(point(window.field)).expect("UI Automation answers").expect("the field is found");
+    assert_eq!((field.role, field.value), (Role::TextField, None));
 }
 
 #[test]
@@ -446,9 +533,7 @@ fn latency_from_a_screen_change_and_from_input_to_the_captured_frame() {
     let mut drawn = Vec::with_capacity(LATENCY_SAMPLES);
     let mut toggled = Vec::with_capacity(LATENCY_SAMPLES);
     for sample in 0..LATENCY_SAMPLES {
-        let text = HSTRING::from(sample.to_string());
-        // SAFETY: sets the text of a control of the test window, whose thread answers the message.
-        drawn.push(recorder.latency(label, || unsafe { SetWindowTextW(hwnd(window.label), &text).expect("the label takes text") }));
+        drawn.push(recorder.latency(label, || window.set_text(window.label, &sample.to_string())));
         std::thread::sleep(SAMPLE_PAUSE);
         let space = [OsInput::Key { key: KeyCode::Space, down: true }, OsInput::Key { key: KeyCode::Space, down: false }];
         toggled.push(recorder.latency(check, || inject(&space).expect("Space is injected")));

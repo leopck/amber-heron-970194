@@ -2,6 +2,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 
 use agenthub_core::host::SessionInfo;
 
+use crate::error::StopReason;
 use crate::geometry::OsRect;
 
 /// What the person sees of agents and viewers on this device. crates/desktop implements it with click-through
@@ -19,8 +20,10 @@ pub trait Overlay: Send + Sync {
     /// Takes the open question away unanswered: the call was withdrawn or the person stopped the agent.
     fn withdraw_question(&self);
 
-    /// The person pressed Esc twice: end every agent and control session on this device.
-    fn stop_all_sessions(&self);
+    /// The person stopped the agents: they took over during an `act` (`PersonMoved`, `PersonTyped`) or pressed Esc
+    /// twice (`EscapeTwice`). Tell core, so the server withdraws the agents' permission to use this device until it
+    /// is given again; for `EscapeTwice` also end every control session. Called once per stop.
+    fn agents_stopped(&self, reason: StopReason);
 
     /// Who is watching or controlling this device now, for the visible indicator. Empty: nobody.
     fn sessions_changed(&self, sessions: &[SessionInfo]);

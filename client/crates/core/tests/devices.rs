@@ -228,12 +228,18 @@ async fn an_agent_run_asks_once_then_looks_at_the_screen() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let started = std::time::Instant::now();
-    shown.stop_agent_calls();
+    shown.stop_agents();
     let (status, body) = act.await.unwrap();
     assert!(started.elapsed() < Duration::from_secs(3), "the act ended at once");
     assert_ne!(status, 200);
     assert!(body.contains("stopped the agent"), "{body}");
     assert!(shown.devices().await.unwrap().iter().any(|d| d.id == "core-test-shown" && d.allow_agents));
+    // The stop lasts: the run's approval is withdrawn, so it is refused without asking again.
+    let asked_before = host.calls.lock().unwrap().iter().filter(|c| matches!(c, Call::Approve { .. })).count();
+    let (status, answer) = look(run_token(&project.id, &response)).await;
+    assert_eq!(status, 403, "{answer}");
+    let asked_after = host.calls.lock().unwrap().iter().filter(|c| matches!(c, Call::Approve { .. })).count();
+    assert_eq!(asked_after, asked_before, "a stopped run is not asked about again");
     shown.cancel(&turn.id).await.unwrap();
 }
 

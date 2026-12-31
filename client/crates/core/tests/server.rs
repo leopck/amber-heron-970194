@@ -170,12 +170,23 @@ async fn uploads_a_file_and_shows_its_picture() {
     let preview = attachment.preview_url.clone().expect("a PNG has a preview");
     let shown = client.image(&preview, 100, PixelFormat::Bgra).await.unwrap();
     assert_eq!((shown.width, shown.height, shown.pixels.len()), (100, 50, 100 * 50 * 4));
+    assert!(data_dir.join("images").read_dir().unwrap().next().is_some(), "the picture is kept on disk");
+    let copy = data_dir.join("copy.png");
+    let saved = client.download(&attachment.url, &copy, |_| {}).await.unwrap();
+    assert_eq!((saved.bytes, saved.filename.as_deref()), (size, Some("picture.png")));
+    assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&path).unwrap());
+    let elsewhere = client.download("https://example.com/x", &data_dir.join("x"), |_| {}).await;
+    assert!(matches!(elsewhere, Err(Error::Refused(_))), "{elsewhere:?}");
     let turn = client.send(&conversation.id, "chunks=2 delay=5", &[], std::slice::from_ref(&attachment.id)).await.unwrap();
     assert_eq!(turn.attachments.iter().map(|a| a.id.clone()).collect::<Vec<_>>(), [attachment.id]);
     assert!(client.draft_attachments(&conversation.id).await.unwrap().is_empty(), "a sent file is no longer a draft");
     let extra = client.upload(&conversation.id, &path, |_| {}).await.unwrap();
     client.delete_attachment(&extra.id).await.unwrap();
     assert!(client.draft_attachments(&conversation.id).await.unwrap().is_empty());
+
+    client.logout().await.unwrap();
+    assert!(!data_dir.join("images").exists(), "signing out deletes the cached pictures");
+    assert!(client.open_conversation(&conversation.id).await.unwrap().turns.is_empty(), "and the stored history");
 }
 
 #[tokio::test(flavor = "multi_thread")]

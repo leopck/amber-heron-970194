@@ -39,7 +39,8 @@ class ControlService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        overlay = ControlOverlay(this) { atMs -> if (touchGuard.isPerson(atMs)) PersonTookOver.signal() }
+        // A touch while the phone asks a question is the person answering it, not taking over.
+        overlay = ControlOverlay(this) { atMs -> if (!Gates.injection.isAsking && touchGuard.isPerson(atMs)) PersonTookOver.signal() }
         instance = this
         overlay.show(app().connection.hosting.value)
     }
@@ -78,8 +79,18 @@ class ControlService : AccessibilityService() {
 
     // ------------------------------------------------------------ doing things (on a worker thread)
 
-    /** Carries out one step and returns when it is done. */
+    /**
+     * Carries out one step and returns when it is done. Refused while the phone asks the person something, and for
+     * anything aimed at AgentHub's own windows (InjectionGate).
+     */
     fun perform(step: DeviceStep) {
+        val touches = when (step) {
+            is DeviceStep.Gesture -> step.strokes.flatMap { it.path }
+            is DeviceStep.Segment -> listOf(step.segment.from, step.segment.to)
+            else -> emptyList()
+        }
+        val typing = step is DeviceStep.TypeText || step is DeviceStep.EditorKey || step == DeviceStep.ImeEnter
+        Gates.injection.check(touches, ownWindows(), focusInOwnWindow = typing && findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.packageName == packageName)
         when (step) {
             is DeviceStep.Gesture -> dispatch(gestureOf(step.strokes))
             is DeviceStep.Segment -> dispatch(segment(step.segment))
@@ -185,6 +196,11 @@ class ControlService : AccessibilityService() {
         nodes += node
         for (i in 0 until node.childCount) node.getChild(i)?.let { collect(it, index, facts, nodes) }
     }
+
+    /** Where AgentHub's own windows are: its app and this service's overlay. */
+    private fun ownWindows(): List<PixelRect> = windows
+        .filter { it.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY || it.root?.packageName == packageName }
+        .map { window -> Rect().also(window::getBoundsInScreen).let { PixelRect(it.left, it.top, it.right, it.bottom) } }
 
     /** The app in front, for the agent and for confirmations. */
     fun foregroundApp(): String? {

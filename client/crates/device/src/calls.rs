@@ -1,7 +1,8 @@
 //! The agent calls: `look`, `act`, `show` and `approve`.
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use agenthub_core::host::{
     Action, Call, CallAnswer, CancelToken, Mark, MouseButton, ScreenAnswer, ScreenSize,
@@ -15,8 +16,9 @@ use crate::geometry::{Display, OsPoint, PxRect};
 use crate::interrupt::Interrupt;
 use crate::keys::KeyCode;
 use crate::overlay::{ConfirmReply, Overlay, Question};
+use crate::person::Guard;
 use crate::person::PersonMonitor;
-use crate::plan::{Context, Pauses, Plan, Step};
+use crate::plan::{Checkpoint, Context, Pauses, Plan, Step, act_question, key_risks, press_risk};
 use crate::platform::{Foreground, OsInput, Permission, Platform};
 use crate::prompts::{AGENT_NAME_MAX_CHARS, TASK_MAX_CHARS, one_line};
 
@@ -47,7 +49,17 @@ pub(crate) struct Calls {
     /// The elements of the last answer, which ids in the next call refer to.
     elements: Mutex<ElementTable>,
     one_at_a_time: Mutex<()>,
+    asking: AtomicBool,
     timing: Timing,
+}
+
+/// Clears the "asking" flag however the question ends.
+struct Asking<'a>(&'a AtomicBool);
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl Calls {
@@ -65,6 +77,7 @@ impl Calls {
             person,
             elements: Mutex::default(),
             one_at_a_time: Mutex::new(()),
+            asking: AtomicBool::new(false),
             timing,
         }
     }
@@ -119,14 +132,15 @@ impl Calls {
                 self.timing.pauses,
             )?
         };
+        let mut allowed = Vec::new();
         if let Some(question) = plan.question(confirm) {
             self.ask(question, interrupt)?;
+            allowed.clone_from(&plan.recognised);
         }
+        self.run_steps(&plan.steps, confirm, &mut allowed, interrupt)?;
         let settled = {
             let _guard = self.person.guard(Arc::clone(interrupt))?;
-            self.run_steps(&plan.steps, interrupt)?;
-            self.feed
-                .wait_settled(Instant::now(), self.timing.settle, interrupt)?
+            self.feed.wait_settled(self.timing.settle, interrupt)?
         };
         let note = (settled == Settled::StillChanging).then(|| {
             format!(
@@ -165,9 +179,17 @@ impl Calls {
         self.ask(question, interrupt).is_ok()
     }
 
+    /// Whether the person is being asked something now; all injected input waits meanwhile, so nothing but the
+    /// person can answer.
+    pub fn is_asking(&self) -> bool {
+        self.asking.load(Ordering::SeqCst)
+    }
+
     /// Waits for the person to allow `question`.
     fn ask(&self, question: Question, interrupt: &Interrupt) -> Result<()> {
         let (reply, answer) = ConfirmReply::new();
+        self.asking.store(true, Ordering::SeqCst);
+        let _asking = Asking(&self.asking);
         self.overlay.ask(question, reply);
         loop {
             if let Err(reason) = interrupt.check() {
@@ -184,11 +206,31 @@ impl Calls {
         }
     }
 
-    fn run_steps(&self, steps: &[Step], interrupt: &Interrupt) -> Result<()> {
+    /// Runs `steps` with the person watched for takeover. `allowed` holds what the person already allowed in this
+    /// call.
+    fn run_steps(
+        &self,
+        steps: &[Step],
+        confirm: Option<&str>,
+        allowed: &mut Vec<String>,
+        interrupt: &Arc<Interrupt>,
+    ) -> Result<()> {
         let mut held = Held::default();
+        let mut guard = Some(self.person.guard(Arc::clone(interrupt))?);
         let result = steps.iter().try_for_each(|step| {
             interrupt.check()?;
-            self.run_step(step, &mut held, interrupt)
+            match step {
+                Step::Check(checkpoint) => {
+                    self.check(checkpoint, confirm, allowed, &mut guard, interrupt)
+                }
+                Step::Inject(input) => {
+                    self.platform.inject(std::slice::from_ref(input))?;
+                    held.note(input);
+                    Ok(())
+                }
+                Step::Pause(duration) => Ok(interrupt.sleep(*duration)?),
+                Step::Open(target) => self.platform.open(target),
+            }
         });
         if result.is_err() && !held.is_empty() {
             // Nothing may stay pressed after a stop. The stop itself is what the agent must hear about, so a failing
@@ -198,16 +240,49 @@ impl Calls {
         result
     }
 
-    fn run_step(&self, step: &Step, held: &mut Held, interrupt: &Interrupt) -> Result<()> {
-        match step {
-            Step::Inject(input) => {
-                self.platform.inject(std::slice::from_ref(input))?;
-                held.note(input);
-                Ok(())
-            }
-            Step::Pause(duration) => Ok(interrupt.sleep(*duration)?),
-            Step::Open(target) => self.platform.open(target),
+    /// Looks at what the next press or key would do now, and asks the person about anything consequential they have
+    /// not allowed yet in this call.
+    fn check<'a>(
+        &'a self,
+        checkpoint: &Checkpoint,
+        confirm: Option<&str>,
+        allowed: &mut Vec<String>,
+        guard: &mut Option<Guard<'a>>,
+        interrupt: &Arc<Interrupt>,
+    ) -> Result<()> {
+        let new: Vec<String> = self
+            .risks_now(checkpoint)?
+            .into_iter()
+            .filter(|risk| !allowed.contains(risk))
+            .collect();
+        if new.is_empty() {
+            return Ok(());
         }
+        let Some(question) = act_question(new.clone(), confirm) else {
+            return Ok(());
+        };
+        // The person answers with the mouse and keyboard, which must not count as taking over.
+        *guard = None;
+        self.ask(question, interrupt).map_err(|error| match error {
+            DeviceError::Refused => DeviceError::RefusedPartway,
+            other => other,
+        })?;
+        allowed.extend(new);
+        *guard = Some(self.person.guard(Arc::clone(interrupt))?);
+        Ok(())
+    }
+
+    fn risks_now(&self, checkpoint: &Checkpoint) -> Result<Vec<String>> {
+        let focus = self.platform.focus()?;
+        Ok(match checkpoint {
+            Checkpoint::Press { at } => self
+                .platform
+                .element_at(*at)?
+                .and_then(|element| press_risk(&element, &focus))
+                .into_iter()
+                .collect(),
+            Checkpoint::Key { key, typed } => key_risks(*key, typed, &focus),
+        })
     }
 
     fn answer(

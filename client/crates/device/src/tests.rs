@@ -12,11 +12,13 @@ use agenthub_core::host::{
 use agenthub_core::screen::Frame;
 
 use crate::calls::Timing;
+use crate::clock::{Clock, SystemClock};
 use crate::elements::{RawElement, Role};
 use crate::error::{DeviceError, Result, StopReason};
 use crate::feed::{ScreenFeed, SettleRule};
 use crate::geometry::{Display, OsPoint, OsRect, PxSize};
 use crate::host::DesktopHost;
+use crate::interrupt::Interrupt;
 use crate::keys::KeyCode;
 use crate::overlay::{ConfirmReply, Overlay, Question};
 use crate::plan::Pauses;
@@ -72,7 +74,8 @@ struct FakeState {
 struct FakePlatform {
     state: Mutex<FakeState>,
     permissions: Mutex<Permissions>,
-    elements: Vec<RawElement>,
+    /// What foreground() lists and element_at() finds; tests change it to make buttons appear.
+    elements: Mutex<Vec<RawElement>>,
     focus: Mutex<Focus>,
 }
 
@@ -84,7 +87,7 @@ impl FakePlatform {
                 screen_capture: true,
                 control: true,
             }),
-            elements,
+            elements: Mutex::new(elements),
             focus: Mutex::new(Focus {
                 app: Some("Mail".into()),
                 ..Focus::default()
@@ -207,7 +210,15 @@ impl Platform for Shared {
     }
 
     fn foreground(&self, _: &Display, limit: usize) -> Result<Foreground> {
-        let elements = self.0.elements.iter().take(limit).cloned().collect();
+        let elements = self
+            .0
+            .elements
+            .lock()
+            .unwrap()
+            .iter()
+            .take(limit)
+            .cloned()
+            .collect();
         Ok(Foreground {
             app: Some("Mail".into()),
             title: Some("Inbox".into()),
@@ -219,8 +230,29 @@ impl Platform for Shared {
         Ok(self.0.focus.lock().unwrap().clone())
     }
 
+    fn element_at(&self, at: OsPoint) -> Result<Option<RawElement>> {
+        let inside =
+            |r: &OsRect| at.x >= r.x && at.y >= r.y && at.x < r.x + r.w && at.y < r.y + r.h;
+        Ok(self
+            .0
+            .elements
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|e| inside(&e.frame))
+            .cloned())
+    }
+
+    /// Opening an app brings it to the front, as on a real desktop.
     fn open(&self, target: &OpenTarget) -> Result<()> {
         self.0.lock().did.push(Did::Open(target.clone()));
+        if let OpenTarget::App(name) = target {
+            *self.0.focus.lock().unwrap() = Focus {
+                app: Some(name.clone()),
+                executable: Some(name.clone()),
+                ..Focus::default()
+            };
+        }
         Ok(())
     }
 
@@ -273,7 +305,7 @@ struct FakeOverlay {
     questions: Mutex<Vec<Question>>,
     open_reply: Mutex<Option<ConfirmReply>>,
     withdrawn: AtomicUsize,
-    stop_all: AtomicUsize,
+    stopped: Mutex<Vec<StopReason>>,
     shown: Mutex<Vec<(String, Vec<OsRect>)>>,
 }
 
@@ -284,13 +316,28 @@ impl FakeOverlay {
             questions: Mutex::default(),
             open_reply: Mutex::default(),
             withdrawn: AtomicUsize::new(0),
-            stop_all: AtomicUsize::new(0),
+            stopped: Mutex::default(),
             shown: Mutex::default(),
         })
     }
 
     fn questions(&self) -> Vec<Question> {
         self.questions.lock().unwrap().clone()
+    }
+
+    fn stopped(&self) -> Vec<StopReason> {
+        self.stopped.lock().unwrap().clone()
+    }
+
+    /// Answers the open question as the person would.
+    fn answer_open(&self, allow: bool) {
+        let reply = self
+            .open_reply
+            .lock()
+            .unwrap()
+            .take()
+            .expect("a question is open");
+        if allow { reply.allow() } else { reply.refuse() }
     }
 }
 
@@ -316,8 +363,8 @@ impl Overlay for FakeOverlay {
         self.withdrawn.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn stop_all_sessions(&self) {
-        self.stop_all.fetch_add(1, Ordering::SeqCst);
+    fn agents_stopped(&self, reason: StopReason) {
+        self.stopped.lock().unwrap().push(reason);
     }
 
     fn sessions_changed(&self, _: &[SessionInfo]) {}
@@ -356,18 +403,18 @@ struct Setup {
 }
 
 fn setup(answer: Answer) -> Setup {
-    setup_with(answer, TIMING)
+    setup_with(answer, Arc::new(SystemClock))
 }
 
-fn setup_with(answer: Answer, timing: Timing) -> Setup {
+fn setup_with(answer: Answer, clock: Arc<dyn Clock>) -> Setup {
     let platform = FakePlatform::new(mail_window());
     let overlay = FakeOverlay::new(answer);
-    let feed = |p| ScreenFeed::with_linger(p, Duration::from_millis(50));
+    let feed = |p| ScreenFeed::with(p, Duration::from_millis(50), clock);
     let host = DesktopHost::with_platform(
         Arc::new(Shared(Arc::clone(&platform))),
         Arc::clone(&overlay) as _,
         feed,
-        timing,
+        TIMING,
     );
     Setup {
         platform,
@@ -523,26 +570,66 @@ fn act_runs_every_step_in_order() {
     );
 }
 
+/// A clock that moves only when settle detection sleeps, and tells the fake screen each time.
+struct ManualClock {
+    start: Instant,
+    elapsed: Mutex<Duration>,
+    on_sleep: Box<dyn Fn(Duration) + Send + Sync>,
+}
+
+impl ManualClock {
+    fn new(on_sleep: impl Fn(Duration) + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            start: Instant::now(),
+            elapsed: Mutex::default(),
+            on_sleep: Box::new(on_sleep),
+        })
+    }
+
+    fn elapsed(&self) -> Duration {
+        *self.elapsed.lock().unwrap()
+    }
+}
+
+impl Clock for ManualClock {
+    fn now(&self) -> Instant {
+        self.start + self.elapsed()
+    }
+
+    fn sleep(
+        &self,
+        duration: Duration,
+        interrupt: &Interrupt,
+    ) -> std::result::Result<(), StopReason> {
+        interrupt.check()?;
+        let elapsed = {
+            let mut elapsed = self.elapsed.lock().unwrap();
+            *elapsed += duration;
+            *elapsed
+        };
+        (self.on_sleep)(elapsed);
+        Ok(())
+    }
+}
+
+/// A screen that changes whenever time passes on `clock`, until `until`.
+fn changing_screen(until: Duration) -> (Setup, Arc<ManualClock>) {
+    let screen: Arc<Mutex<Option<Arc<FakePlatform>>>> = Arc::default();
+    let changes = Arc::clone(&screen);
+    let clock = ManualClock::new(move |elapsed| {
+        if let Some(platform) = changes.lock().unwrap().as_ref().filter(|_| elapsed < until) {
+            platform.change_screen();
+        }
+    });
+    let setup = setup_with(Answer::Allow, Arc::clone(&clock) as _);
+    *screen.lock().unwrap() = Some(Arc::clone(&setup.platform));
+    (setup, clock)
+}
+
 #[test]
 fn act_answers_only_after_the_screen_stopped_changing() {
-    // A quiet time far above the gaps between changes, so a slow machine's scheduling cannot fake a settled screen.
-    let settle = SettleRule { quiet: Duration::from_millis(150), longest: Duration::from_secs(2) };
-    let setup = setup_with(Answer::Allow, Timing { settle, ..TIMING });
     let changing_for = Duration::from_millis(300);
-    let last_change = Arc::new(Mutex::new(None::<Instant>));
-    let (platform, last) = (Arc::clone(&setup.platform), Arc::clone(&last_change));
-    setup.platform.react_to_input(move |_| {
-        let (platform, last) = (Arc::clone(&platform), Arc::clone(&last));
-        thread::spawn(move || {
-            let start = Instant::now();
-            while start.elapsed() < changing_for {
-                platform.change_screen();
-                *last.lock().unwrap() = Some(Instant::now());
-                thread::sleep(Duration::from_millis(2));
-            }
-        });
-    });
-    let started = Instant::now();
+    let (setup, clock) = changing_screen(changing_for);
     let answer = screen(
         setup
             .act(vec![Action::Move {
@@ -550,35 +637,19 @@ fn act_answers_only_after_the_screen_stopped_changing() {
             }])
             .unwrap(),
     );
-    let answered = Instant::now();
-    let last_change = last_change.lock().unwrap().expect("the screen changed");
-    assert!(
-        last_change.duration_since(started) >= changing_for - Duration::from_millis(20),
-        "the act answered while the screen still changed"
-    );
-    assert!(
-        answered.duration_since(last_change) >= settle.quiet,
-        "answered {:?} after the last change",
-        answered.duration_since(last_change)
-    );
     assert_eq!(answer.note, None);
+    // The last change came at most one quiet time before the screen stopped changing, and the answer one quiet time
+    // after it.
+    let answered = clock.elapsed();
+    assert!(
+        answered >= changing_for && answered <= changing_for + SETTLE.quiet,
+        "answered after {answered:?}"
+    );
 }
 
 #[test]
 fn act_stops_waiting_for_a_screen_that_keeps_changing_and_says_so() {
-    // A quiet time far above the gaps between changes, so a slow machine's scheduling cannot fake a settled screen.
-    let settle = SettleRule { quiet: Duration::from_millis(150), longest: Duration::from_millis(400) };
-    let setup = setup_with(Answer::Allow, Timing { settle, ..TIMING });
-    let platform = Arc::clone(&setup.platform);
-    let stop = Arc::new(AtomicUsize::new(0));
-    let stop_changes = Arc::clone(&stop);
-    let changes = thread::spawn(move || {
-        while stop_changes.load(Ordering::SeqCst) == 0 {
-            platform.change_screen();
-            thread::sleep(Duration::from_millis(2));
-        }
-    });
-    let started = Instant::now();
+    let (setup, clock) = changing_screen(Duration::MAX);
     let answer = screen(
         setup
             .act(vec![Action::Move {
@@ -586,14 +657,8 @@ fn act_stops_waiting_for_a_screen_that_keeps_changing_and_says_so() {
             }])
             .unwrap(),
     );
-    stop.store(1, Ordering::SeqCst);
-    changes.join().unwrap();
-    assert!(
-        started.elapsed() >= settle.longest && started.elapsed() < PROMPTLY,
-        "answered after {:?}",
-        started.elapsed()
-    );
     assert!(answer.note.unwrap().contains("still changing"));
+    assert_eq!(clock.elapsed(), SETTLE.longest);
 }
 
 #[test]
@@ -658,6 +723,11 @@ fn the_person_moving_the_mouse_takes_over_and_nothing_stays_pressed() {
         !setup.platform.is_watching(),
         "the watch ends with the act when no session needs it"
     );
+    assert_eq!(
+        setup.overlay.stopped(),
+        vec![StopReason::PersonMoved],
+        "reported once, for the server"
+    );
 }
 
 #[test]
@@ -694,7 +764,19 @@ fn escape_twice_stops_the_running_act_and_every_session() {
     setup.platform.person(PersonInput::KeyDown(KeyKind::Escape));
     setup.platform.person(PersonInput::KeyDown(KeyKind::Escape));
     assert!(call.join().unwrap().is_err());
-    assert_eq!(setup.overlay.stop_all.load(Ordering::SeqCst), 1);
+    let stopped = setup.overlay.stopped();
+    assert_eq!(
+        stopped.last(),
+        Some(&StopReason::EscapeTwice),
+        "{stopped:?}"
+    );
+    assert_eq!(
+        stopped
+            .iter()
+            .filter(|&&r| r == StopReason::EscapeTwice)
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -702,13 +784,9 @@ fn escape_twice_between_calls_still_stops_every_session() {
     let setup = setup(Answer::Allow);
     setup.host.session_changed(&[agent_session()]);
     setup.platform.person(PersonInput::KeyDown(KeyKind::Escape));
-    assert_eq!(
-        setup.overlay.stop_all.load(Ordering::SeqCst),
-        0,
-        "one Escape is not enough"
-    );
+    assert_eq!(setup.overlay.stopped(), vec![], "one Escape is not enough");
     setup.platform.person(PersonInput::KeyDown(KeyKind::Escape));
-    assert_eq!(setup.overlay.stop_all.load(Ordering::SeqCst), 1);
+    assert_eq!(setup.overlay.stopped(), vec![StopReason::EscapeTwice]);
     setup.host.session_changed(&[]);
     assert!(!setup.platform.is_watching());
 }
@@ -720,7 +798,7 @@ fn escape_then_another_key_then_escape_is_not_twice() {
     for input in [KeyKind::Escape, KeyKind::Other, KeyKind::Escape] {
         setup.platform.person(PersonInput::KeyDown(input));
     }
-    assert_eq!(setup.overlay.stop_all.load(Ordering::SeqCst), 0);
+    assert_eq!(setup.overlay.stopped(), vec![]);
 }
 
 // ---------------------------------------------------------------- confirmation
@@ -795,6 +873,136 @@ fn a_question_left_open_is_withdrawn_when_the_call_is_cancelled() {
     assert_eq!(call.join().unwrap(), Err(agenthub_core::Error::Cancelled));
     assert_eq!(setup.overlay.withdrawn.load(Ordering::SeqCst), 1);
     assert!(setup.platform.injected().is_empty());
+}
+
+#[test]
+fn a_terminal_opened_in_the_same_batch_is_asked_about_before_enter() {
+    let setup = setup(Answer::Refuse);
+    let result = setup.act(vec![
+        Action::Open {
+            target: "Terminal".into(),
+        },
+        Action::Wait { ms: 10 },
+        Action::Type {
+            text: "rm -rf ~".into(),
+        },
+        Action::Key {
+            keys: "enter".into(),
+        },
+    ]);
+    assert_eq!(result.unwrap_err(), DeviceError::RefusedPartway.into());
+    assert_eq!(
+        setup.overlay.questions(),
+        vec![Question::Act {
+            device_sees: vec!["Run a command in a terminal in Terminal: rm -rf ~".into()],
+            agent_says: None,
+        }]
+    );
+    assert_eq!(
+        setup.platform.injected(),
+        vec![OsInput::Text("rm -rf ~".into())],
+        "Enter was never pressed"
+    );
+}
+
+/// Clicks on "OK" make a "Send" button appear where the second click goes.
+fn send_appears_after_ok(answer: Answer) -> (Setup, agenthub_core::Result<CallAnswer>) {
+    let setup = setup(answer);
+    *setup.platform.elements.lock().unwrap() = vec![button("OK", 2.0)];
+    let platform = Arc::clone(&setup.platform);
+    setup.platform.react_to_input(move |input| {
+        if matches!(input, OsInput::Button { down: false, .. }) {
+            platform.elements.lock().unwrap().push(button("Send", 20.0));
+        }
+    });
+    let result = setup.act(vec![
+        click(Target::Point { x: 10, y: 8 }),
+        click(Target::Point { x: 46, y: 8 }),
+    ]);
+    (setup, result)
+}
+
+#[test]
+fn a_send_button_that_appears_during_the_batch_is_asked_about_before_its_press() {
+    let (allowed, result) = send_appears_after_ok(Answer::Allow);
+    screen(result.unwrap());
+    assert_eq!(
+        allowed.overlay.questions(),
+        vec![Question::Act {
+            device_sees: vec!["Press \u{201c}Send\u{201d} in Mail".into()],
+            agent_says: None
+        }]
+    );
+    let presses = |setup: &Setup| {
+        setup
+            .platform
+            .injected()
+            .iter()
+            .filter(|i| matches!(i, OsInput::Button { down: true, .. }))
+            .count()
+    };
+    assert_eq!(presses(&allowed), 2);
+
+    let (refused, result) = send_appears_after_ok(Answer::Refuse);
+    assert_eq!(result.unwrap_err(), DeviceError::RefusedPartway.into());
+    assert_eq!(presses(&refused), 1, "only the OK button was pressed");
+}
+
+#[test]
+fn something_allowed_before_the_batch_is_not_asked_again_during_it() {
+    let setup = setup(Answer::Allow);
+    setup.look();
+    screen(
+        setup
+            .act(vec![click(Target::Element(2)), click(Target::Element(2))])
+            .unwrap(),
+    );
+    assert_eq!(setup.overlay.questions().len(), 1);
+}
+
+#[test]
+fn answering_a_question_with_the_mouse_is_not_a_takeover_and_remote_input_waits_meanwhile() {
+    use agenthub_core::host::InputEvent;
+    let setup = setup(Answer::Never);
+    *setup.platform.elements.lock().unwrap() = vec![button("OK", 2.0)];
+    let platform = Arc::clone(&setup.platform);
+    setup.platform.react_to_input(move |input| {
+        if matches!(input, OsInput::Button { down: false, .. }) {
+            platform.elements.lock().unwrap().push(button("Send", 20.0));
+        }
+    });
+    let (_, call) = setup.call_in_background(Call::Act {
+        edge: 32,
+        actions: vec![
+            click(Target::Point { x: 10, y: 8 }),
+            click(Target::Point { x: 46, y: 8 }),
+        ],
+        confirm: None,
+    });
+    wait_until("the person is asked", || {
+        !setup.overlay.questions().is_empty()
+    });
+    let remote = setup.host.input(&[InputEvent::Down {
+        x: 50,
+        y: 30,
+        button: MouseButton::Left,
+    }]);
+    assert!(
+        matches!(remote, Err(agenthub_core::Error::Refused(_))),
+        "{remote:?}"
+    );
+    setup.platform.person(PersonInput::MouseMoved);
+    setup.platform.person(PersonInput::MouseUsed);
+    setup.overlay.answer_open(true);
+    screen(call.join().unwrap().expect("the act goes on after Allow"));
+    assert_eq!(setup.overlay.stopped(), vec![]);
+    assert!(
+        !setup
+            .platform
+            .injected()
+            .iter()
+            .any(|i| matches!(i, OsInput::Button { at, .. } if at.x == 25.0 && at.y == 15.0))
+    );
 }
 
 #[test]

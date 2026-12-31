@@ -82,19 +82,19 @@ impl Store {
         Ok(Self { connection: Arc::new(Mutex::new(connection)) })
     }
 
-    /// Empties the store when `user` is not the person whose data it holds.
-    pub(crate) fn belongs_to(&self, user: &str) -> Result<()> {
+    /// Empties the store when `user` is not the person whose data it holds. Returns whether it did.
+    pub(crate) fn belongs_to(&self, user: &str) -> Result<bool> {
         let mut connection = lock(&self.connection);
         let owner: Option<String> =
             connection.query_row("SELECT value FROM settings WHERE key = ?1", [USER_KEY], |r| r.get(0)).optional()?;
         if owner.as_deref() == Some(user) {
-            return Ok(());
+            return Ok(false);
         }
         let transaction = connection.transaction()?;
         transaction.execute_batch("DELETE FROM projects; DELETE FROM conversations; DELETE FROM turns; DELETE FROM histories;")?;
         transaction.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![USER_KEY, user])?;
         transaction.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn clear(&self) -> Result<()> {
@@ -298,11 +298,11 @@ mod tests {
     #[test]
     fn forgets_everything_when_another_person_signs_in() {
         let store = Store::in_memory().unwrap();
-        store.belongs_to("alice").unwrap();
+        assert!(store.belongs_to("alice").unwrap());
         store.save_turns(&[turn("t1", 1)]).unwrap();
-        store.belongs_to("alice").unwrap();
+        assert!(!store.belongs_to("alice").unwrap());
         assert_eq!(store.turns("c", None, 10).unwrap().turns.len(), 1);
-        store.belongs_to("bob").unwrap();
+        assert!(store.belongs_to("bob").unwrap());
         assert!(store.turns("c", None, 10).unwrap().turns.is_empty());
     }
 }

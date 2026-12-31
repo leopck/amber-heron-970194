@@ -69,6 +69,29 @@ pub fn is_pressable(control_type: i32) -> bool {
     role_of(control_type, false).is_some_and(Role::is_pressable)
 }
 
+/// The element for a check before a click: `Some` for an enabled control of an interactable type. Its value is left
+/// out; the check needs only what the control is called.
+pub fn clickable_element(element: UiaElement) -> Option<RawElement> {
+    if !element.enabled {
+        return None;
+    }
+    let role = role_of(element.control_type, element.password)?;
+    Some(RawElement { role, label: element.name, value: None, focused: element.focused, frame: element.bounds })
+}
+
+/// What a click would press among the elements under the pointer, innermost first: the first button, link or menu
+/// item (a click on its text or picture presses it), else the first interactable element.
+pub fn element_under_click(innermost_first: impl IntoIterator<Item = UiaElement>) -> Option<RawElement> {
+    let mut first_interactable = None;
+    for element in innermost_first.into_iter().filter_map(clickable_element) {
+        if element.role.is_pressable() {
+            return Some(element);
+        }
+        first_interactable.get_or_insert(element);
+    }
+    first_interactable
+}
+
 /// A Win32 control's text as a person reads it: `&` marks the underlined access key and `&&` is a literal `&`.
 pub fn without_access_key(text: &str) -> String {
     let mut label = String::with_capacity(text.len());
@@ -170,6 +193,29 @@ mod tests {
         assert!(is_pressable(control_type::MENU_ITEM));
         assert!(!is_pressable(control_type::EDIT));
         assert!(!is_pressable(control_type::CHECK_BOX));
+    }
+
+    #[test]
+    fn a_click_on_a_buttons_text_presses_the_button_even_inside_a_list_item() {
+        const TEXT: i32 = 50020;
+        let hit = [element(TEXT, "Send"), element(control_type::BUTTON, "Send"), element(control_type::LIST_ITEM, "Message")];
+        let pressed = element_under_click(hit).expect("something is under the click");
+        assert_eq!((pressed.role, pressed.label.as_str()), (Role::Button, "Send"));
+    }
+
+    #[test]
+    fn without_a_button_the_first_interactable_element_is_under_the_click() {
+        let hit = [element(control_type::EDIT, "To"), element(control_type::LIST_ITEM, "Row")];
+        assert_eq!(element_under_click(hit).map(|e| e.role), Some(Role::TextField));
+    }
+
+    #[test]
+    fn disabled_and_decorative_elements_are_not_under_the_click_and_values_are_left_out() {
+        const PANE: i32 = 50033;
+        let disabled = UiaElement { enabled: false, ..element(control_type::BUTTON, "Send") };
+        assert_eq!(element_under_click([disabled, element(PANE, "Pane")]), None);
+        let field = UiaElement { value: Some("secret draft".into()), ..element(control_type::EDIT, "Body") };
+        assert_eq!(element_under_click([field]).and_then(|e| e.value), None);
     }
 
     #[test]

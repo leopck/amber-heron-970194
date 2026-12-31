@@ -14,6 +14,7 @@ import com.agenthub.kit.PixelSize
 import com.agenthub.kit.RemoteInput
 import com.agenthub.kit.control.Call
 import com.agenthub.kit.control.CaptureGeometry
+import com.agenthub.kit.control.InjectionRefusedException
 import com.agenthub.kit.control.ViewerInputPlanner
 import com.agenthub.kit.model.SessionInfo
 import com.agenthub.kit.model.SessionKind
@@ -40,7 +41,7 @@ class PhoneHostImpl(context: Context, private val settings: Settings) : PhoneHos
     init {
         PersonTookOver.listen { atMs ->
             agent.personTookOver(atMs)
-            context.app.connection.core.value?.stopAgentCalls()
+            context.app.connection.core.value?.stopAgents()
         }
     }
 
@@ -76,6 +77,8 @@ class PhoneHostImpl(context: Context, private val settings: Settings) : PhoneHos
                         service.perform(step)
                     } catch (e: ControlUnavailableException) {
                         android.util.Log.i("AgentHub", "Viewer input not carried out: ${e.message}")
+                    } catch (e: InjectionRefusedException) {
+                        android.util.Log.i("AgentHub", "Viewer input refused: ${e.message}")
                     }
                 }
             }

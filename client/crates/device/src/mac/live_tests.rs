@@ -30,11 +30,12 @@ use serde_json::Value;
 
 use super::capture::{MacCapture, Pacing};
 use super::display::main_display;
-use super::elements::{focus, foreground, system_wide_focus};
+use super::elements::{element_at, focus, foreground, system_wide_focus};
 use super::input::Injector;
 use super::permissions;
 use super::watch::EventTapWatch;
 use super::{MacPlatform, instant_at_host_seconds};
+use crate::clock::SystemClock;
 use crate::elements::Role;
 use crate::error::DeviceError;
 use crate::feed::ScreenFeed;
@@ -676,7 +677,7 @@ fn the_capture_ends_after_the_idle_time_following_a_call() {
     require_disposable_mac();
     let mut window = TestWindow::open();
     let platform: Arc<dyn Platform> = Arc::new(MacPlatform::new(Box::new(Vec::new)));
-    let feed = ScreenFeed::with_linger(platform, Duration::from_secs(1));
+    let feed = ScreenFeed::with(platform, Duration::from_secs(1), Arc::new(SystemClock));
     let interrupt = Interrupt::new(CancelToken::new());
     {
         let _call = feed.begin_call().expect("the capture starts");
@@ -1013,4 +1014,15 @@ fn elements_include_the_fields_without_the_password_and_the_default_button() {
     report(format!("focus: {focused:?}"));
     assert_eq!(focused.executable.as_deref(), Some(WINDOW_NAME));
     assert_eq!(focused.default_button.as_deref(), Some("Send"));
+
+    let under =
+        element_at(centre(window.frame("send"))).expect("the element under the point is read");
+    report(format!("element at the Send button's centre: {under:?}"));
+    let under = under.expect("an element under the Send button");
+    assert_eq!((under.role, under.label.as_str()), (Role::Button, "Send"));
+    let pad = element_at(centre(window.frame("pad"))).expect("the element under the point is read");
+    assert!(
+        pad.as_ref().is_none_or(|e| !e.role.is_pressable()),
+        "the pad is no button: {pad:?}"
+    );
 }

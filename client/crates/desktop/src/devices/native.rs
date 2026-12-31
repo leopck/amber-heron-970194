@@ -1,0 +1,156 @@
+//! What gpui does not offer for the overlay and the assistant bar: windows that stay out of screen captures, never
+//! take the keyboard from the app being operated, let clicks through, and hide without closing.
+/// How an overlay window treats the mouse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Clicks {
+    /// Every click reaches the window below (the frames of `show`).
+    PassThrough,
+    /// The window's own buttons take clicks (indicator, questions).
+    Taken,
+}
+
+pub use imp::{give_keyboard_back, make_overlay, set_shown, window_number};
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use gpui::Window;
+    use objc2::msg_send;
+    use objc2::runtime::{AnyObject, Bool};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    use super::Clicks;
+
+    /// `NSWindowSharingNone`: left out of the legacy capture APIs; ScreenCaptureKit leaves the window out through
+    /// `Overlay::excluded_windows`.
+    const SHARING_NONE: usize = 0;
+
+    fn ns_window(window: &Window) -> Option<*mut AnyObject> {
+        let handle = window.window_handle().ok()?;
+        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else { return None };
+        let view = appkit.ns_view.as_ptr().cast::<AnyObject>();
+        // SAFETY: gpui's window handle holds a live NSView on the main thread, where this runs.
+        let ns_window: *mut AnyObject = unsafe { msg_send![view, window] };
+        (!ns_window.is_null()).then_some(ns_window)
+    }
+
+    /// Configures a gpui pop-up panel (non-activating, above other windows, on every space) as an overlay window.
+    pub fn make_overlay(window: &Window, clicks: Clicks) {
+        let Some(ns_window) = ns_window(window) else { return };
+        let ignores = Bool::new(clicks == Clicks::PassThrough);
+        // SAFETY: plain NSWindow/NSPanel setters on a live window, on the main thread.
+        unsafe {
+            let _: () = msg_send![ns_window, setSharingType: SHARING_NONE];
+            let _: () = msg_send![ns_window, setIgnoresMouseEvents: ignores];
+            // A panel hides when its app is not active, and the app being operated is the active one.
+            let _: () = msg_send![ns_window, setHidesOnDeactivate: Bool::NO];
+            let _: () = msg_send![ns_window, setCanHide: Bool::NO];
+            // Clicking a button must not make the panel the key window, which would take the keyboard.
+            let _: () = msg_send![ns_window, setBecomesKeyOnlyIfNeeded: Bool::YES];
+        }
+    }
+
+    pub fn set_shown(window: &Window, shown: bool) {
+        let Some(ns_window) = ns_window(window) else { return };
+        // SAFETY: ordering a live window in or out, on the main thread; never makes it key.
+        unsafe {
+            if shown {
+                let _: () = msg_send![ns_window, orderFrontRegardless];
+            } else {
+                let _: () = msg_send![ns_window, orderOut: std::ptr::null::<AnyObject>()];
+            }
+        }
+    }
+
+    /// The CGWindowID, which ScreenCaptureKit is told to leave out.
+    pub fn window_number(window: &Window) -> Option<u32> {
+        let ns_window = ns_window(window)?;
+        // SAFETY: a getter on a live window.
+        let number: isize = unsafe { msg_send![ns_window, windowNumber] };
+        u32::try_from(number).ok()
+    }
+
+    /// The assistant bar stops being the key window, so typing goes to the app being operated again, and stays on
+    /// the screen.
+    pub fn give_keyboard_back(window: &Window) {
+        set_shown(window, false);
+        set_shown(window, true);
+    }
+}
+
+#[cfg(windows)]
+mod imp {
+    use std::cell::Cell;
+
+    use gpui::Window;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, LWA_ALPHA, SW_HIDE, SW_SHOWNOACTIVATE, SetForegroundWindow,
+        SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+    };
+
+    use super::Clicks;
+
+    thread_local! {
+        /// The window that had the keyboard before the assistant bar took it.
+        static BEFORE_BAR: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
+    }
+
+    fn hwnd(window: &Window) -> Option<HWND> {
+        let handle = window.window_handle().ok()?;
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else { return None };
+        Some(win32.hwnd.get() as HWND)
+    }
+
+    pub fn make_overlay(window: &Window, clicks: Clicks) {
+        let Some(hwnd) = hwnd(window) else { return };
+        let mut extra = WS_EX_NOACTIVATE;
+        if clicks == Clicks::PassThrough {
+            extra |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
+        }
+        // SAFETY: style changes on a live top-level window owned by this thread.
+        unsafe {
+            if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0 {
+                log::warn!("an overlay window could not be left out of screen captures");
+            }
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | extra as isize);
+            if clicks == Clicks::PassThrough {
+                SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+            }
+        }
+    }
+
+    pub fn set_shown(window: &Window, shown: bool) {
+        let Some(hwnd) = hwnd(window) else { return };
+        // SAFETY: showing or hiding a live window without activating it.
+        unsafe { ShowWindow(hwnd, if shown { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
+    }
+
+    /// Windows leaves these windows out of captures by itself (`WDA_EXCLUDEFROMCAPTURE`).
+    pub fn window_number(_: &Window) -> Option<u32> {
+        None
+    }
+
+    /// Remembers the window that has the keyboard now, before the bar takes it.
+    pub fn note_keyboard_owner() {
+        // SAFETY: a plain query.
+        let owner = unsafe { GetForegroundWindow() };
+        BEFORE_BAR.with(|before| before.set(owner));
+    }
+
+    pub fn give_keyboard_back(_: &Window) {
+        let owner = BEFORE_BAR.with(Cell::get);
+        if !owner.is_null() {
+            // SAFETY: this process has the foreground, so it may hand it on; a stale handle only fails.
+            unsafe { SetForegroundWindow(owner) };
+        }
+    }
+}
+
+/// Remembers which window has the keyboard before the assistant bar opens (Windows hands it back to that one).
+pub fn note_keyboard_owner() {
+    #[cfg(windows)]
+    imp::note_keyboard_owner();
+}

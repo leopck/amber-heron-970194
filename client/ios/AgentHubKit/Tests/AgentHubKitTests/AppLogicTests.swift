@@ -78,23 +78,54 @@ struct RouteTests {
 }
 
 struct ServerAddressTests {
-    @Test func aBareNameGetsHTTPS() throws {
-        #expect(try ServerAddress.parse("  agenthub.example.com/p/1 ") == URL(string: "https://agenthub.example.com"))
+    @Test func addsHTTPSWhenNoSchemeIsTyped() throws {
+        #expect(try ServerAddress.parse("  hub.example.invalid ") == URL(string: "https://hub.example.invalid/"))
+        #expect(try ServerAddress.parse("hub.example.invalid:8443/") == URL(string: "https://hub.example.invalid:8443/"))
     }
 
-    @Test func localAddressesGetHTTP() throws {
-        #expect(try ServerAddress.parse("192.168.1.20:3000") == URL(string: "http://192.168.1.20:3000"))
-        #expect(try ServerAddress.parse("localhost:3000") == URL(string: "http://localhost:3000"))
-        #expect(try ServerAddress.parse("studio.local") == URL(string: "http://studio.local"))
+    @Test(arguments: [
+        "http://localhost:3000", "http://127.0.0.1:3000", "http://10.20.30.4", "http://172.20.0.5",
+        "http://192.168.77.20:8080", "http://169.254.77.7", "http://100.64.77.7", "http://[::1]:3000",
+        "http://[fd12:3456::1]", "http://[fe80::1]", "http://agenthub-test:8080", "http://agenthub-test.local",
+        "http://[::ffff:192.168.77.1]",
+    ])
+    func allowsPlainHTTPOnPrivateNetworks(_ address: String) throws {
+        #expect(try ServerAddress.parse(address).scheme == "http")
     }
 
-    @Test func aTypedSchemeIsKept() throws {
-        #expect(try ServerAddress.parse("http://agenthub.example.com/") == URL(string: "http://agenthub.example.com"))
+    @Test(arguments: [
+        "http://hub.example.invalid", "http://203.0.113.7", "http://100.128.0.1", "http://[2001:db8::1]",
+        "http://172.32.0.1", "http://[::ffff:203.0.113.7]",
+    ])
+    func refusesPlainHTTPOnPublicAddresses(_ address: String) {
+        #expect(throws: ServerAddressError.publicHTTP) { try ServerAddress.parse(address) }
     }
 
-    @Test func badInputIsNamed() {
-        #expect(throws: ServerAddressError.empty) { try ServerAddress.parse("   ") }
-        #expect(throws: ServerAddressError.unsupportedScheme("ftp")) { try ServerAddress.parse("ftp://x") }
+    @Test func refusesOtherSchemesAndAnythingBeyondTheOrigin() {
+        #expect(throws: ServerAddressError.empty) { try ServerAddress.parse("") }
+        #expect(throws: ServerAddressError.unsupportedScheme) { try ServerAddress.parse("ftp://hub.example.invalid") }
+        #expect(throws: ServerAddressError.invalid) { try ServerAddress.parse("https://") }
+        #expect(throws: ServerAddressError.notAnOrigin) { try ServerAddress.parse("https://hub.example.invalid/chat") }
+        #expect(throws: ServerAddressError.notAnOrigin) { try ServerAddress.parse("https://person:secret@example.invalid") }
+        #expect(throws: ServerAddressError.notAnOrigin) { try ServerAddress.parse("https://hub.example.invalid/?x=1") }
+    }
+
+    @Test func chatLinksOpenOnlyWebAddressesResolvedAgainstTheServer() throws {
+        let server = try #require(URL(string: "https://hub.example.invalid/"))
+        #expect(ServerAddress.linkTarget(try #require(URL(string: "/api/files/a.txt")), server: server)
+            == URL(string: "https://hub.example.invalid/api/files/a.txt"))
+        #expect(ServerAddress.linkTarget(try #require(URL(string: "https://other.example.invalid/x")), server: server) != nil)
+        #expect(ServerAddress.linkTarget(try #require(URL(string: "javascript:alert(1)")), server: server) == nil)
+        #expect(ServerAddress.linkTarget(try #require(URL(string: "tel:123")), server: server) == nil)
+        #expect(ServerAddress.linkTarget(try #require(URL(string: "file:///etc/hosts")), server: server) == nil)
+    }
+
+    @Test func sameOriginComparesSchemeHostAndPort() throws {
+        let server = try #require(URL(string: "https://hub.example.invalid/"))
+        #expect(ServerAddress.isSameOrigin(try #require(URL(string: "https://hub.example.invalid:443/house/")), as: server))
+        #expect(!ServerAddress.isSameOrigin(try #require(URL(string: "http://hub.example.invalid/house/")), as: server))
+        #expect(!ServerAddress.isSameOrigin(try #require(URL(string: "https://evil.example.invalid/")), as: server))
+        #expect(!ServerAddress.isSameOrigin(try #require(URL(string: "https://hub.example.invalid:8443/")), as: server))
     }
 }
 

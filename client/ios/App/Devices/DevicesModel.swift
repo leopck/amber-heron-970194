@@ -36,11 +36,21 @@ final class DevicesModel {
         client?.setDevice(allowControl: viewing, allowAgents: agents)
     }
 
+    /// Ends every agent call under way and refuses runs approved or waiting here, without turning "Allow agents" off.
+    /// While a broadcast holds the connection, its extension does it.
+    func stopAgents() {
+        if isBroadcasting {
+            DarwinSignal.post(BroadcastSignal.stopAgents.rawValue)
+        } else {
+            client?.stopAgents()
+        }
+    }
+
     // MARK: Lifetime
 
     func attach(_ client: HubClient) {
         self.client = client
-        signals = BroadcastSignal.allCases.map { signal in
+        signals = [BroadcastSignal.started, .ended].map { signal in
             DarwinSignal(signal.rawValue) { Task { @MainActor [weak self] in self?.checkBroadcast() } }
         }
         checkBroadcast()

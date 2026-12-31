@@ -30,7 +30,10 @@ pub(crate) trait Platform: Send + Sync + 'static {
         frames: Arc<dyn FrameReceiver>,
     ) -> Result<Box<dyn CaptureStream>>;
 
-    /// Injects `events`, marked so that [`Platform::watch_person`] does not report them.
+    /// Injects `events`, marked so that [`Platform::watch_person`] does not report them. Refuses with
+    /// [`DeviceError::Blocked`] input that would reach this app's own windows: a click or wheel on one of them, keys
+    /// or text while this app is in front. Agents and viewers must not be able to answer its questions or change its
+    /// settings.
     fn inject(&self, events: &[OsInput]) -> Result<()>;
 
     /// The focused app and its visible, interactable elements on `display`, at most `limit` of them, in reading
@@ -39,6 +42,10 @@ pub(crate) trait Platform: Send + Sync + 'static {
 
     /// The focused app, and the buttons that Enter or Space would press in it. Quick: a few reads, no walk.
     fn focus(&self) -> Result<Focus>;
+
+    /// The element a click at `at` would press: the one under the point, or the button, link or menu item it is part
+    /// of (a click often lands on a button's text or image). Quick: no walk of the whole window.
+    fn element_at(&self, at: OsPoint) -> Result<Option<RawElement>>;
 
     fn open(&self, target: &OpenTarget) -> Result<()>;
 

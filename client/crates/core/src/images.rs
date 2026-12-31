@@ -68,6 +68,15 @@ impl Images {
         Self { http, dir, memory: Mutex::default() }
     }
 
+    /// Forgets every picture, in memory and on disk (signing out, or another person signing in).
+    pub(crate) async fn clear(&self) -> Result<()> {
+        *lock(&self.memory) = Memory::default();
+        match tokio::fs::remove_dir_all(&self.dir).await {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) async fn image(&self, url: &str, max_px: u32, format: PixelFormat) -> Result<Arc<Image>> {
         let key = Key { url: url.to_string(), max_px, format };
         if let Some(image) = lock(&self.memory).get(&key) {

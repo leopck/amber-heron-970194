@@ -258,6 +258,14 @@ pub struct Device {
     pub last_seen: Option<i64>,
 }
 
+/// A file saved by [`crate::Client::download`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Download {
+    pub bytes: u64,
+    /// The name the server suggested (`Content-Disposition`), if any.
+    pub filename: Option<String>,
+}
+
 /// A decoded picture, scaled to fit the requested size. Premultiplied alpha, rows packed (stride = width * 4).
 #[derive(Clone, PartialEq, Eq)]
 pub struct Image {
