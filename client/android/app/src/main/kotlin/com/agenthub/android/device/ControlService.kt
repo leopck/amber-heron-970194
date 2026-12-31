@@ -207,12 +207,21 @@ class ControlService : AccessibilityService() {
         ScreenWindow(PixelRect(bounds.left, bounds.top, bounds.right, bounds.bottom), kindOf(window))
     }
 
+    private val windowKinds by lazy { WindowKinds(packageName, settingsPackage()) }
+
     private fun kindOf(window: AccessibilityWindowInfo): WindowKind {
         val root = window.root
-        return WindowKinds.of(root?.packageName?.toString(), window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY, packageName) {
-            root != null && namesThisApp(root)
-        }
+        return windowKinds.of(
+            root?.packageName?.toString(),
+            window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY,
+            namesAgentHub = { root != null && namesThisApp(root) },
+            hasDialogButton = { root != null && root.findAccessibilityNodeInfosByViewId(DIALOG_POSITIVE_BUTTON).isNotEmpty() },
+        )
     }
+
+    /** The system settings app as this phone names it (makers use their own packages). */
+    private fun settingsPackage(): String =
+        packageManager.resolveActivity(Intent(android.provider.Settings.ACTION_SETTINGS), 0)?.activityInfo?.packageName ?: AOSP_SETTINGS
 
     /** Whether a window's text names AgentHub, as its own pages in the system settings do. */
     private fun namesThisApp(root: AccessibilityNodeInfo): Boolean {
@@ -247,6 +256,8 @@ class ControlService : AccessibilityService() {
 
     fun showMarks(text: String, marks: List<PixelRect>) = main.execute { overlay.showMarks(text, marks) }
 
+    fun clearMarks() = main.execute { overlay.clearMarks() }
+
     /** `onAnswer` gets true (Allow), false (Refuse) or null (closed without an answer). */
     fun askOverlay(prompt: PromptContent, onAnswer: (Boolean?) -> Unit) = main.execute { overlay.ask(prompt, onAnswer) }
 
@@ -256,6 +267,8 @@ class ControlService : AccessibilityService() {
         private const val GESTURE_TIMEOUT_S = 70L
         /** Enough for any real screen; a runaway tree is cut off. */
         private const val MAX_NODES = 4000
+        private const val DIALOG_POSITIVE_BUTTON = "android:id/button1"
+        private const val AOSP_SETTINGS = "com.android.settings"
 
         @Volatile
         var instance: ControlService? = null

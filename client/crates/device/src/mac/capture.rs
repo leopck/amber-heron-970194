@@ -78,15 +78,15 @@ unsafe impl Sync for Pictures {}
 pub(super) struct PictureCounts {
     pub full: std::sync::atomic::AtomicU32,
     pub small: std::sync::atomic::AtomicU32,
-    /// Small pictures taken because the stream's callbacks stalled.
-    pub after_stall: std::sync::atomic::AtomicU32,
+    /// Stalls of the stream's callbacks reported to the receiver.
+    pub stalls: std::sync::atomic::AtomicU32,
 }
 
 #[cfg(test)]
 pub(super) static PICTURES_TAKEN: PictureCounts = PictureCounts {
     full: std::sync::atomic::AtomicU32::new(0),
     small: std::sync::atomic::AtomicU32::new(0),
-    after_stall: std::sync::atomic::AtomicU32::new(0),
+    stalls: std::sync::atomic::AtomicU32::new(0),
 };
 
 impl CaptureStream for MacCapture {
@@ -166,7 +166,7 @@ impl MacCapture {
                 &config,
                 None,
             );
-            let output = FrameOutput::new(frames, Arc::clone(&callbacks));
+            let output = FrameOutput::new(Arc::clone(&frames), Arc::clone(&callbacks));
             let queue = DispatchQueue::new("agenthub.capture", None);
             stream
                 .addStreamOutput_type_sampleHandlerQueue_error(
@@ -190,7 +190,7 @@ impl MacCapture {
         });
         Ok(Self {
             stream,
-            _stall: has_screenshots().then(|| ask_after_stalls(callbacks, Arc::clone(&pictures))),
+            _stall: has_screenshots().then(|| report_stalls(callbacks, frames)),
             pictures,
             _output: output,
         })
@@ -202,13 +202,12 @@ fn has_screenshots() -> bool {
     objc2::available!(macos = 14.0)
 }
 
-/// Takes a small picture whenever the stream's callbacks stall, which makes the stream deliver what it missed.
-fn ask_after_stalls(callbacks: Arc<CallbackClock>, pictures: Arc<Pictures>) -> StallWatch {
+/// Tells `frames` whenever the stream's callbacks stall.
+fn report_stalls(callbacks: Arc<CallbackClock>, frames: Arc<dyn FrameReceiver>) -> StallWatch {
     StallWatch::start(callbacks, move || {
         #[cfg(test)]
-        PICTURES_TAKEN.after_stall.fetch_add(1, Ordering::Relaxed);
-        // The picture is not needed, only the frame it brings; a failure leaves the glances of `ScreenFeed`.
-        pictures.take(&pictures.small).ok();
+        PICTURES_TAKEN.stalls.fetch_add(1, Ordering::Relaxed);
+        frames.stalled();
     })
 }
 

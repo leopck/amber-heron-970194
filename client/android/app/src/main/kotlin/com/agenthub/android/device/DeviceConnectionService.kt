@@ -66,7 +66,7 @@ class DeviceConnectionService : LifecycleService() {
             .setContentIntent(Notifications.openApp(this, null, Notifications.ID_CONNECTION))
         if (hosting != HostingIndicator.Nobody) {
             builder.setContentText("Touch the screen or tap Stop to end it.")
-                .addAction(0, "Stop", PromptAnswerReceiver.stopAllIntent(this))
+                .addAction(0, "Stop", StopAllReceiver.stopAllIntent(this))
         }
         return builder.build()
     }

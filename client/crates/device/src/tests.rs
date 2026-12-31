@@ -88,8 +88,9 @@ struct FakePlatform {
     pictures: AtomicUsize,
     /// How many small ones.
     small_pictures: AtomicUsize,
-    /// Whether taking a picture makes the capture deliver a frame, as ScreenCaptureKit's stream does.
-    pictures_bring_frames: std::sync::atomic::AtomicBool,
+    /// Whether taking a picture makes the capture deliver a frame and then stall, as ScreenCaptureKit's stream does
+    /// on a still screen.
+    stalls_after_pictures: std::sync::atomic::AtomicBool,
 }
 
 /// The pixel value of the fake screen before anything changes it.
@@ -120,7 +121,7 @@ impl FakePlatform {
             screen: Mutex::new(FIRST_SCREEN),
             pictures: AtomicUsize::new(0),
             small_pictures: AtomicUsize::new(0),
-            pictures_bring_frames: std::sync::atomic::AtomicBool::new(false),
+            stalls_after_pictures: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -181,6 +182,14 @@ impl FakePlatform {
         }
     }
 
+    /// The stream went quiet, as ScreenCaptureKit's does when it missed a change.
+    fn stall(&self) {
+        let receiver = self.lock().receiver.clone();
+        if let Some(receiver) = receiver {
+            receiver.stalled();
+        }
+    }
+
     /// The person's own input, as the platform's watch would report it.
     fn person(&self, input: PersonInput) {
         let report = self.lock().person.clone();
@@ -212,8 +221,9 @@ impl CaptureStream for FakeCapture {
 
     fn small_picture(&self) -> Result<Option<Arc<dyn CapturedFrame>>> {
         self.0.small_pictures.fetch_add(1, Ordering::SeqCst);
-        if self.0.pictures_bring_frames.load(Ordering::SeqCst) {
+        if self.0.stalls_after_pictures.load(Ordering::SeqCst) {
             self.0.change_screen_at(Some(Vec::new()));
+            self.0.stall();
         }
         Ok(Some(Arc::new(FakeFrame::filled(self.0.screen(), None))))
     }
@@ -1537,6 +1547,24 @@ fn approval_is_refused_when_the_person_refuses_or_the_call_is_withdrawn() {
     assert_eq!(unanswered.overlay.withdrawn.load(Ordering::SeqCst), 1);
 }
 
+#[test]
+fn escape_twice_refuses_a_first_approval_question_without_any_session() {
+    let setup = setup(Answer::Never);
+    let (_, call) = setup.call_in_background(Call::Approve {
+        agent: "a".into(),
+        task: "t".into(),
+    });
+    wait_until("the person is asked", || {
+        !setup.overlay.questions().is_empty()
+    });
+    assert!(setup.platform.is_watching(), "Esc twice is listened for while the question is open");
+    setup.platform.person(PersonInput::KeyDown(KeyKind::Escape));
+    setup.platform.person(PersonInput::KeyDown(KeyKind::Escape));
+    assert_eq!(call.join().unwrap().unwrap(), CallAnswer::Approval(false));
+    assert_eq!(setup.overlay.stopped(), vec![StopReason::EscapeTwice]);
+    assert!(!setup.platform.is_watching(), "nothing is watched once no call runs");
+}
+
 // ---------------------------------------------------------------- permissions, show, capture
 
 #[test]
@@ -1950,7 +1978,7 @@ fn input_in_quick_succession_is_checked_once_the_screen_is_still() {
 // ---------------------------------------------------------------- glances while a viewer watches
 
 #[test]
-fn a_change_the_capture_missed_on_a_still_screen_reaches_a_watching_viewer() {
+fn a_change_the_capture_missed_reaches_a_watching_viewer_soon_after_a_stall() {
     let setup = setup(Answer::Allow);
     let (sink, seen) = picture_sink();
     setup.host.start_capture(sink).unwrap();
@@ -1958,9 +1986,15 @@ fn a_change_the_capture_missed_on_a_still_screen_reaches_a_watching_viewer() {
         setup.platform.small_pictures() == 1
     });
     setup.platform.change_screen_unreported(50);
+    setup.platform.stall();
+    let stalled = Instant::now();
     wait_until("the viewer got the changed screen", || {
         seen.lock().unwrap().contains(&(50, false))
     });
+    assert!(
+        stalled.elapsed() < Duration::from_secs(1),
+        "well before the 3 s without stalls"
+    );
     assert_eq!(
         setup.platform.pictures(),
         1,
@@ -1969,23 +2003,17 @@ fn a_change_the_capture_missed_on_a_still_screen_reaches_a_watching_viewer() {
 }
 
 #[test]
-fn a_still_screen_with_a_viewer_gets_two_small_pictures_and_then_one_a_second() {
+fn a_still_screen_that_never_stalls_gets_one_small_picture_and_no_full_one() {
     let setup = setup(Answer::Allow);
     let (sink, _) = picture_sink();
     setup.host.start_capture(sink).unwrap();
-    thread::sleep(Duration::from_millis(600));
-    assert_eq!(setup.platform.small_pictures(), 2, "at 100 and 300 ms");
-    thread::sleep(Duration::from_millis(900));
+    thread::sleep(Duration::from_millis(1000));
     assert_eq!(
         setup.platform.small_pictures(),
-        3,
-        "and a second after the last one"
+        1,
+        "the next one only after 3 s"
     );
-    assert_eq!(
-        setup.platform.pictures(),
-        0,
-        "no full picture of a still screen"
-    );
+    assert_eq!(setup.platform.pictures(), 0);
 }
 
 #[test]
@@ -1996,9 +2024,10 @@ fn changes_the_capture_reported_take_no_full_picture() {
     for value in [10, 20, 10, 30] {
         thread::sleep(Duration::from_millis(250));
         setup.platform.repaint_screen(value);
+        setup.platform.stall();
     }
     thread::sleep(AFTER_THE_CHECK);
-    assert!(setup.platform.small_pictures() > 0);
+    assert!(setup.platform.small_pictures() > 1);
     assert_eq!(setup.platform.pictures(), 0);
 }
 
@@ -2012,24 +2041,27 @@ fn nothing_is_glanced_at_without_a_viewer() {
     // A picture already being taken when the viewer left may still finish.
     thread::sleep(Duration::from_millis(150));
     let after_viewer = setup.platform.small_pictures();
+    setup.platform.stall();
     thread::sleep(Duration::from_millis(500));
     assert_eq!(setup.platform.small_pictures(), after_viewer);
 }
 
 #[test]
-fn frames_that_small_pictures_bring_along_keep_the_pace_of_one_a_second() {
+fn a_stream_that_stalls_after_every_picture_gets_ever_fewer_pictures() {
     let setup = setup(Answer::Allow);
     setup
         .platform
-        .pictures_bring_frames
+        .stalls_after_pictures
         .store(true, Ordering::SeqCst);
     let (sink, _) = picture_sink();
     setup.host.start_capture(sink).unwrap();
+    setup.platform.stall();
     thread::sleep(Duration::from_millis(1500));
-    assert_eq!(
-        setup.platform.small_pictures(),
-        3,
-        "at 100 and 300 ms, then a second later"
+    // Pictures at about 0, 300, 700 and 1500 ms: each one finds nothing, so the next waits twice as long.
+    assert!(
+        (3..=4).contains(&setup.platform.small_pictures()),
+        "{} small pictures",
+        setup.platform.small_pictures()
     );
     assert_eq!(setup.platform.pictures(), 0);
 }

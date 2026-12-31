@@ -12,9 +12,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -29,6 +31,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.agenthub.android.app
+import com.agenthub.kit.AccessLogin
 import com.agenthub.kit.CoreApi
 import com.agenthub.kit.CoreException
 import com.agenthub.kit.model.SearchHit
@@ -74,19 +77,21 @@ private const val SEARCH_DELAY_MS = 300L
 @Composable
 fun HouseScreen(core: CoreApi, navigation: Navigation) {
     Scaffold(topBar = { BackBar("The House", navigation) }) { padding ->
-        ServerWebView(core, core.houseUrl(), Modifier.padding(padding), onPageCookies = null)
+        ServerWebView(core, core.houseUrl(), Modifier.padding(padding), onPageShown = {}, onPageCookies = null)
     }
 }
 
 /**
- * Cloudflare Access in front of the server wants a login: it happens in a web view, and the Access cookie it sets is
- * handed to the core.
+ * Cloudflare Access in front of the server wants a login: it happens in a web view whose bar names the site shown
+ * (AccessLogin), and the Access cookie it sets is handed to the core.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AccessLoginScreen(core: CoreApi, url: String) {
     val scope = rememberCoroutineScope()
-    Scaffold { padding ->
-        ServerWebView(core, url, Modifier.padding(padding)) { cookies ->
+    var title by remember { mutableStateOf(AccessLogin.title(url)) }
+    Scaffold(topBar = { TopAppBar(title = { Text(title, maxLines = 1) }) }) { padding ->
+        ServerWebView(core, url, Modifier.padding(padding), onPageShown = { shown -> title = AccessLogin.title(shown) }) { cookies ->
             val access = cookies.split(';').map(String::trim).firstOrNull { it.startsWith("CF_Authorization=") } ?: return@ServerWebView
             scope.launch {
                 try {
@@ -99,13 +104,24 @@ fun AccessLoginScreen(core: CoreApi, url: String) {
     }
 }
 
+/**
+ * The server's pages with the login cookie. `onPageCookies` is set for the Access login, which may also visit other
+ * sites (https, or plain http in the person's own network); the House stays on the server.
+ */
 @SuppressLint("SetJavaScriptEnabled") // The House is the person's own server's web app.
 @Composable
-private fun ServerWebView(core: CoreApi, url: String, modifier: Modifier, onPageCookies: ((String) -> Unit)?) {
-    val app = androidx.compose.ui.platform.LocalContext.current.app
+private fun ServerWebView(
+    core: CoreApi,
+    url: String,
+    modifier: Modifier,
+    onPageShown: (String) -> Unit,
+    onPageCookies: ((String) -> Unit)?,
+) {
+    val appContext = androidx.compose.ui.platform.LocalContext.current
+    val app = appContext.app
     val server = app.settings.server
     // The login lives in the Keystore through the core; the web view's copy of it goes when the view does.
-    DisposableEffect(Unit) { onDispose { WebLogin.clear(app.settings) } }
+    DisposableEffect(Unit) { onDispose { WebLogin.clear(appContext, app.settings) } }
     AndroidView(
         modifier = modifier.fillMaxSize(),
         factory = { context ->
@@ -124,10 +140,13 @@ private fun ServerWebView(core: CoreApi, url: String, modifier: Modifier, onPage
                         val target = request.url.toString()
                         val scheme = request.url.scheme?.lowercase()
                         if (scheme != "https" && scheme != "http") return true
-                        if (onPageCookies != null || server?.isSameOrigin(target) == true) return false
+                        if (onPageCookies != null) return !AccessLogin.mayOpen(target)
+                        if (server?.isSameOrigin(target) == true) return false
                         context.startActivity(Intent(Intent.ACTION_VIEW, request.url))
                         return true
                     }
+
+                    override fun onPageStarted(view: WebView, startedUrl: String, favicon: android.graphics.Bitmap?) = onPageShown(startedUrl)
 
                     // The Access cookie counts only once the login has led back to the server itself.
                     override fun onPageFinished(view: WebView, finishedUrl: String) {
@@ -135,7 +154,7 @@ private fun ServerWebView(core: CoreApi, url: String, modifier: Modifier, onPage
                         onPageCookies?.invoke(CookieManager.getInstance().getCookie(finishedUrl).orEmpty())
                     }
                 }
-                loadUrl(url)
+                if (onPageCookies == null || AccessLogin.mayOpen(url)) loadUrl(url)
             }
         },
     )

@@ -56,6 +56,8 @@ struct HostingInner {
     calls: Mutex<HashMap<u32, CancelToken>>,
     /// A Stop not yet sent: every call is refused here meanwhile.
     stop: Arc<PendingStop>,
+    /// Why this device cannot be shown or used now (another person at the screen, it is locked, …).
+    blocked: Mutex<Option<String>>,
     agent: Mutex<AgentPresence>,
     agent_generation: AtomicU64,
 }
@@ -201,6 +203,7 @@ impl Hosting {
                 latest: Mutex::new(None),
                 calls: Mutex::new(HashMap::new()),
                 stop,
+                blocked: Mutex::new(None),
                 agent: Mutex::new(AgentPresence::default()),
                 agent_generation: AtomicU64::new(0),
             }),
@@ -229,6 +232,9 @@ impl Hosting {
     }
 
     fn accept(&self, id: u32, from: String, control: bool) -> Result<()> {
+        if let Some(reason) = self.blocked() {
+            return Err(Error::Refused(reason));
+        }
         let host = self.host().ok_or_else(|| Error::Refused("This device is not sharing its screen".into()))?;
         let device = lock(&self.inner.device).clone();
         if !device.allow_control || !device.caps.contains(&Capability::Screen) {
@@ -259,6 +265,9 @@ impl Hosting {
                 let _ = self.inner.outbox.send_json(&json!({"t": "session.close", "session": id}));
                 return Err(e);
             }
+            // Starting may wait for the person (Android's consent): a viewer who left meanwhile found nothing to
+            // stop, so capture must not go on for nobody.
+
         } else {
             self.send_latest(id, &session);
         }
@@ -299,6 +308,9 @@ impl Hosting {
     /// Input counts only once the session's first picture went out: before that, capture may not run yet (Android
     /// still shows its screen-sharing consent, which input must never reach).
     pub(crate) fn on_input(&self, id: u32, events: Vec<InputEvent>) {
+        if self.blocked().is_some() {
+            return;
+        }
         let allowed = lock(&self.inner.sessions).get(&id).is_some_and(|s| {
             let session = lock(s);
             session.control && session.seq > 0
@@ -359,6 +371,7 @@ impl Hosting {
             (Err(message), _) => Some(message.clone()),
             _ if !allowed => Some("Allow agents is off on this device".to_string()),
             _ if self.inner.stop.is_pending() => Some(STOPPED_HERE.to_string()),
+            _ if self.blocked().is_some() => self.blocked(),
             (_, None) => Some("This device cannot be used by agents now".to_string()),
             _ => None,
         };
@@ -381,9 +394,7 @@ impl Hosting {
             if still_wanted && !token.is_cancelled() {
                 this.answer(id, answer);
             }
-            if !is_approval {
-                this.agent_finished();
-            }
+            this.agent_finished();
         });
     }
 
@@ -401,10 +412,30 @@ impl Hosting {
 
     /// The person stopped the agents on this device: every call under way ends with an error now.
     pub(crate) fn end_agent_calls(&self) {
+        self.end_calls(STOPPED_HERE);
+    }
+
+    fn end_calls(&self, reason: &str) {
         let calls: Vec<(u32, CancelToken)> = lock(&self.inner.calls).drain().collect();
         for (id, token) in calls {
             token.cancel();
-            self.answer(id, Err(STOPPED_HERE.into()));
+            self.answer(id, Err(reason.into()));
+        }
+    }
+
+    fn blocked(&self) -> Option<String> {
+        lock(&self.inner.blocked).clone()
+    }
+
+    /// While `reason` is set, this device takes no sessions, calls or input; becoming blocked ends what runs.
+    pub(crate) fn set_blocked(&self, reason: Option<String>) {
+        let was_blocked = std::mem::replace(&mut *lock(&self.inner.blocked), reason.clone()).is_some();
+        let Some(reason) = reason.filter(|_| !was_blocked) else { return };
+        self.end_calls(&reason);
+        for session in self.sessions().iter().filter(|s| s.kind != SessionKind::Agent) {
+            if let Err(e) = self.end_session(session.id) {
+                log::info!("session {} ended here only ({e})", session.id);
+            }
         }
     }
 
@@ -485,6 +516,7 @@ impl Hosting {
 mod tests {
     use super::*;
     use crate::config::{Platform, PushRegistration};
+    use std::sync::atomic::AtomicBool;
     use crate::screen::{ScreenImage, read_picture_frame};
     use tokio::sync::mpsc;
     use tokio_tungstenite::tungstenite::Message;
@@ -547,7 +579,8 @@ mod tests {
     }
 
     /// A hosting with one session (id 7) on a host that captures nothing by itself.
-    fn hosting_with_session(control: bool) -> (Hosting, Arc<CapturingHost>, FrameSink, mpsc::UnboundedReceiver<Message>) {
+    /// A hosting that allows control and agents, with no host yet; what it sends arrives in the receiver.
+    fn bare_hosting() -> (Hosting, mpsc::UnboundedReceiver<Message>) {
         let outbox = Outbox::default();
         let (sender, messages) = mpsc::unbounded_channel();
         outbox.connect(sender);
@@ -557,12 +590,16 @@ mod tests {
             platform: Platform::Mac,
             caps: vec![Capability::Screen, Capability::Input],
             allow_control: true,
-            allow_agents: false,
+            allow_agents: true,
             push: PushRegistration::Keep,
         };
         let secrets = Arc::new(crate::secret::FileSecretStore::new(std::env::temp_dir().join(format!("agenthub-hosting-{}", std::process::id()))));
         let stop = Arc::new(PendingStop::load(Arc::new(crate::net::credentials::Credentials::load(secrets).unwrap())));
-        let hosting = Hosting::new(outbox, Arc::new(|_| {}), Handle::current(), Arc::new(Mutex::new(device)), stop);
+        (Hosting::new(outbox, Arc::new(|_| {}), Handle::current(), Arc::new(Mutex::new(device)), stop), messages)
+    }
+
+    fn hosting_with_session(control: bool) -> (Hosting, Arc<CapturingHost>, FrameSink, mpsc::UnboundedReceiver<Message>) {
+        let (hosting, messages) = bare_hosting();
         let host = Arc::new(CapturingHost::default());
         hosting.set_host(Some(host.clone()));
         hosting.accept(7, "Viewer".into(), control).unwrap();
@@ -613,5 +650,111 @@ mod tests {
         let expected = screen(&[0, 1, 2]);
         let worst = viewer.bgra().iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
         assert!(worst <= 8, "the viewer ends with the last frame (worst error {worst})");
+    }
+
+    /// A platform whose `start_capture` waits until released (Android asks the person first) and whose calls run
+    /// until released or cancelled.
+    #[derive(Default)]
+    struct WaitingHost {
+        start_called: AtomicBool,
+        capturing: AtomicBool,
+        start_release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        call_release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl DeviceHost for WaitingHost {
+        fn screen(&self) -> Result<ScreenSize> {
+            Ok(ScreenSize { width: W, height: H })
+        }
+        fn start_capture(&self, _: FrameSink) -> Result<()> {
+            self.start_called.store(true, Ordering::SeqCst);
+            if let Some(wait) = lock(&self.start_release).take() {
+                let _ = wait.recv();
+            }
+            self.capturing.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn stop_capture(&self) {
+            self.capturing.store(false, Ordering::SeqCst);
+        }
+        fn input(&self, _: &[InputEvent]) -> Result<()> {
+            Ok(())
+        }
+        fn call(&self, call: Call, cancel: CancelToken) -> Result<CallAnswer> {
+            if let Some(wait) = lock(&self.call_release).take() {
+                while wait.recv_timeout(Duration::from_millis(10)).is_err() && !cancel.is_cancelled() {}
+            }
+            match call {
+                Call::Approve { .. } => Ok(CallAnswer::Approval(!cancel.is_cancelled())),
+                _ => Err(Error::Cancelled),
+            }
+        }
+        fn session_changed(&self, _: &[SessionInfo]) {}
+    }
+
+    async fn until(what: &str, check: impl Fn() -> bool) {
+        for _ in 0..300 {
+            if check() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_viewer_who_leaves_while_capture_starts_leaves_no_capture_running() {
+        let (hosting, _messages) = bare_hosting();
+        let (release, wait) = std::sync::mpsc::channel();
+        let host = Arc::new(WaitingHost { start_release: Mutex::new(Some(wait)), ..WaitingHost::default() });
+        hosting.set_host(Some(host.clone()));
+        let accepting = hosting.clone();
+        let accepted = std::thread::spawn(move || accepting.accept(7, "Viewer".into(), false));
+        until("capture to be asked for", || host.start_called.load(Ordering::SeqCst)).await;
+        hosting.on_closed(7);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        release.send(()).unwrap();
+        accepted.join().unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!host.capturing.load(Ordering::SeqCst), "nobody watches: capture must not run");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_approval_question_counts_as_an_agent_on_the_device() {
+        let (hosting, _messages) = bare_hosting();
+        let (release, wait) = std::sync::mpsc::channel();
+        let host = Arc::new(WaitingHost { call_release: Mutex::new(Some(wait)), ..WaitingHost::default() });
+        hosting.set_host(Some(host));
+        hosting.on_call(1, Ok(Call::Approve { agent: "a".into(), task: "t".into() }));
+        until("the agent to show", || hosting.sessions().iter().any(|s| s.kind == SessionKind::Agent)).await;
+        release.send(()).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_blocked_device_ends_what_runs_and_refuses_what_comes() {
+        let (hosting, mut messages) = bare_hosting();
+        let (_keep_running, wait) = std::sync::mpsc::channel::<()>();
+        hosting.set_host(Some(Arc::new(WaitingHost { call_release: Mutex::new(Some(wait)), ..WaitingHost::default() })));
+        hosting.accept(7, "Viewer".into(), true).unwrap();
+        hosting.on_call(3, Ok(Call::Look { edge: 100 }));
+        until("the call to run", || lock(&hosting.inner.calls).contains_key(&3)).await;
+
+        let reason = "Another person is using this computer";
+        hosting.set_blocked(Some(reason.into()));
+        assert!(hosting.sessions().iter().all(|s| s.kind == SessionKind::Agent), "the viewer's session ended");
+        let mut sent = Vec::new();
+        while let Ok(message) = messages.try_recv() {
+            sent.push(message.into_data());
+        }
+        let said = |what: &str| sent.iter().any(|m| String::from_utf8_lossy(m).contains(what));
+        assert!(said("session.close") && said(reason), "the session closed and the call answered with the reason");
+
+        hosting.on_call(4, Ok(Call::Approve { agent: "a".into(), task: "t".into() }));
+        let refused = tokio::time::timeout(Duration::from_secs(2), messages.recv()).await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&refused.into_data()).contains(r#""allowed":false"#));
+        assert!(matches!(hosting.accept(9, "Viewer".into(), false), Err(Error::Refused(r)) if r == reason));
+
+        hosting.set_blocked(None);
+        hosting.accept(10, "Viewer".into(), false).unwrap();
     }
 }

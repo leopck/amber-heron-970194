@@ -1,7 +1,7 @@
 //! ScreenCaptureKit's stream calls back many times a second while the screen is still, with idle frames. When it
 //! misses a change, those calls stop until something else changes; a picture taken apart from the stream then makes
-//! it deliver the missed frame (every time on the CI Macs). [`StallWatch`] notices the silence and asks for one such
-//! picture per silence.
+//! it deliver the missed frame (every time on the CI Macs). [`StallWatch`] reports each such silence once. The calls
+//! also stop now and then on a still screen; `glance::GlancePace` keeps the pictures those cause rare.
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -52,21 +52,23 @@ impl CallbackClock {
     }
 }
 
-/// Calls `ask` once whenever the stream's callbacks stall, until dropped.
+/// Calls `report` once whenever the stream's callbacks stall, until dropped.
 pub(super) struct StallWatch {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl StallWatch {
-    pub fn start(clock: Arc<CallbackClock>, ask: impl Fn() + Send + 'static) -> Self {
+    pub fn start(clock: Arc<CallbackClock>, report: impl Fn() + Send + 'static) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         let thread = thread::spawn(move || {
+            #[cfg(test)]
+            let _running = crate::background::Running::start();
             while !stopped.load(Ordering::Relaxed) {
                 thread::park_timeout(STALL_CHECK);
                 if clock.take_stall(Instant::now()) {
-                    ask();
+                    report();
                 }
             }
         });
@@ -82,7 +84,7 @@ impl Drop for StallWatch {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             thread.thread().unpark();
-            // A panic in `ask` has been reported by the panic hook; nothing is left to clean up.
+            // A panic in `report` has been reported by the panic hook; nothing is left to clean up.
             thread.join().ok();
         }
     }

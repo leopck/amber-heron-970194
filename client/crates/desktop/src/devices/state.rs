@@ -7,9 +7,10 @@ use std::time::Instant;
 use agenthub_core::api::Device;
 use agenthub_core::{AssistEvent, Client, ConnectionState, Event, SessionEvent, SessionInfo, SessionKind};
 use agenthub_device::{DesktopHost, KeyCombo, Permission, Permissions};
-use gpui::{App, AppContext, Context, Entity, SharedString, Task, WeakEntity, WindowHandle};
+use gpui::{App, AppContext, Context, Entity, SharedString, Subscription, Task, WeakEntity, WindowHandle};
 
 use super::assistant::AssistantState;
+use super::console::{self, Console};
 use super::hosting::{OverlayRequest, OverlayState, STOPPED_NOTICE, stopped_notice};
 use super::list::{NameError, valid_name};
 use super::screen::{self, RemoteScreenView};
@@ -68,6 +69,12 @@ pub struct DevicesState {
     screens: HashMap<u32, WeakEntity<RemoteScreenView>>,
     windows: Vec<WindowHandle<RemoteScreenView>>,
     _permission_check: Option<Task<()>>,
+    /// Who has this computer's screen, as last read.
+    pub console: Console,
+    /// Why nothing may watch or use this computer now, as last told to core; `None` when it may.
+    pub hosting_block: Option<&'static str>,
+    _console_check: Option<Task<()>>,
+    _overlay_watch: Subscription,
 }
 
 impl DevicesState {
@@ -82,6 +89,7 @@ impl DevicesState {
         let devices = client.known_devices();
         let assistant = cx.new(|_| AssistantState::new(client.clone()));
         let server_allows_control = client.server_allows_device_control();
+        let overlay_watch = cx.observe(&overlay, |this: &mut Self, _, cx| this.update_hosting_block(cx));
         Self {
             client,
             settings,
@@ -98,6 +106,10 @@ impl DevicesState {
             screens: HashMap::new(),
             windows: Vec::new(),
             _permission_check: None,
+            console: Console::Ours,
+            hosting_block: None,
+            _console_check: None,
+            _overlay_watch: overlay_watch,
         }
     }
 
@@ -277,6 +289,39 @@ impl DevicesState {
         }));
     }
 
+    /// Reads who has the screen now and then, and blocks this computer for viewers and agents while it is not the
+    /// person signed in here, unlocked.
+    pub fn watch_console(&mut self, cx: &mut Context<Self>) {
+        self._console_check = Some(cx.spawn(async move |this, cx| {
+            loop {
+                // The session manager's answer can take a moment: read off the drawing thread.
+                let now = cx.background_spawn(async { console::current() }).await;
+                let alive = this
+                    .update(cx, |this, cx| {
+                        this.console = now;
+                        this.update_hosting_block(cx);
+                    })
+                    .is_ok();
+                if !alive {
+                    return;
+                }
+                cx.background_executor().timer(CONSOLE_CHECK_EVERY).await;
+            }
+        }));
+    }
+
+    /// Tells core whether this computer may be watched or used now: not while another person has the screen, it is
+    /// locked, or the overlay that shows the person what happens is missing.
+    fn update_hosting_block(&mut self, cx: &mut Context<Self>) {
+        let overlay_missing = (!self.overlay.read(cx).on_screen()).then_some(NO_OVERLAY);
+        let block = self.console.refusal().or(overlay_missing);
+        if block != self.hosting_block {
+            self.hosting_block = block;
+            self.client.set_hosting_blocked(block.map(str::to_owned));
+            cx.notify();
+        }
+    }
+
     // ------------------------------------------------------------------------------------------ other devices
 
     /// Opens a window for `device`'s screen at once; it shows the screen, or why the device refused.
@@ -336,6 +381,9 @@ impl DevicesState {
 }
 
 const PERMISSION_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+const CONSOLE_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+/// Why nothing may watch or use this computer while the overlay's windows are not open.
+pub const NO_OVERLAY: &str = "This computer cannot show what happens on it yet";
 
 #[cfg(test)]
 mod tests {
@@ -345,6 +393,28 @@ mod tests {
 
     use super::*;
     use crate::devices::e2e::{CountingComputer, devices_state};
+
+    #[gpui::test]
+    fn viewers_and_agents_are_blocked_until_the_overlay_is_open_and_while_another_person_has_the_screen(cx: &mut TestAppContext) {
+        let state = devices_state("block-test-device", Arc::new(CountingComputer::default()), cx);
+        let overlay = state.read_with(cx, |state, _| state.overlay.clone());
+        overlay.update(cx, |overlay, cx| overlay.window_opened(cx));
+        assert_eq!(state.read_with(cx, |state, _| state.hosting_block), Some(NO_OVERLAY));
+        for _ in 1..crate::devices::hosting::windows::OVERLAY_WINDOWS {
+            overlay.update(cx, |overlay, cx| overlay.window_opened(cx));
+        }
+        assert_eq!(state.read_with(cx, |state, _| state.hosting_block), None);
+        state.update(cx, |state, cx| {
+            state.console = Console::OtherUser;
+            state.update_hosting_block(cx);
+        });
+        assert_eq!(state.read_with(cx, |state, _| state.hosting_block), Console::OtherUser.refusal());
+        state.update(cx, |state, cx| {
+            state.console = Console::Ours;
+            state.update_hosting_block(cx);
+        });
+        assert_eq!(state.read_with(cx, |state, _| state.hosting_block), None);
+    }
 
     #[gpui::test]
     fn nothing_asks_for_a_permission_until_the_person_clicks(cx: &mut TestAppContext) {

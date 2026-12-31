@@ -64,6 +64,7 @@ class EndToEndTest {
         launch()
         if (device.hasObject(By.res("sign-in"))) {
             find(By.res("server")).text = server
+            if (server.startsWith("http://")) find(By.res("plain-http-warning"))
             find(By.res("username")).text = arguments.getString("username") ?: "person"
             // Text set this way opens no keyboard, so nothing covers the button (and Back would leave the app).
             find(By.res("password")).text = arguments.getString("password") ?: "standin-password"
@@ -167,20 +168,17 @@ class EndToEndTest {
         val agents = find(By.res("settings-allow-agents"))
         if (!agents.isChecked) agents.click()
         SystemClock.sleep(1500)
-        val phone = JSONObject(get("/standin/state")).getJSONArray("devices").let { list ->
-            (0 until list.length()).map(list::getJSONObject).first { it.getString("platform") == "android" }.getString("id")
-        }
+        val phone = phoneId()
         var answer: String? = null
-        val call = Thread {
-            answer = request("POST", "/standin/call", JSONObject().put("device", phone).put("op", "approve")
-                .put("args", JSONObject().put("agent", "Stand-in agent").put("task", "Tidy the home screen")).toString())
+        val approval = Thread {
+            answer = call(phone, "approve", JSONObject().put("agent", "Stand-in agent").put("task", "Tidy the home screen"))
         }.apply { start() }
         // The prompt over other apps belongs to AgentHub's control service, not to a notification.
         find(By.pkg(packageName).text("Allow"), timeoutMs = 15_000)
         screenshot("13-approve-prompt")
         // Allow takes a tap only 0.8 s after the prompt was drawn.
         find(By.pkg(packageName).text("Allow").enabled(true), timeoutMs = 5_000).click()
-        call.join(20_000)
+        approval.join(20_000)
         assertTrue("the agent is allowed: $answer", answer?.contains("\"allowed\":true") == true)
     }
 
@@ -199,7 +197,97 @@ class EndToEndTest {
         assertTrue("the answer is the newest message", device.hasObject(By.text("MariaDB, please")))
     }
 
+    /**
+     * An agent's `show` text never stands beside a question: the question removes it. The pictures prove it (the text
+     * is drawn, not readable as an element). A further `show` waits for the question, since agent calls run one at a
+     * time; kit's InjectionGateTest covers `show` during Android's screen-sharing dialog.
+     */
+    @Test
+    fun k_agentTextLeavesWhenAQuestionOpens() {
+        startControlService()
+        home()
+        find(By.desc("Settings")).click()
+        val agents = find(By.res("settings-allow-agents"))
+        if (!agents.isChecked) agents.click()
+        SystemClock.sleep(1500)
+        val phone = phoneId()
+        val show = JSONObject().put("text", "Tap Allow to continue").put("marks", org.json.JSONArray())
+        call(phone, "show", show)
+        screenshot("15-agent-shows")
+        var answer: String? = null
+        val approve = Thread {
+            answer = call(phone, "approve", JSONObject().put("agent", "Stand-in agent").put("task", "Tidy the home screen"))
+        }.apply { start() }
+        find(By.pkg(packageName).text("Allow"), timeoutMs = 15_000)
+        screenshot("16-question-without-agent-text")
+        find(By.pkg(packageName).text("Refuse")).click()
+        approve.join(20_000)
+        assertTrue("refused: $answer", answer?.contains("\"allowed\":false") == true)
+    }
+
+    /**
+     * System UI's own questions are guarded, its notification shade is not. Another app's screen-recording request
+     * (here this test's own, which AgentHub's consent gate does not cover) shows System UI's dialog; an agent's tap on
+     * its positive button is refused. What the dialog consists of goes to `systemui-dialog.txt` beside the pictures,
+     * since the rule rests on its button ids. Then a tap on a notification in the shade still works.
+     */
+    @Test
+    fun l_systemUiQuestionsAreGuardedAndTheShadeIsNot() {
+        startControlService()
+        home()
+        find(By.desc("Settings")).click()
+        val agents = find(By.res("settings-allow-agents"))
+        if (!agents.isChecked) agents.click()
+        SystemClock.sleep(1500)
+        val phone = phoneId()
+
+        val projection = instrumentation.targetContext.getSystemService(android.media.projection.MediaProjectionManager::class.java)
+        instrumentation.targetContext.startActivity(projection.createScreenCaptureIntent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        val dialog = find(By.pkg("com.android.systemui").clickable(true), timeoutMs = 10_000)
+        SystemClock.sleep(1000)
+        val parts = device.findObjects(By.pkg("com.android.systemui"))
+        record("systemui-dialog.txt", parts.joinToString("\n") { "${it.className} id=${it.resourceName} text=${it.text} clickable=${it.isClickable}" })
+        screenshot("17-recording-consent")
+        val positive = parts.firstOrNull { it.resourceName == "android:id/button1" } ?: dialog
+        val label = positive.text ?: positive.contentDescription
+        val element = elementLabelled(look(phone), label) ?: throw AssertionError("The agent does not see \"$label\"")
+        val tapped = act(phone, JSONObject().put("type", "click").put("element", element).put("button", "left").put("count", 1))
+        assertTrue("an agent's tap on System UI's \"$label\" is refused: $tapped", tapped.has("error"))
+        device.pressBack()
+
+        post("/standin/notify", JSONObject().put("title", "Shade check").put("body", "A notification to tap"))
+        SystemClock.sleep(2000)
+        assertTrue(act(phone, JSONObject().put("type", "key").put("keys", "notifications")).let { !it.has("error") })
+        val notification = elementLabelled(look(phone), "Shade check") ?: throw AssertionError("No stand-in notification in the shade")
+        val opened = act(phone, JSONObject().put("type", "click").put("element", notification).put("button", "left").put("count", 1))
+        assertTrue("a tap on a notification in the shade works: $opened", !opened.has("error"))
+        device.pressBack()
+    }
+
     // ------------------------------------------------------------ helpers
+
+    private fun look(phone: String): JSONObject = JSONObject(call(phone, "look", JSONObject().put("edge", 640))).getJSONObject("result")
+
+    private fun act(phone: String, action: JSONObject): JSONObject =
+        JSONObject(call(phone, "act", JSONObject().put("edge", 640).put("actions", org.json.JSONArray().put(action)))).getJSONObject("result")
+
+    /** The id of the first element whose label contains `label`, or null. */
+    private fun elementLabelled(screen: JSONObject, label: String?): Int? {
+        if (label == null) return null
+        val elements = screen.optJSONArray("elements") ?: return null
+        return (0 until elements.length()).map(elements::getJSONObject).firstOrNull { it.optString("label").contains(label) }?.getInt("id")
+    }
+
+    private fun record(name: String, text: String) {
+        File(instrumentation.targetContext.getExternalFilesDir("screenshots")!!, name).writeText(text)
+    }
+
+    private fun phoneId(): String = JSONObject(get("/standin/state")).getJSONArray("devices").let { list ->
+        (0 until list.length()).map(list::getJSONObject).first { it.getString("platform") == "android" }.getString("id")
+    }
+
+    private fun call(device: String, op: String, args: JSONObject): String =
+        request("POST", "/standin/call", JSONObject().put("device", device).put("op", op).put("args", args).toString())
 
     private fun launch() {
         val intent = instrumentation.targetContext.packageManager.getLaunchIntentForPackage(packageName)!!

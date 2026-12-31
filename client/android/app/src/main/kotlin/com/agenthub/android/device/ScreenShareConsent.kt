@@ -32,6 +32,8 @@ object ScreenShareConsent {
 
     fun request(context: Context, viewer: String): ScreenShareGrant {
         val request = synchronized(this) { Pending().also { pending = it } }
+        // No agent text may stand beside Android's dialog.
+        ControlService.instance?.clearMarks()
         val intent = Intent(context, ScreenShareConsentActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (!ControlService.startActivity(intent)) askByNotification(context, viewer, intent)
         val answered = request.latch.await(TIMEOUT_S, TimeUnit.SECONDS)
