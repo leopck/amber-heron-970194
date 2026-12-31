@@ -218,6 +218,7 @@ impl Calls {
                 }
                 Step::Inject(input) => {
                     self.gate.admit(input, &held.keys)?;
+                    self.feed.input_injected();
                     self.platform.inject(std::slice::from_ref(input))?;
                     held.note(input);
                     ran |= !matches!(input, OsInput::Move(_));
@@ -226,6 +227,7 @@ impl Calls {
                 Step::Pause(duration) => Ok(interrupt.sleep(*duration)?),
                 Step::Open(target) => {
                     ran = true;
+                    self.feed.input_injected();
                     self.platform.open(target)
                 }
             }
@@ -302,7 +304,9 @@ impl Calls {
         note: Option<String>,
         interrupt: &Interrupt,
     ) -> Result<CallAnswer> {
-        let frame = self.feed.latest_frame(self.timing.first_frame, interrupt)?;
+        let frame = self
+            .feed
+            .current_frame(self.timing.first_frame, interrupt)?;
         let picture = encode_picture(&frame.frame(), edge, DEFAULT_QUALITY)
             .map_err(|e| DeviceError::os("encode_picture", e))?;
         drop(frame);

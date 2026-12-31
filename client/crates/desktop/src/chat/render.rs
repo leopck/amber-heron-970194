@@ -362,24 +362,39 @@ fn image(rc: &RowContext, url: &SharedString, alt: &SharedString, t: &Theme, win
         Some(source) => rc.images.update(cx, |store, cx| store.fetch(&source, max_px, cx)),
         None => ImageState::Failed("not loaded from this address".into()),
     };
-    let frame = div()
-        .w(px(IMAGE_WIDTH))
-        .h(px(IMAGE_HEIGHT))
-        .rounded(px(8.))
-        .overflow_hidden()
-        .bg(t.panel_2)
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(size::SMALL))
-        .text_color(t.muted);
+    let placeholder = || {
+        div()
+            .w(px(IMAGE_WIDTH))
+            .h(px(IMAGE_HEIGHT))
+            .rounded(px(8.))
+            .bg(t.panel_2)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(size::SMALL))
+            .text_color(t.muted)
+    };
     match state {
-        ImageState::Ready(image) => frame
-            .child(img(ImageSource::Render(image)).w(px(IMAGE_WIDTH)).h(px(IMAGE_HEIGHT)).object_fit(ObjectFit::Contain))
-            .into_any_element(),
-        ImageState::Loading => frame.child(alt.clone()).into_any_element(),
-        ImageState::Failed(reason) => frame.child(format!("{alt}: {reason}")).into_any_element(),
+        ImageState::Ready(image) => {
+            let (width, height) = fitted_size(image.size(0).width.0 as f32, image.size(0).height.0 as f32);
+            // The row keeps the box's height either way; the picture sits at the start of the text column.
+            div()
+                .h(px(IMAGE_HEIGHT))
+                .child(img(ImageSource::Render(image)).w(px(width)).h(px(height)).rounded(px(8.)).object_fit(ObjectFit::Contain))
+                .into_any_element()
+        }
+        ImageState::Loading => placeholder().child(alt.clone()).into_any_element(),
+        ImageState::Failed(reason) => placeholder().child(format!("{alt}: {reason}")).into_any_element(),
     }
+}
+
+/// The size a picture of `width` × `height` pixels is shown at: as large as fits the picture box, same shape.
+fn fitted_size(width: f32, height: f32) -> (f32, f32) {
+    if width <= 0. || height <= 0. {
+        return (IMAGE_WIDTH, IMAGE_HEIGHT);
+    }
+    let scale = (IMAGE_WIDTH / width).min(IMAGE_HEIGHT / height);
+    (width * scale, height * scale)
 }
 
 fn on_click_emit(event: ChatEvent, cx: &mut Context<ChatView>) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static {
@@ -663,4 +678,19 @@ pub fn human_size(bytes: u64) -> String {
         unit += 1;
     }
     if value < 10.0 { format!("{value:.1} {}", UNITS[unit]) } else { format!("{value:.0} {}", UNITS[unit]) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_keeps_its_shape_and_fits_the_box() {
+        assert_eq!(fitted_size(400., 400.), (IMAGE_HEIGHT, IMAGE_HEIGHT));
+        assert_eq!(fitted_size(1920., 1080.), (IMAGE_WIDTH, IMAGE_HEIGHT));
+        let (w, h) = fitted_size(3000., 500.);
+        assert_eq!(w, IMAGE_WIDTH);
+        assert!((h - IMAGE_WIDTH / 6.).abs() < 0.01);
+        assert_eq!(fitted_size(0., 10.), (IMAGE_WIDTH, IMAGE_HEIGHT));
+    }
 }

@@ -44,8 +44,8 @@ class EndToEndTest {
         if (device.hasObject(By.res("sign-in"))) {
             find(By.res("server")).text = server
             find(By.res("username")).text = arguments.getString("username") ?: "person"
+            // Text set this way opens no keyboard, so nothing covers the button (and Back would leave the app).
             find(By.res("password")).text = arguments.getString("password") ?: "standin-password"
-            device.pressBack() // hide the keyboard
             find(By.res("sign-in")).click()
         }
         find(By.res("projects"), timeoutMs = 20_000)

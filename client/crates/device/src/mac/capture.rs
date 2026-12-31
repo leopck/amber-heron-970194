@@ -23,9 +23,9 @@ use objc2_core_video::{
 };
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol, NSString};
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCDisplay, SCFrameStatus, SCShareableContent, SCStream, SCStreamConfiguration,
-    SCStreamFrameInfoDirtyRects, SCStreamFrameInfoDisplayTime, SCStreamFrameInfoStatus,
-    SCStreamOutput, SCStreamOutputType, SCWindow,
+    SCContentFilter, SCDisplay, SCFrameStatus, SCScreenshotManager, SCShareableContent, SCStream,
+    SCStreamConfiguration, SCStreamFrameInfoDirtyRects, SCStreamFrameInfoDisplayTime,
+    SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 
 use crate::error::{DeviceError, Result};
@@ -47,50 +47,31 @@ const NO_MINIMUM_INTERVAL: CMTime = CMTime {
 /// How long starting or stopping may take before it counts as failed.
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How a stream is set up: [`StreamSettings::STANDARD`] in the product; the live tests compare others.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct StreamSettings {
-    /// Frames ScreenCaptureKit may have out at once, 3 to 8.
-    pub queue_depth: isize,
-    /// At most this many frames per second; `None` for a frame with every display refresh that changed something.
-    pub frame_limit: Option<i32>,
-    pub shows_cursor: bool,
-}
-
-impl StreamSettings {
-    pub const STANDARD: StreamSettings = StreamSettings {
-        queue_depth: QUEUE_DEPTH,
-        frame_limit: None,
-        shows_cursor: true,
-    };
-
-    fn minimum_interval(&self) -> CMTime {
-        match self.frame_limit {
-            None => NO_MINIMUM_INTERVAL,
-            Some(per_second) => CMTime {
-                value: 1,
-                timescale: per_second,
-                flags: CMTimeFlags::Valid,
-                epoch: 0,
-            },
-        }
-    }
-}
-
 pub(super) struct MacCapture {
     stream: Retained<SCStream>,
-    #[cfg(test)]
+    /// The stream's filter and configuration, for pictures taken apart from it.
     filter: Retained<SCContentFilter>,
+    config: Retained<SCStreamConfiguration>,
     _output: Retained<FrameOutput>,
 }
 
-// SAFETY: SCStream may be started and stopped from any thread, and the output object is only used by the stream's
-// own queue after it was added.
+// SAFETY: SCStream may be started and stopped from any thread, the filter and configuration are not changed after
+// the start, and the output object is only used by the stream's own queue after it was added.
 unsafe impl Send for MacCapture {}
 
 impl CaptureStream for MacCapture {
     fn method(&self) -> CaptureMethod {
         CaptureMethod::ScreenCaptureKit
+    }
+
+    /// The stream at times delivers no frame for a change on a still screen until something else changes (more than
+    /// half of the changes after a pause on a CI Mac, whatever the queue depth, frame limit or cursor setting).
+    /// SCScreenshotManager's picture showed every one of those changes. macOS 13 lacks it.
+    fn picture_now(&self) -> Result<Option<Arc<dyn CapturedFrame>>> {
+        if !objc2::available!(macos = 14.0) {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(self.screenshot()?)))
     }
 }
 
@@ -102,25 +83,41 @@ impl MacCapture {
         excluded: &[u32],
         frames: Arc<dyn FrameReceiver>,
     ) -> Result<Self> {
-        Self::start_with(display, excluded, frames, StreamSettings::STANDARD)
+        Self::start_with_interval(display, excluded, frames, NO_MINIMUM_INTERVAL)
     }
 
-    /// As [`MacCapture::start`], set up as `settings` say.
-    pub fn start_with(
+    /// As [`MacCapture::start`], but at most `per_second` frames: for the live tests' comparison.
+    #[cfg(test)]
+    pub fn start_limited(
         display: &Display,
         excluded: &[u32],
         frames: Arc<dyn FrameReceiver>,
-        settings: StreamSettings,
+        per_second: i32,
+    ) -> Result<Self> {
+        let interval = CMTime {
+            value: 1,
+            timescale: per_second,
+            flags: CMTimeFlags::Valid,
+            epoch: 0,
+        };
+        Self::start_with_interval(display, excluded, frames, interval)
+    }
+
+    fn start_with_interval(
+        display: &Display,
+        excluded: &[u32],
+        frames: Arc<dyn FrameReceiver>,
+        minimum_interval: CMTime,
     ) -> Result<Self> {
         let Handed(content) = shareable_content(excluded)?;
         // SAFETY: plain ScreenCaptureKit object construction with valid arguments.
-        let (stream, filter, output) = unsafe {
+        let (stream, filter, config, output) = unsafe {
             let filter = SCContentFilter::initWithDisplay_excludingWindows(
                 SCContentFilter::alloc(),
                 &content.display,
                 &content.excluded,
             );
-            let config = configuration(display, settings);
+            let config = configuration(display, minimum_interval);
             let stream = SCStream::initWithFilter_configuration_delegate(
                 SCStream::alloc(),
                 &filter,
@@ -138,40 +135,22 @@ impl MacCapture {
                 .map_err(|e| {
                     DeviceError::os("SCStream.addStreamOutput", e.localizedDescription())
                 })?;
-            (stream, filter, output)
+            (stream, filter, config, output)
         };
         // SAFETY: the block lives until the completion handler was called or the wait gave up.
         wait_for_completion("SCStream.startCapture", |done| unsafe {
             stream.startCaptureWithCompletionHandler(Some(done))
         })?;
-        #[cfg(not(test))]
-        drop(filter);
         Ok(Self {
             stream,
-            #[cfg(test)]
             filter,
+            config,
             _output: output,
         })
     }
-}
 
-#[cfg(test)]
-impl MacCapture {
-    pub fn counts(&self) -> &FrameCounts {
-        &self._output.ivars().counts
-    }
-
-    /// Hands the stream its own content filter again, which may make ScreenCaptureKit send a new complete frame.
-    pub fn refresh(&self) -> Result<()> {
-        // SAFETY: the block lives until the completion handler was called or the wait gave up.
-        wait_for_completion("SCStream.updateContentFilter", |done| unsafe {
-            self.stream
-                .updateContentFilter_completionHandler(&self.filter, Some(done))
-        })
-    }
-
-    /// A picture of what the stream shows, taken apart from the stream by SCScreenshotManager (macOS 14).
-    pub fn screenshot(&self, display: &Display) -> Result<impl CapturedFrame> {
+    /// A picture of what the stream shows, taken apart from it by SCScreenshotManager (macOS 14).
+    fn screenshot(&self) -> Result<MacFrame> {
         const CALL: &str = "SCScreenshotManager.captureSampleBuffer";
         let (send, receive) = mpsc::channel();
         let block = RcBlock::new(move |sample: *mut CMSampleBuffer, error: *mut NSError| {
@@ -184,12 +163,11 @@ impl MacCapture {
             };
             send.send(Handed(found)).ok();
         });
-        // SAFETY: a fresh configuration and a valid filter; ScreenCaptureKit copies the block.
+        // SAFETY: the stream's own filter and configuration; ScreenCaptureKit copies the block.
         unsafe {
-            let config = configuration(display, StreamSettings::STANDARD);
-            objc2_screen_capture_kit::SCScreenshotManager::captureSampleBufferWithFilter_configuration_completionHandler(
+            SCScreenshotManager::captureSampleBufferWithFilter_configuration_completionHandler(
                 &self.filter,
-                &config,
+                &self.config,
                 Some(&block),
             );
         }
@@ -198,6 +176,13 @@ impl MacCapture {
             .map_err(|e| DeviceError::os(CALL, e))?;
         MacFrame::lock(found?, None, None)
             .ok_or_else(|| DeviceError::os(CALL, "unreadable picture"))
+    }
+}
+
+#[cfg(test)]
+impl MacCapture {
+    pub fn counts(&self) -> &FrameCounts {
+        &self._output.ivars().counts
     }
 }
 
@@ -211,10 +196,10 @@ impl Drop for MacCapture {
     }
 }
 
-/// Frames in the display's own pixels, BGRA.
+/// Frames in the display's own pixels, BGRA, with the cursor.
 unsafe fn configuration(
     display: &Display,
-    settings: StreamSettings,
+    minimum_interval: CMTime,
 ) -> Retained<SCStreamConfiguration> {
     // SAFETY: setters of a fresh configuration object.
     unsafe {
@@ -222,9 +207,9 @@ unsafe fn configuration(
         config.setWidth(display.size.width as usize);
         config.setHeight(display.size.height as usize);
         config.setPixelFormat(kCVPixelFormatType_32BGRA);
-        config.setMinimumFrameInterval(settings.minimum_interval());
-        config.setShowsCursor(settings.shows_cursor);
-        config.setQueueDepth(settings.queue_depth);
+        config.setMinimumFrameInterval(minimum_interval);
+        config.setShowsCursor(true);
+        config.setQueueDepth(QUEUE_DEPTH);
         config
     }
 }

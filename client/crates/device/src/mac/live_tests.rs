@@ -17,7 +17,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use agenthub_core::host::CancelToken;
+use agenthub_core::host::{CancelToken, FrameSink};
 use agenthub_core::screen::{DEFAULT_QUALITY, Rect, ScreenEncoder};
 use objc2_core_foundation::{CFBoolean, CFDictionary};
 use objc2_core_graphics::{
@@ -29,7 +29,7 @@ use objc2_core_graphics::{
 };
 use serde_json::Value;
 
-use super::capture::{FrameCounts, MacCapture, StreamSettings};
+use super::capture::{FrameCounts, MacCapture};
 use super::display::main_display;
 use super::elements::{element_at, focus, foreground, system_wide_focus};
 use super::input::Injector;
@@ -39,7 +39,7 @@ use super::{MacPlatform, instant_at_host_seconds};
 use crate::clock::SystemClock;
 use crate::elements::Role;
 use crate::error::DeviceError;
-use crate::feed::ScreenFeed;
+use crate::feed::{ScreenFeed, SettleRule};
 use crate::geometry::{Display, OsPoint, OsRect, PxRect};
 use crate::interrupt::Interrupt;
 use crate::keys::KeyCode;
@@ -229,24 +229,10 @@ struct Arrival {
     probe: Option<[u8; 4]>,
 }
 
-/// The probe pixel and the changed rectangles of one arrival.
-type ProbeTrace = (Option<[u8; 4]>, Option<Vec<Rect>>);
-
-/// What the recorder keeps of ScreenCaptureKit's buffers.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Holding {
-    /// The newest frame, as the product's `ScreenFeed` does.
-    #[default]
-    Newest,
-    /// Nothing: every buffer goes back to ScreenCaptureKit as soon as its probe pixel was read.
-    Nothing,
-}
-
 #[derive(Default)]
 struct Recorder {
     arrivals: Mutex<Vec<Arrival>>,
     arrived: Condvar,
-    holding: Holding,
     newest: Mutex<Option<Arc<dyn CapturedFrame>>>,
     /// A pixel (x, y) whose colour every arrival records.
     probe: Mutex<Option<(u32, u32)>>,
@@ -268,9 +254,7 @@ impl FrameReceiver for Recorder {
             height: view.height,
             probe,
         };
-        if self.holding == Holding::Newest {
-            *self.newest.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&frame));
-        }
+        *self.newest.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&frame));
         self.arrivals
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -292,13 +276,6 @@ fn pixel(frame: &dyn CapturedFrame, x: u32, y: u32) -> [u8; 4] {
 }
 
 impl Recorder {
-    fn holding(holding: Holding) -> Self {
-        Self {
-            holding,
-            ..Self::default()
-        }
-    }
-
     fn count(&self) -> usize {
         self.arrivals
             .lock()
@@ -308,17 +285,7 @@ impl Recorder {
 
     /// The first frame after the first `skip` ones that `matches`.
     fn wait_for(&self, skip: usize, matches: impl Fn(&Arrival) -> bool) -> Option<Arrival> {
-        self.wait_for_within(skip, WAIT, matches)
-    }
-
-    /// As [`Recorder::wait_for`], waiting at most `within`.
-    fn wait_for_within(
-        &self,
-        skip: usize,
-        within: Duration,
-        matches: impl Fn(&Arrival) -> bool,
-    ) -> Option<Arrival> {
-        let deadline = Instant::now() + within;
+        let deadline = Instant::now() + WAIT;
         let mut arrivals = self.arrivals.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(found) = arrivals.iter().skip(skip).find(|a| matches(a)) {
@@ -352,23 +319,6 @@ impl Recorder {
             .skip(1)
             .filter(|a| a.dirty.is_none())
             .count()
-    }
-
-    fn probes_since(&self, skip: usize) -> Vec<ProbeTrace> {
-        let arrivals = self.arrivals.lock().unwrap_or_else(PoisonError::into_inner);
-        arrivals
-            .iter()
-            .skip(skip)
-            .map(|a| (a.probe, a.dirty.clone()))
-            .collect()
-    }
-
-    fn last_probe(&self) -> Option<[u8; 4]> {
-        self.arrivals
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .last()?
-            .probe
     }
 
     fn set_probe(&self, x: u32, y: u32) {
@@ -626,12 +576,13 @@ fn processor_time_while_an_animation_plays_with_and_without_a_frame_limit() {
     const SECONDS: u64 = 5;
     for limit in [None, Some(60)] {
         let recorder = Arc::new(Recorder::default());
-        let settings = StreamSettings {
-            frame_limit: limit,
-            ..StreamSettings::STANDARD
-        };
-        let capture = MacCapture::start_with(&display, &[], Arc::clone(&recorder) as _, settings)
-            .expect("the capture starts");
+        let capture = match limit {
+            None => MacCapture::start(&display, &[], Arc::clone(&recorder) as _),
+            Some(per_second) => {
+                MacCapture::start_limited(&display, &[], Arc::clone(&recorder) as _, per_second)
+            }
+        }
+        .expect("the capture starts");
         recorder.wait_for(0, |_| true).expect("a first frame");
         window.command("animate");
         window.next("animating");
@@ -869,13 +820,13 @@ fn the_capture_ends_after_the_idle_time_following_a_call() {
     let interrupt = Interrupt::new(CancelToken::new());
     {
         let _call = feed.begin_call().expect("the capture starts");
-        feed.latest_frame(WAIT, &interrupt)
+        feed.current_frame(WAIT, &interrupt)
             .expect("a frame arrives");
     }
     thread::sleep(Duration::from_millis(1600));
     window.command("flash");
     window.next("flashed");
-    let after_idle = feed.latest_frame(Duration::from_millis(700), &interrupt);
+    let after_idle = feed.current_frame(Duration::from_millis(700), &interrupt);
     assert!(
         matches!(after_idle, Err(DeviceError::NoPicture(_))),
         "the capture still ran after the idle time"
@@ -1052,93 +1003,12 @@ fn injected_input_arrives_in_the_window_and_never_counts_as_the_persons() {
     );
 }
 
-#[test]
-#[ignore = "needs a disposable Mac desktop; see the module documentation"]
-fn time_from_injected_click_to_changed_frame() {
-    require_disposable_mac();
-    let display = main_display().expect("the main display");
-    let window = TestWindow::open();
-    let (capture, recorder) = start_capture(&display);
-    let pad = window.frame("pad");
-    let pad_px = display
-        .rect_to_px(pad)
-        .expect("the pad is on the main display");
-    // A pixel of the pad away from the pointer, which the click turns from blue to red or back.
-    recorder.set_probe(pad_px.x as u32 + 10, pad_px.y as u32 + 10);
-    let mut injector = Injector::default();
-    injector
-        .inject(&OsInput::Move(centre(pad)))
-        .expect("the pointer moves");
-    thread::sleep(Duration::from_millis(300));
-    let (mut latencies, mut misses) = (Vec::new(), Vec::new());
-    for round in 0..ROUNDS {
-        thread::sleep(Duration::from_millis(600));
-        let colour = recorder
-            .last_probe()
-            .expect("a frame with the probe arrived");
-        let before = recorder.count();
-        let clicked_at = Instant::now();
-        click(&mut injector, centre(pad), MouseButton::Left, 1);
-        let down = window.next("down");
-        match recorder.wait_for(before, |a| a.probe.is_some_and(|p| p != colour)) {
-            Some(arrival) => latencies.push(arrival.at - clicked_at),
-            None => misses.push(format!(
-                "round {round}: the window reported {down} but no frame changed the pad's colour {colour:?}; frames since \
-                 the click: {:?}; macOS's own screenshot of that pixel (BGR): {:?}",
-                recorder.probes_since(before),
-                screenshot_pixel(pad.x + 10.0, pad.y + 10.0)
-            )),
-        }
-    }
-    report(format!(
-        "injected click to captured frame showing its effect: {}; ScreenCaptureKit: {}",
-        milliseconds(&mut latencies),
-        describe_counts(capture.counts())
-    ));
-    assert!(misses.is_empty(), "{misses:#?}");
-}
-
-// ---------------------------------------------------------------- changes back to an earlier picture
+// ---------------------------------------------------------------- changes on a still screen
 
 /// How long a change's frame may take before it counts as missed; the median is about 15 ms.
 const MISS_AFTER: Duration = Duration::from_millis(300);
-/// The pause after each change's frame arrived, in turn: quick changes, and ones after a still screen.
+/// The pause after each change, in turn: quick changes, and ones after a still screen.
 const TOGGLE_GAPS_MS: [u64; 8] = [16, 40, 120, 300, 600, 16, 900, 250];
-const TOGGLES_PER_WAY: usize = 50;
-
-/// How the test changes the pad's colour.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ToggleWay {
-    /// Injected clicks on the pad, blue and red in turn.
-    Click,
-    /// Commands to the window, blue and red in turn, with the pointer resting on the pad.
-    CommandUnderPointer,
-    /// Commands to the window through blue, red and green, the pointer away from the window.
-    ThreeColours,
-    /// Commands to the window, blue and red in turn, while a second window changes with every refresh.
-    WhileAnotherWindowAnimates,
-}
-
-impl ToggleWay {
-    const ALL: [ToggleWay; 4] = [
-        ToggleWay::Click,
-        ToggleWay::CommandUnderPointer,
-        ToggleWay::ThreeColours,
-        ToggleWay::WhileAnotherWindowAnimates,
-    ];
-
-    /// The pad state the `index`th change of this way goes to from `state`.
-    fn next_state(self, state: usize, index: usize) -> usize {
-        match self {
-            // As the window's own click handling: red after anything but red.
-            ToggleWay::Click
-            | ToggleWay::CommandUnderPointer
-            | ToggleWay::WhileAnotherWindowAnimates => usize::from(state != 1),
-            // Steps of +1, +1, +2, +2, …: both cycles and returns to the colour two changes earlier.
-            ToggleWay::ThreeColours => (state + 1 + index / 2 % 2) % 3,
-        }
-    }
-}
 
 /// The pad state a BGRA pixel shows, by its strongest channel: 0 blue, 1 red, 2 green.
 fn pad_state_of(pixel: [u8; 4]) -> usize {
@@ -1152,261 +1022,257 @@ fn pad_state_of(pixel: [u8; 4]) -> usize {
     }
 }
 
-fn statuses(counts: &FrameCounts) -> [u32; 6] {
-    counts
-        .by_status
-        .each_ref()
-        .map(|n| n.load(Ordering::Relaxed))
-}
-
-/// Complete and idle sample buffers since `before`.
-fn statuses_since(counts: &FrameCounts, before: [u32; 6]) -> String {
-    let now = statuses(counts);
-    format!(
-        "{} complete, {} idle",
-        now[0] - before[0],
-        now[1] - before[1]
-    )
-}
-
-/// One way's outcome.
+/// The pad state each frame a viewer got showed, with when it got it.
 #[derive(Default)]
-struct Tally {
-    latencies: Vec<Duration>,
-    misses: Vec<String>,
+struct ViewerTrace {
+    states: Mutex<Vec<(Instant, usize)>>,
+    arrived: Condvar,
 }
 
-/// Where the pad is and what the test knows about the capture, for the toggle loop.
-struct PadProbe<'a> {
-    display: &'a Display,
-    capture: &'a MacCapture,
-    recorder: &'a Recorder,
-    probe: (u32, u32),
-}
-
-impl PadProbe<'_> {
-    /// Waits for the frame that shows `state`; when none comes in time, finds out what happened.
-    fn check(
-        &self,
-        state: usize,
-        sent: Instant,
-        before: usize,
-        counts: [u32; 6],
-        tally: &mut Tally,
-    ) {
-        let shows = |a: &Arrival| a.probe.map(pad_state_of) == Some(state);
-        if let Some(arrival) = self.recorder.wait_for_within(before, MISS_AFTER, shows) {
-            tally.latencies.push(arrival.at - sent);
-            return;
-        }
-        let in_time = statuses_since(self.capture.counts(), counts);
-        let late = self
-            .recorder
-            .wait_for_within(before, Duration::from_secs(1), shows)
-            .map(|a| a.at - sent);
-        let mut found = format!(
-            "pad state {state}: no frame within {} ms ({in_time}); late: {late:?}",
-            MISS_AFTER.as_millis()
-        );
-        if late.is_none() {
-            found += &self.recover(state);
-        }
-        tally.misses.push(found);
+impl ViewerTrace {
+    fn sink(self: &Arc<Self>, probe: (u32, u32)) -> FrameSink {
+        let trace = Arc::clone(self);
+        FrameSink::from_fn(move |frame| {
+            let at = probe.1 as usize * frame.stride + probe.0 as usize * 4;
+            let pixel = [
+                frame.bgra[at],
+                frame.bgra[at + 1],
+                frame.bgra[at + 2],
+                frame.bgra[at + 3],
+            ];
+            let mut states = trace.states.lock().unwrap_or_else(PoisonError::into_inner);
+            states.push((Instant::now(), pad_state_of(pixel)));
+            trace.arrived.notify_all();
+        })
     }
 
-    /// What a separate screenshot shows, whether it brought the frame along, and whether `refresh` does.
-    fn recover(&self, state: usize) -> String {
-        let shows = |a: &Arrival| a.probe.map(pad_state_of) == Some(state);
-        let (x, y) = self.probe;
-        let before = self.recorder.count();
-        let shooting = Instant::now();
-        let screenshot = self
-            .capture
-            .screenshot(self.display)
-            .map(|frame| pad_state_of(pixel(&frame, x, y)));
-        let took = shooting.elapsed();
-        let after_screenshot = self
-            .recorder
-            .wait_for_within(before, Duration::from_millis(200), shows)
-            .is_some();
-        let before = self.recorder.count();
-        let counts = statuses(self.capture.counts());
-        let refreshing = Instant::now();
-        let refreshed = self.capture.refresh();
-        let after_refresh = self
-            .recorder
-            .wait_for_within(before, Duration::from_millis(500), shows)
-            .map(|a| a.at - refreshing);
+    /// When the viewer got a frame showing `state` after `since`, waiting at most [`MISS_AFTER`].
+    fn wait_for(&self, since: Instant, state: usize) -> Option<Instant> {
+        let deadline = since + MISS_AFTER;
+        let mut states = self.states.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(&(at, _)) = states.iter().find(|&&(at, s)| at >= since && s == state) {
+                return Some(at);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            states = self
+                .arrived
+                .wait_timeout(states, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+/// Whether `ScreenFeed` compares frames with a picture taken apart from the stream: after injected input, and for
+/// an agent's answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Checking {
+    StreamOnly,
+    Checked,
+}
+
+/// What one way of capturing showed over the rounds.
+#[derive(Default)]
+struct CheckTally {
+    click_latencies: Vec<Duration>,
+    /// Clicks whose effect never reached the viewer within [`MISS_AFTER`].
+    clicks_missed: usize,
+    /// Changes by the window itself, without input, that never reached the viewer.
+    changes_missed: usize,
+    /// Agent answers, after the screen settled, that showed the pad as it was before the change.
+    stale_answers: usize,
+    answers: usize,
+    changes: usize,
+    own: Duration,
+    server: Duration,
+    seconds: f64,
+}
+
+impl CheckTally {
+    fn describe(&mut self, checking: Checking) -> String {
+        let share = |time: Duration| 100.0 * time.as_secs_f64() / self.seconds;
         format!(
-            "; screenshot shows state {screenshot:?} after {took:?}, the frame came with it: {after_screenshot}; \
-             refresh {refreshed:?}, then {} and the frame after {after_refresh:?}; frames since the refresh: {:?}",
-            statuses_since(self.capture.counts(), counts),
-            self.recorder
-                .probes_since(before)
-                .iter()
-                .map(|(probe, _)| probe.map(pad_state_of))
-                .collect::<Vec<_>>()
+            "{checking:?}: viewer missed {} of {} clicks and {} of {} changes without input (within {} ms); \
+             {} of {} agent answers showed the pad before the change; click to viewer frame {}; this process \
+             {:.1} % of a core, WindowServer {:.1} %",
+            self.clicks_missed,
+            self.changes / 2,
+            self.changes_missed,
+            self.changes / 2,
+            MISS_AFTER.as_millis(),
+            self.stale_answers,
+            self.answers,
+            milliseconds(&mut self.click_latencies),
+            share(self.own),
+            share(self.server)
         )
     }
 }
 
-/// Changes the pad's colour [`TOGGLES_PER_WAY`] times in each [`ToggleWay`], quickly and after pauses, and asserts
-/// that every change reached a frame within [`MISS_AFTER`].
-fn count_missed_changes(variant: &str, settings: StreamSettings, holding: Holding) {
+/// The pad and the capture the rounds work with.
+struct PadRounds {
+    window: TestWindow,
+    feed: Arc<ScreenFeed>,
+    trace: Arc<ViewerTrace>,
+    injector: Injector,
+    interrupt: Interrupt,
+    pad: OsRect,
+    probe: (u32, u32),
+    state: usize,
+}
+
+impl PadRounds {
+    /// `count` injected clicks on the pad, each checked at the viewer; every fifth also as an agent's answer.
+    fn clicks(&mut self, checking: Checking, count: usize, tally: &mut CheckTally) {
+        for index in 0..count {
+            let sent = Instant::now();
+            if checking == Checking::Checked {
+                self.feed.input_injected();
+            }
+            click(&mut self.injector, centre(self.pad), MouseButton::Left, 1);
+            self.state = self.window.next("down")["state"]
+                .as_u64()
+                .expect("the pad's state") as usize;
+            match self.trace.wait_for(sent, self.state) {
+                Some(at) => tally.click_latencies.push(at - sent),
+                None => tally.clicks_missed += 1,
+            }
+            if index % 5 == 4 {
+                self.answer(checking, tally);
+            }
+            pause(index);
+        }
+    }
+
+    /// `count` changes the window makes by itself, through all three colours, each checked at the viewer and as an
+    /// agent's answer.
+    fn changes(&mut self, checking: Checking, count: usize, tally: &mut CheckTally) {
+        for index in 0..count {
+            // Steps of +1, +1, +2, +2, …: both cycles and returns to the colour two changes earlier.
+            self.state = (self.state + 1 + index / 2 % 2) % 3;
+            let sent = Instant::now();
+            self.window.command(&format!("pad {}", self.state));
+            self.window.next("painted");
+            if self.trace.wait_for(sent, self.state).is_none() {
+                tally.changes_missed += 1;
+            }
+            self.answer(checking, tally);
+            pause(index);
+        }
+    }
+
+    /// An agent's answer after the screen settled; the stream alone answers with its newest frame.
+    fn answer(&self, checking: Checking, tally: &mut CheckTally) {
+        thread::sleep(SettleRule::STANDARD.quiet);
+        let shown = match checking {
+            Checking::Checked => {
+                let frame = self
+                    .feed
+                    .current_frame(WAIT, &self.interrupt)
+                    .expect("a picture");
+                pad_state_of(pixel(&*frame, self.probe.0, self.probe.1))
+            }
+            Checking::StreamOnly => {
+                let states = self
+                    .trace
+                    .states
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                states.last().expect("a frame reached the viewer").1
+            }
+        };
+        tally.answers += 1;
+        tally.stale_answers += usize::from(shown != self.state);
+    }
+}
+
+fn pause(index: usize) {
+    thread::sleep(Duration::from_millis(
+        TOGGLE_GAPS_MS[index % TOGGLE_GAPS_MS.len()],
+    ));
+}
+
+/// The way that ships (ScreenCaptureKit's stream plus `ScreenFeed`'s comparison with a separate picture) against the
+/// stream alone, in alternating rounds of clicks on the pad and of changes the window makes by itself: how often the
+/// viewer and an agent's answer missed a change, how long the viewer waited for a click's effect, and the processor
+/// time of this process and WindowServer. The way that ships must show every click to the viewer and every change in
+/// an agent's answer; changes without input on a still screen can still miss the viewer.
+#[test]
+#[ignore = "needs a disposable Mac desktop; see the module documentation"]
+fn every_click_reaches_the_viewer_and_every_change_the_agent() {
+    const ROUNDS: usize = 4;
+    const PER_ROUND: usize = 25;
     require_disposable_mac();
     let display = main_display().expect("the main display");
-    let mut window = TestWindow::open();
-    let recorder = Arc::new(Recorder::holding(holding));
+    let window = TestWindow::open();
     let pad = window.frame("pad");
     let pad_px = display
         .rect_to_px(pad)
         .expect("the pad is on the main display");
     let probe = (pad_px.x as u32 + 10, pad_px.y as u32 + 10);
-    recorder.set_probe(probe.0, probe.1);
-    let capture = MacCapture::start_with(&display, &[], Arc::clone(&recorder) as _, settings)
+    let platform: Arc<dyn Platform> =
+        Arc::new(MacPlatform::new(Box::new(Vec::new), Box::new(Vec::new)));
+    let feed = ScreenFeed::new(platform);
+    let trace = Arc::new(ViewerTrace::default());
+    feed.start_viewer(trace.sink(probe))
         .expect("the capture starts");
-    recorder.wait_for(0, |_| true).expect("a first frame");
-    let checker = PadProbe {
-        display: &display,
-        capture: &capture,
-        recorder: &recorder,
+    let mut rounds = PadRounds {
+        window,
+        feed: Arc::clone(&feed),
+        trace,
+        injector: Injector::default(),
+        interrupt: Interrupt::new(CancelToken::new()),
+        pad,
         probe,
+        state: 0,
     };
-    let away = OsPoint {
-        x: display.origin.x + 5.0,
-        y: display.origin.y + f64::from(display.size.height) / display.scale - 5.0,
-    };
-    let mut injector = Injector::default();
-    let mut state = 0;
-    let mut all_misses = Vec::new();
-    for way in ToggleWay::ALL {
-        let resting = match way {
-            ToggleWay::Click | ToggleWay::CommandUnderPointer => centre(pad),
-            ToggleWay::ThreeColours | ToggleWay::WhileAnotherWindowAnimates => away,
-        };
-        injector
-            .inject(&OsInput::Move(resting))
-            .expect("the pointer moves");
-        if way == ToggleWay::WhileAnotherWindowAnimates {
-            window.command("animate-other");
-            window.next("animating");
+    rounds
+        .injector
+        .inject(&OsInput::Move(centre(pad)))
+        .expect("the pointer moves");
+    thread::sleep(Duration::from_millis(300));
+    let mut tallies = [
+        (Checking::StreamOnly, CheckTally::default()),
+        (Checking::Checked, CheckTally::default()),
+    ];
+    for _ in 0..ROUNDS {
+        for (checking, tally) in &mut tallies {
+            let (own, server, started) = (
+                own_processor_time(),
+                processor_time_of("WindowServer"),
+                Instant::now(),
+            );
+            rounds.clicks(*checking, PER_ROUND, tally);
+            rounds.changes(*checking, PER_ROUND, tally);
+            tally.changes += 2 * PER_ROUND;
+            tally.own += own_processor_time() - own;
+            tally.server += processor_time_of("WindowServer") - server;
+            tally.seconds += started.elapsed().as_secs_f64();
         }
-        thread::sleep(Duration::from_millis(300));
-        let (own, server, started) = (
-            own_processor_time(),
-            processor_time_of("WindowServer"),
-            Instant::now(),
-        );
-        let mut tally = Tally::default();
-        for index in 0..TOGGLES_PER_WAY {
-            let next = way.next_state(state, index);
-            let (before, counts) = (recorder.count(), statuses(capture.counts()));
-            let sent = Instant::now();
-            if way == ToggleWay::Click {
-                click(&mut injector, resting, MouseButton::Left, 1);
-                assert_eq!(
-                    window.next("down")["state"],
-                    next,
-                    "the click toggled the pad"
-                );
-            } else {
-                window.command(&format!("pad {next}"));
-                window.next("painted");
-            }
-            state = next;
-            checker.check(state, sent, before, counts, &mut tally);
-            thread::sleep(Duration::from_millis(
-                TOGGLE_GAPS_MS[index % TOGGLE_GAPS_MS.len()],
-            ));
-        }
-        let seconds = started.elapsed().as_secs_f64();
-        let share = |time: Duration| 100.0 * time.as_secs_f64() / seconds;
-        let (own, server) = (
-            own_processor_time() - own,
-            processor_time_of("WindowServer") - server,
-        );
-        if way == ToggleWay::WhileAnotherWindowAnimates {
-            window.command("still");
-            window.next("still");
-        }
-        report(format!(
-            "{variant}, {way:?}: {} of {TOGGLES_PER_WAY} changes missed; change to frame {}; this process {:.1} % of a \
-             core, WindowServer {:.1} %",
-            tally.misses.len(),
-            if tally.latencies.is_empty() {
-                "never".to_owned()
-            } else {
-                milliseconds(&mut tally.latencies)
-            },
-            share(own),
-            share(server)
-        ));
-        for miss in &tally.misses {
-            report(format!("{variant}, {way:?}: {miss}"));
-        }
-        all_misses.extend(tally.misses);
     }
+    const STILL: Duration = Duration::from_secs(5);
+    let (own, server) = (own_processor_time(), processor_time_of("WindowServer"));
+    thread::sleep(STILL);
+    let share = |time: Duration| 100.0 * time.as_secs_f64() / STILL.as_secs_f64();
     report(format!(
-        "{variant}: ScreenCaptureKit {}",
-        describe_counts(capture.counts())
+        "still screen with a viewer: this process {:.1} % of a core, WindowServer {:.1} %",
+        share(own_processor_time() - own),
+        share(processor_time_of("WindowServer") - server)
     ));
-    assert!(all_misses.is_empty(), "{variant}: {all_misses:#?}");
-}
-
-#[test]
-#[ignore = "needs a disposable Mac desktop; see the module documentation"]
-fn changes_back_to_an_earlier_colour_reach_a_frame() {
-    count_missed_changes("standard stream", StreamSettings::STANDARD, Holding::Newest);
-}
-
-#[test]
-#[ignore = "needs a disposable Mac desktop; see the module documentation"]
-fn changes_back_to_an_earlier_colour_reach_a_frame_with_buffers_released_at_once() {
-    count_missed_changes(
-        "buffers released at once",
-        StreamSettings::STANDARD,
-        Holding::Nothing,
+    feed.stop_viewer();
+    for (checking, tally) in &mut tallies {
+        report(tally.describe(*checking));
+    }
+    let checked = &tallies[1].1;
+    assert_eq!(
+        (checked.clicks_missed, checked.stale_answers),
+        (0, 0),
+        "with the comparison, every click reaches the viewer and every change the agent's answer"
     );
-}
-
-#[test]
-#[ignore = "needs a disposable Mac desktop; see the module documentation"]
-fn changes_back_to_an_earlier_colour_reach_a_frame_with_queue_depth_3() {
-    let settings = StreamSettings {
-        queue_depth: 3,
-        ..StreamSettings::STANDARD
-    };
-    count_missed_changes("queue depth 3", settings, Holding::Newest);
-}
-
-#[test]
-#[ignore = "needs a disposable Mac desktop; see the module documentation"]
-fn changes_back_to_an_earlier_colour_reach_a_frame_with_queue_depth_8() {
-    let settings = StreamSettings {
-        queue_depth: 8,
-        ..StreamSettings::STANDARD
-    };
-    count_missed_changes("queue depth 8", settings, Holding::Newest);
-}
-
-#[test]
-#[ignore = "needs a disposable Mac desktop; see the module documentation"]
-fn changes_back_to_an_earlier_colour_reach_a_frame_at_most_60_per_second() {
-    let settings = StreamSettings {
-        frame_limit: Some(60),
-        ..StreamSettings::STANDARD
-    };
-    count_missed_changes("at most 60 frames/s", settings, Holding::Newest);
-}
-
-#[test]
-#[ignore = "needs a disposable Mac desktop; see the module documentation"]
-fn changes_back_to_an_earlier_colour_reach_a_frame_without_the_cursor() {
-    let settings = StreamSettings {
-        shows_cursor: false,
-        ..StreamSettings::STANDARD
-    };
-    count_missed_changes("without the cursor", settings, Holding::Newest);
 }
 
 #[test]
@@ -1478,20 +1344,6 @@ fn frontmost_window_owner() -> Option<i32> {
                 .flatten()
         }
     })
-}
-
-/// One pixel as macOS's own screenshot tool sees it, to tell a capture problem from a window that did not draw.
-fn screenshot_pixel(x: f64, y: f64) -> Option<[u8; 3]> {
-    let file = std::env::temp_dir().join(format!("agenthub-probe-{}.bmp", std::process::id()));
-    let region = format!("{},{},1,1", x.round(), y.round());
-    let made = Command::new("screencapture")
-        .args(["-x", "-t", "bmp", "-R", &region])
-        .arg(&file)
-        .status()
-        .ok()?;
-    let bmp = std::fs::read(&file).ok().filter(|_| made.success())?;
-    let start = u32::from_le_bytes(bmp.get(10..14)?.try_into().ok()?) as usize;
-    bmp.get(start..start + 3).map(|p| [p[0], p[1], p[2]])
 }
 
 // ---------------------------------------------------------------- watching the person

@@ -35,7 +35,7 @@ final class ChatListController: UIViewController, UICollectionViewDelegate, UITe
         super.viewDidLoad()
         collectionView = UICollectionView(frame: view.bounds, collectionViewLayout: Self.layout())
         collectionView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        collectionView.backgroundColor = .systemBackground
+        collectionView.backgroundColor = Palette.background
         collectionView.keyboardDismissMode = .interactive
         collectionView.delegate = self
         collectionView.selfSizingInvalidation = .enabledIncludingConstraints
