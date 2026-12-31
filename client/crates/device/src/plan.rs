@@ -521,9 +521,10 @@ impl Planner<'_> {
 mod tests {
     use super::*;
     use crate::elements::{RawElement, Role};
-    use crate::geometry::{OsRect, PxSize};
+    use crate::geometry::{DisplayId, OsRect, PxSize};
 
     const RETINA: Display = Display {
+        id: DisplayId(1),
         origin: OsPoint { x: 0.0, y: 0.0 },
         size: PxSize {
             width: 2000,

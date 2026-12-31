@@ -103,6 +103,8 @@ impl Calls {
 
     fn look(&self, edge: u32, interrupt: &Interrupt) -> Result<CallAnswer> {
         self.require(Permission::ScreenCapture)?;
+        // A call withdrawn while it waited for the one before must not start a capture.
+        interrupt.check()?;
         let feed = self.feed.begin_call()?;
         self.answer(&feed.display, edge, None, interrupt)
     }
@@ -116,6 +118,7 @@ impl Calls {
     ) -> Result<CallAnswer> {
         self.require(Permission::ScreenCapture)?;
         self.require(Permission::Control)?;
+        interrupt.check()?;
         let feed = self.feed.begin_call()?;
         let answered = *self
             .answered_display
@@ -144,11 +147,19 @@ impl Calls {
         let mut allowed = Vec::new();
         if let Some(question) = plan.question(confirm) {
             self.ask(question, interrupt)?;
+            self.require_display(&feed.display)?;
             allowed.clone_from(&plan.recognised);
         }
         // One watch for the person from the first step until the screen settled.
         let mut guard = Some(self.person.guard(Arc::clone(interrupt))?);
-        self.run_steps(&plan.steps, confirm, &mut allowed, &mut guard, interrupt)?;
+        self.run_steps(
+            &plan.steps,
+            &feed.display,
+            confirm,
+            &mut allowed,
+            &mut guard,
+            interrupt,
+        )?;
         let settled = self.feed.wait_settled(self.timing.settle, interrupt)?;
         drop(guard);
         let note = (settled == Settled::StillChanging).then(|| {
@@ -214,6 +225,7 @@ impl Calls {
     fn run_steps<'a>(
         &'a self,
         steps: &[Step],
+        display: &Display,
         confirm: Option<&str>,
         allowed: &mut Vec<String>,
         guard: &mut Option<Guard<'a>>,
@@ -226,7 +238,9 @@ impl Calls {
             interrupt.check()?;
             match step {
                 Step::Check(checkpoint) => {
-                    self.check(checkpoint, confirm, ran, allowed, guard, interrupt)
+                    self.check(checkpoint, confirm, ran, allowed, guard, interrupt)?;
+                    // A question may stay open for minutes, long enough to plug in a monitor.
+                    self.require_display(display)
                 }
                 Step::Inject(input) => {
                     self.gate.admit(input, &held.keys)?;
@@ -250,6 +264,15 @@ impl Calls {
             self.platform.inject(&held.releases()).ok();
         }
         result
+    }
+
+    /// Refuses to go on when the shared display is no longer `display`, which the plan's positions refer to.
+    fn require_display(&self, display: &Display) -> Result<()> {
+        if self.platform.display()? == *display {
+            Ok(())
+        } else {
+            Err(DeviceError::DisplayChanged)
+        }
     }
 
     /// Looks at what the next press or key would do now, and asks the person about anything consequential they have

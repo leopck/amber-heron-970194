@@ -3,7 +3,7 @@ use objc2_core_graphics::{
 };
 
 use crate::error::{DeviceError, Result};
-use crate::geometry::{Display, OsPoint, PxSize};
+use crate::geometry::{Display, DisplayId, OsPoint, PxSize};
 
 /// The main display (the one with the menu bar) is the shared one. Its pixel size comes from the current display
 /// mode, so a Retina display gives its real pixels and a scale of 2.
@@ -22,6 +22,7 @@ pub(super) fn main_display() -> Result<Display> {
         ));
     }
     Ok(Display {
+        id: DisplayId(u64::from(id)),
         origin: OsPoint {
             x: bounds.origin.x,
             y: bounds.origin.y,

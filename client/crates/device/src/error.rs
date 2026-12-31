@@ -49,6 +49,8 @@ pub enum DeviceError {
     NoPicture(Duration),
     #[error("the shared display changed (another monitor or resolution); look again before acting")]
     DisplayChanged,
+    #[error("the screen is not being shared now")]
+    NotShared,
     /// The system would not let input or reading through, e.g. into an app running as administrator or on the
     /// lock screen.
     #[error("{0}")]

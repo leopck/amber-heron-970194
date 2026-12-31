@@ -12,19 +12,20 @@
 //!   AGENTHUB_HAND_CHECK=this-mac \
 //!     cargo test -p agenthub-device --lib mac::hand_check::<name> -- --ignored --nocapture
 use std::process::Command;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use agenthub_core::host::FrameSink;
-
 use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGDisplayMode, CGMainDisplayID};
+use objc2_screen_capture_kit::SCStreamErrorCode;
 
 use super::MacPlatform;
-use super::capture::MacCapture;
+use super::capture::{LAST_STOP_CODE, MacCapture};
 use super::display::main_display;
 use super::live_tests::{TestWindow, ViewerTrace, pad_state_of, pictures_taken, pixel};
-use crate::feed::ScreenFeed;
+use crate::feed::{CaptureEnded, ScreenFeed};
 use crate::platform::{CaptureStream, Platform};
 
 const GATE: &str = "AGENTHUB_HAND_CHECK";
@@ -98,8 +99,10 @@ fn stop_sharing_ends_the_capture() {
         Arc::new(MacPlatform::new(Box::new(Vec::new), Box::new(Vec::new)));
     let feed = ScreenFeed::new(platform);
     let (stopped, stop) = mpsc::channel();
-    feed.when_sharing_stopped(move || {
-        stopped.send(()).ok();
+    feed.when_capture_ended(move |ended| {
+        if ended == CaptureEnded::StoppedByPerson {
+            stopped.send(()).ok();
+        }
     });
     feed.start_viewer(FrameSink::from_fn(|_| {}))
         .expect("the capture starts (does this terminal have Screen Recording?)");
@@ -108,7 +111,13 @@ fn stop_sharing_ends_the_capture() {
          within {} seconds.",
         STOP_WITHIN.as_secs()
     );
-    if stop.recv_timeout(STOP_WITHIN).is_err() {
+    let noticed = stop.recv_timeout(STOP_WITHIN).is_ok();
+    println!(
+        "the stream's last stop error code: {} (Stop Sharing should be {})",
+        LAST_STOP_CODE.load(Ordering::Relaxed),
+        SCStreamErrorCode::UserStopped.0
+    );
+    if !noticed {
         feed.stop_viewer();
         println!(
             "NO: AgentHub did not notice a Stop Sharing within {} seconds",

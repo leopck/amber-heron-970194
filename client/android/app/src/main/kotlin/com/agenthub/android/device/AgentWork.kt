@@ -78,7 +78,7 @@ class AgentWork(private val context: Context) {
         }
         val startedAtMs = SystemClock.uptimeMillis()
         var note: String? = null
-        for ((index, action) in call.actions.withIndex()) {
+        for (index in call.actions.indices) {
             if (cancelled()) { note = "Withdrawn after ${index} of ${call.actions.size} steps"; break }
             if (personTookOverAtMs > startedAtMs) { note = "Stopped after ${index} of ${call.actions.size} steps: the person touched the phone"; break }
             // The screen may have changed since the batch was checked (an app opened, a button appeared): look again

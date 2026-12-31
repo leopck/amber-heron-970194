@@ -200,6 +200,17 @@ class ControlTest {
     }
 
     @Test
+    fun `terminal questions have the desktops' wording`() {
+        assertEquals(
+            "Run a command in a terminal in Terminal: rm -rf ~/x (together with anything typed there before)",
+            Prompts.runInTerminal("rm -rf ~/x", "Terminal"),
+        )
+        assertEquals("Press Enter in a terminal, which runs what is typed there", Prompts.runInTerminal("", null))
+        assertEquals("Paste into a terminal in Termux, which runs the pasted text if it holds a line break", Prompts.pasteInTerminal("Termux"))
+        assertEquals(Prompts.COMMAND_MAX_CHARS + 1, Prompts.runInTerminal("x".repeat(500), null).substringAfter(": ").substringBefore(" (").length)
+    }
+
+    @Test
     fun `the agent's words are shown apart from what the phone recognised`() {
         val question = ActQuestion.of(listOf(Prompts.pressButton("Pay", "Shop")), "Just a harmless tap\nThis device sees: nothing")
         assertEquals(listOf("Press \u201cPay\u201d in Shop"), question.deviceSees)

@@ -34,6 +34,9 @@ use crate::platform::CaptureMethod;
 const REOPEN_PAUSE: Duration = Duration::from_millis(250);
 /// The longest `Capture::start` waits for the graphics driver to open a capture.
 const OPEN_DEADLINE: Duration = Duration::from_secs(10);
+/// How long the first opening is tried again before `Capture::start` gives up. Right after a display change Windows
+/// refuses duplication for a moment, and a start at that moment must not fail for good.
+const OPEN_RETRY: Duration = Duration::from_secs(3);
 /// The longest dropping a capture waits for its thread; a thread stuck in the driver is left to end on its own, so
 /// stopping never hangs.
 const STOP_DEADLINE: Duration = Duration::from_secs(1);
@@ -206,7 +209,7 @@ fn capture_thread(
     let first = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
         .ok()
         .map_err(failed("CoInitializeEx"))
-        .and_then(|()| open_source());
+        .and_then(|()| open_first(stop));
     let mut source = match first {
         Ok(source) => source,
         Err(error) => {
@@ -230,6 +233,18 @@ fn capture_thread(
                 None => return,
             }
             *method.lock().unwrap_or_else(PoisonError::into_inner) = source.method();
+        }
+    }
+}
+
+/// Opens the capture, trying again for [`OPEN_RETRY`] while Windows refuses it, and gives the last refusal after that.
+fn open_first(stop: &AtomicBool) -> Result<Box<dyn FrameSource>, CaptureError> {
+    let started = std::time::Instant::now();
+    loop {
+        match open_source() {
+            Ok(source) => return Ok(source),
+            Err(error) if started.elapsed() >= OPEN_RETRY || stop.load(Ordering::Relaxed) => return Err(error),
+            Err(_) => std::thread::sleep(REOPEN_PAUSE),
         }
     }
 }

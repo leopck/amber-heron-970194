@@ -1150,6 +1150,9 @@ impl crate::overlay::Overlay for QuietOverlay {
     fn ask(&self, _question: crate::overlay::Question, _reply: crate::overlay::ConfirmReply) {}
     fn withdraw_question(&self) {}
     fn agents_stopped(&self, _reason: crate::error::StopReason) {}
+    fn viewers_lost(&self) {
+        println!("the device ended the viewers' sessions: the capture was lost for good");
+    }
     fn sessions_changed(&self, _sessions: &[agenthub_core::host::SessionInfo]) {}
     fn excluded_windows(&self) -> Vec<u32> {
         Vec::new()
@@ -1182,11 +1185,18 @@ fn a_viewer_is_refused_after_a_resolution_change_until_the_new_picture_is_out_an
     set_resolution(1280, 720);
     let probe = [InputEvent::Move { x: 5, y: 5 }];
     let refused = host.input(&probe);
-    assert!(refused.is_err(), "input right after the change went through: {refused:?}");
+    println!("input right after the change: {refused:?}");
+    assert!(refused.is_err(), "input right after the change went through");
     step("waiting for the first 1280x720 picture to reach the viewer");
-    let new_picture = || sizes.lock().unwrap_or_else(PoisonError::into_inner).contains(&(1280, 720));
-    assert!(eventually(new_picture), "no 1280x720 picture after the change");
-    assert!(eventually(|| host.input(&probe).is_ok()), "input still refused after the new picture went out");
+    // Each input lets the device notice the change; a viewer sends input all the time.
+    let mut last = refused;
+    let new_picture = eventually(|| {
+        last = host.input(&probe);
+        sizes.lock().unwrap_or_else(PoisonError::into_inner).contains(&(1280, 720))
+    });
+    let seen = sizes.lock().unwrap_or_else(PoisonError::into_inner).iter().rev().take(5).copied().collect::<Vec<_>>();
+    assert!(new_picture, "no 1280x720 picture after the change; last input: {last:?}; newest picture sizes {seen:?}");
+    assert!(eventually(|| host.input(&probe).is_ok()), "input still refused after the new picture went out: {:?}", host.input(&probe));
     step("clicking the text field where the new picture shows it and typing");
     let _pixels = PhysicalPixels::enter();
     let screen = primary_monitor().expect("a primary display").bounds;

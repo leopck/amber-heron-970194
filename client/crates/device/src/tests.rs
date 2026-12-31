@@ -1,6 +1,5 @@
 //! The call flow of [`DesktopHost`] against a fake platform and a fake overlay: what runs, in which order, and
 //! what stops it.
-use std::mem;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
@@ -18,7 +17,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::elements::{RawElement, Role};
 use crate::error::{DeviceError, Result, StopReason};
 use crate::feed::{ScreenFeed, SettleRule};
-use crate::geometry::{Display, OsPoint, OsRect, PxSize};
+use crate::geometry::{Display, DisplayId, OsPoint, OsRect, PxSize};
 use crate::host::DesktopHost;
 use crate::interrupt::Interrupt;
 use crate::keys::{KeyCode, KeyCombo};
@@ -30,6 +29,7 @@ use crate::platform::{
 };
 
 const DISPLAY: Display = Display {
+    id: DisplayId(1),
     origin: OsPoint { x: 0.0, y: 0.0 },
     size: PxSize {
         width: 64,
@@ -75,8 +75,10 @@ struct FakeState {
     on_inject: Option<InputReaction>,
     /// Makes the next start of a capture wait until something is sent, as macOS's permission dialog would.
     start_gate: Option<mpsc::Receiver<()>>,
-    /// Makes the next start of a capture fail.
-    fail_next_start: bool,
+    /// Makes this many next starts of a capture fail.
+    failing_starts: usize,
+    /// Every start of a capture tried, failed or not.
+    start_attempts: usize,
 }
 
 struct FakePlatform {
@@ -305,7 +307,9 @@ impl Platform for Shared {
         }
         {
             let mut state = self.0.lock();
-            if mem::take(&mut state.fail_next_start) {
+            state.start_attempts += 1;
+            if state.failing_starts > 0 {
+                state.failing_starts -= 1;
                 return Err(DeviceError::os("SCStream.startCapture", "refused"));
             }
             state.receiver = Some(Arc::clone(&frames));
@@ -437,6 +441,7 @@ struct FakeOverlay {
     open_reply: Mutex<Option<ConfirmReply>>,
     withdrawn: AtomicUsize,
     stopped: Mutex<Vec<StopReason>>,
+    viewers_lost: AtomicUsize,
     /// Whether one of the app's own windows has the keyboard.
     keyboard: std::sync::atomic::AtomicBool,
     shown: Mutex<Vec<(String, Vec<OsRect>)>>,
@@ -449,6 +454,7 @@ impl FakeOverlay {
             questions: Mutex::default(),
             open_reply: Mutex::default(),
             withdrawn: AtomicUsize::new(0),
+            viewers_lost: AtomicUsize::new(0),
             stopped: Mutex::default(),
             keyboard: std::sync::atomic::AtomicBool::new(false),
             shown: Mutex::default(),
@@ -501,6 +507,10 @@ impl Overlay for FakeOverlay {
         self.stopped.lock().unwrap().push(reason);
     }
 
+    fn viewers_lost(&self) {
+        self.viewers_lost.fetch_add(1, Ordering::SeqCst);
+    }
+
     fn sessions_changed(&self, _: &[SessionInfo]) {}
 
     fn excluded_windows(&self) -> Vec<u32> {
@@ -546,6 +556,16 @@ struct Setup {
 
 fn setup(answer: Answer) -> Setup {
     setup_with(answer, Arc::new(SystemClock))
+}
+
+/// A setup with a viewer watching, as every viewer's input comes from one.
+fn viewing(answer: Answer) -> Setup {
+    let setup = setup(answer);
+    setup
+        .host
+        .start_capture(FrameSink::from_fn(|_| {}))
+        .expect("the capture starts");
+    setup
 }
 
 fn setup_with(answer: Answer, clock: Arc<dyn Clock>) -> Setup {
@@ -1108,7 +1128,7 @@ fn something_allowed_before_the_batch_is_not_asked_again_during_it() {
 #[test]
 fn answering_a_question_with_the_mouse_is_not_a_takeover_and_remote_input_waits_meanwhile() {
     use agenthub_core::host::InputEvent;
-    let setup = setup(Answer::Never);
+    let setup = viewing(Answer::Never);
     *setup.platform.elements.lock().unwrap() = vec![button("OK", 2.0)];
     let platform = Arc::clone(&setup.platform);
     setup.platform.react_to_input(move |input| {
@@ -1273,7 +1293,7 @@ fn an_unlabelled_button_is_named_in_the_question_when_the_agent_announced_a_risk
 #[test]
 fn keys_and_text_never_go_to_agenthub_when_it_has_the_keyboard() {
     use agenthub_core::host::InputEvent;
-    let setup = setup(Answer::Allow);
+    let setup = viewing(Answer::Allow);
     setup.overlay.keyboard.store(true, Ordering::SeqCst);
     let typed = setup.act(vec![Action::Type {
         text: "start the assistant".into(),
@@ -1312,7 +1332,7 @@ const COMMAND_KEYS: [&str; 2] = if cfg!(windows) {
 };
 
 fn reserving_setup() -> Setup {
-    let setup = setup(Answer::Allow);
+    let setup = viewing(Answer::Allow);
     setup
         .host
         .set_reserved_shortcuts(&[KeyCombo::parse("cmd+shift+space").unwrap()]);
@@ -1446,7 +1466,7 @@ fn a_drag_that_starts_on_a_send_button_is_asked_about() {
 #[test]
 fn a_question_that_opens_during_a_viewer_batch_stops_the_rest_of_it() {
     use agenthub_core::host::InputEvent;
-    let setup = setup(Answer::Never);
+    let setup = viewing(Answer::Never);
     let host = Arc::clone(&setup.host);
     let overlay = Arc::clone(&setup.overlay);
     let started = Arc::new(std::sync::Once::new());
@@ -1809,7 +1829,7 @@ fn the_capture_stops_a_while_after_the_last_call() {
 #[test]
 fn viewer_input_is_injected_in_os_units_with_double_click_counts() {
     use agenthub_core::host::InputEvent;
-    let setup = setup(Answer::Allow);
+    let setup = viewing(Answer::Allow);
     let press = |down| {
         if down {
             InputEvent::Down {
@@ -2188,7 +2208,7 @@ fn a_second_call_waiting_while_the_first_starts_the_capture_leaves_nothing_runni
 #[test]
 fn a_viewer_whose_capture_failed_to_start_keeps_no_later_capture_running() {
     let setup = setup(Answer::Allow);
-    setup.platform.lock().fail_next_start = true;
+    setup.platform.lock().failing_starts = 1;
     assert!(setup.host.start_capture(picture_sink().0).is_err());
     setup.look();
     wait_until("the call's capture stopped", || {
@@ -2271,6 +2291,7 @@ fn a_failed_stream_is_started_again_once() {
 
 fn other_display() -> Display {
     Display {
+        id: DisplayId(1),
         size: PxSize {
             width: 128,
             height: 80,
@@ -2337,4 +2358,146 @@ fn a_viewer_who_reconnects_before_the_old_stop_arrives_keeps_getting_pictures() 
     );
     setup.host.stop_capture();
     wait_until("the capture stopped", || !setup.platform.is_capturing());
+}
+
+#[test]
+fn viewer_input_on_its_way_after_stop_sharing_starts_no_capture() {
+    use agenthub_core::host::InputEvent;
+    let setup = viewing(Answer::Allow);
+    setup.platform.end_stream(StreamEnd::StoppedByPerson);
+    wait_until("the capture stopped", || !setup.platform.is_capturing());
+    let late = [InputEvent::Move { x: 10, y: 10 }];
+    assert!(setup.host.input(&late).is_err());
+    assert!(setup.platform.injected().is_empty());
+    assert_eq!(setup.platform.starts(), 1);
+    assert!(!setup.platform.is_capturing());
+}
+
+#[test]
+fn viewer_input_on_its_way_after_the_viewer_left_starts_no_capture() {
+    use agenthub_core::host::InputEvent;
+    let setup = viewing(Answer::Allow);
+    setup.host.stop_capture();
+    assert!(
+        setup
+            .host
+            .input(&[InputEvent::Move { x: 10, y: 10 }])
+            .is_err()
+    );
+    assert!(setup.platform.injected().is_empty());
+    assert_eq!(setup.platform.starts(), 1);
+    assert!(!setup.platform.is_capturing());
+}
+
+#[test]
+fn a_display_change_during_an_act_stops_it_before_the_next_press() {
+    let setup = setup(Answer::Allow);
+    setup.look();
+    let platform = Arc::clone(&setup.platform);
+    setup.platform.react_to_input(move |input| {
+        if matches!(input, OsInput::Move(_)) {
+            *platform.display.lock().unwrap() = other_display();
+        }
+    });
+    let error = setup.act(vec![click(Target::Element(2))]).unwrap_err();
+    assert!(error.to_string().contains("look again"), "{error}");
+    assert!(
+        !setup
+            .platform
+            .injected()
+            .iter()
+            .any(|input| matches!(input, OsInput::Button { .. })),
+        "nothing was pressed"
+    );
+}
+
+#[test]
+fn a_call_withdrawn_while_it_waited_starts_no_capture() {
+    let setup = setup(Answer::Allow);
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    assert!(setup.host.call(Call::Look { edge: 32 }, cancel).is_err());
+    assert_eq!(setup.platform.starts(), 0);
+}
+
+#[test]
+fn swapping_two_equal_displays_as_the_main_one_restarts_the_capture() {
+    use agenthub_core::host::InputEvent;
+    let setup = viewing(Answer::Allow);
+    *setup.platform.display.lock().unwrap() = Display {
+        id: DisplayId(2),
+        ..DISPLAY
+    };
+    assert!(
+        setup
+            .host
+            .input(&[InputEvent::Move { x: 10, y: 10 }])
+            .is_err(),
+        "refused until the picture of the other display is out"
+    );
+    assert_eq!(
+        setup.platform.starts(),
+        2,
+        "the capture moved to the other display"
+    );
+}
+
+// ---------------------------------------------------------------- a capture lost while a viewer watches
+
+#[test]
+fn a_capture_lost_for_a_watching_viewer_comes_back_when_a_later_start_works() {
+    let setup = viewing(Answer::Allow);
+    let (sink, seen) = picture_sink();
+    setup.host.start_capture(sink).unwrap();
+    setup.platform.lock().failing_starts = 1;
+    setup.platform.change_screen_unreported(90);
+    setup
+        .platform
+        .end_stream(StreamEnd::Failed("the display went away".into()));
+    wait_until("the viewer gets pictures again", || {
+        seen.lock().unwrap().iter().any(|&(value, _)| value == 90)
+    });
+    assert_eq!(setup.overlay.viewers_lost.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_capture_that_never_starts_again_ends_viewing_after_three_tries() {
+    use agenthub_core::host::InputEvent;
+    let setup = viewing(Answer::Allow);
+    setup.platform.lock().failing_starts = usize::MAX;
+    setup
+        .platform
+        .end_stream(StreamEnd::Failed("the display went away".into()));
+    // Three tries half a second apart, then the viewers are told.
+    thread::sleep(Duration::from_millis(2600));
+    assert_eq!(setup.overlay.viewers_lost.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        setup.platform.lock().start_attempts,
+        1 + 1 + 3,
+        "the first start, one restart, three tries for the viewer"
+    );
+    assert!(
+        setup
+            .host
+            .input(&[InputEvent::Move { x: 1, y: 1 }])
+            .is_err()
+    );
+    assert!(setup.overlay.stopped().is_empty(), "no agent was stopped");
+}
+
+#[test]
+fn a_capture_failing_without_its_permission_ends_viewing_without_trying_again() {
+    let setup = viewing(Answer::Allow);
+    setup.platform.permissions.lock().unwrap().screen_capture = false;
+    setup
+        .platform
+        .end_stream(StreamEnd::Failed("not allowed".into()));
+    // Three tries half a second apart, then the viewers are told.
+    thread::sleep(Duration::from_millis(2600));
+    assert_eq!(setup.overlay.viewers_lost.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        setup.platform.lock().start_attempts,
+        1,
+        "never started again"
+    );
 }

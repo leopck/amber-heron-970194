@@ -15,6 +15,7 @@ import android.view.accessibility.AccessibilityWindowInfo
 import androidx.core.content.ContextCompat
 import com.agenthub.kit.control.DeviceStep
 import com.agenthub.kit.control.DisplayPoint
+import com.agenthub.kit.control.ForegroundApp
 import com.agenthub.kit.control.GlobalAction
 import com.agenthub.kit.control.HumanTouchGuard
 import com.agenthub.kit.control.NodeFacts

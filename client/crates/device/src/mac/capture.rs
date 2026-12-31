@@ -83,6 +83,11 @@ pub(super) struct PictureCounts {
     pub stalls: std::sync::atomic::AtomicU32,
 }
 
+/// The error code of the last stream that stopped by itself, for the hand check to show.
+#[cfg(test)]
+pub(super) static LAST_STOP_CODE: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+
 #[cfg(test)]
 pub(super) static PICTURES_TAKEN: PictureCounts = PictureCounts {
     full: std::sync::atomic::AtomicU32::new(0),
@@ -424,6 +429,8 @@ define_class!(
     unsafe impl SCStreamDelegate for FrameOutput {
         #[unsafe(method(stream:didStopWithError:))]
         fn stream_did_stop(&self, _stream: &SCStream, error: &NSError) {
+            #[cfg(test)]
+            LAST_STOP_CODE.store(error.code(), Ordering::Relaxed);
             self.ivars().frames.stream_ended(stream_end(error));
         }
     }

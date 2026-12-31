@@ -26,6 +26,10 @@ pub trait Overlay: Send + Sync {
     /// `SharingStopped` also end every viewer's session. Called once per stop.
     fn agents_stopped(&self, reason: StopReason);
 
+    /// The screen capture was lost for good (it could not start again, or its permission was taken away): end every
+    /// viewer's session, without stopping the agents.
+    fn viewers_lost(&self);
+
     /// Who is watching or controlling this device now, for the visible indicator. Empty: nobody.
     fn sessions_changed(&self, sessions: &[SessionInfo]);
 

@@ -266,12 +266,37 @@ class EndToEndTest {
         device.pressBack()
     }
 
+    /**
+     * Typed control characters act as keys in a terminal (Esc sequences, Ctrl+C), so an agent's `type` holding one is
+     * refused before anything of the act runs: the Home key before it is not pressed either.
+     */
+    @Test
+    fun m_aControlCharacterInTypedTextRefusesTheWholeAct() {
+        startControlService()
+        home()
+        find(By.desc("Settings")).click()
+        val agents = find(By.res("settings-allow-agents"))
+        if (!agents.isChecked) agents.click()
+        SystemClock.sleep(1500)
+        val refused = act(
+            phoneId(),
+            JSONObject().put("type", "key").put("keys", "home"),
+            JSONObject().put("type", "type").put("text", "ls\u001b[A"),
+        )
+        assertTrue(
+            "the act is refused with the desktops' words: $refused",
+            refused.optString("error").contains("cannot type the control character '\\u{1b}': only text, line breaks and tabs can be typed"),
+        )
+        assertTrue("Home was not pressed", device.wait(Until.hasObject(By.res("settings-allow-agents")), 2_000))
+    }
+
     // ------------------------------------------------------------ helpers
 
     private fun look(phone: String): JSONObject = JSONObject(call(phone, "look", JSONObject().put("edge", 640))).getJSONObject("result")
 
-    private fun act(phone: String, action: JSONObject): JSONObject =
-        JSONObject(call(phone, "act", JSONObject().put("edge", 640).put("actions", org.json.JSONArray().put(action)))).getJSONObject("result")
+    private fun act(phone: String, vararg actions: JSONObject): JSONObject = JSONObject(
+        call(phone, "act", JSONObject().put("edge", 640).put("actions", org.json.JSONArray().apply { actions.forEach { put(it) } })),
+    ).getJSONObject("result")
 
     /** The id of the first element whose label contains `label`, or null. */
     private fun elementLabelled(screen: JSONObject, label: String?): Int? {

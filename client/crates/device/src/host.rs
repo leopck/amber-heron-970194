@@ -8,7 +8,7 @@ use agenthub_core::host::{
 
 use crate::calls::{Calls, Timing};
 use crate::error::{DeviceError, Result, StopReason};
-use crate::feed::ScreenFeed;
+use crate::feed::{CaptureEnded, ScreenFeed};
 use crate::gate::InputGate;
 use crate::geometry::{Display, PxPoint};
 use crate::keys::{KeyCode, KeyCombo, TextPiece, text_pieces};
@@ -67,8 +67,11 @@ impl DesktopHost {
             Arc::clone(&platform),
             Arc::clone(&overlay),
         ));
-        let stopper = Arc::clone(&person);
-        feed.when_sharing_stopped(move || stopper.stop_everything(StopReason::SharingStopped));
+        let (stopper, viewing) = (Arc::clone(&person), Arc::clone(&overlay));
+        feed.when_capture_ended(move |ended| match ended {
+            CaptureEnded::StoppedByPerson => stopper.stop_everything(StopReason::SharingStopped),
+            CaptureEnded::Lost => viewing.viewers_lost(),
+        });
         let gate = Arc::new(InputGate::new(Arc::clone(&overlay)));
         let calls = Calls::new(
             Arc::clone(&platform),
