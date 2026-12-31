@@ -31,8 +31,9 @@ import org.junit.runners.MethodSorters
 /**
  * The app against the AgentHub stand-in (client/ci/standin) on an emulator: signing in, projects, a chat with
  * Markdown, a picture and a question card, a streamed answer with its Stop button, search, a notification while the
- * app is in the background, settings, the House, and controlling the stand-in desktop. Screenshots of every step go
- * to the app's files ("screenshots"), which the workflow collects.
+ * app is in the background, settings, the House, controlling the stand-in desktop, an agent's Allow prompt, and
+ * answering a question in one's own words. Screenshots of every step go to the app's files ("screenshots"), which the
+ * workflow collects.
  *
  * Arguments: `server` (the stand-in as the emulator reaches it), `username`, `password`.
  */
@@ -75,7 +76,12 @@ class EndToEndTest {
     @Test
     fun b_chatShowsMarkdownPictureAndQuestion() {
         openConversation("Welcome")
-        find(By.res("question"), timeoutMs = 15_000)
+        // The chat opens at the newest message; a second run (the dark one) finds the earlier runs' messages below
+        // the question, so it scrolls up to it.
+        val chat = find(By.res("chat"), timeoutMs = 15_000)
+        if (device.wait(Until.findObject(By.res("question")), 10_000) == null) {
+            assertNotNull("the question card is in the chat", chat.scrollUntil(Direction.UP, Until.findObject(By.res("question"))))
+        }
         screenshot("02-chat-question")
         find(By.res("chat")).scroll(Direction.UP, 2f)
         screenshot("03-chat-markdown")
@@ -176,6 +182,21 @@ class EndToEndTest {
         find(By.pkg(packageName).text("Allow").enabled(true), timeoutMs = 5_000).click()
         call.join(20_000)
         assertTrue("the agent is allowed: $answer", answer?.contains("\"allowed\":true") == true)
+    }
+
+    /** A question is answered in the person's own words in its card, as on the website, and sent as the next message. */
+    @Test
+    fun j_answersAQuestionInOwnWords() {
+        openConversation("Welcome")
+        // The stand-in ends an answer with a question card when the prompt says "question".
+        find(By.res("prompt")).text = "One more question, please"
+        find(By.res("send")).click()
+        val input = find(By.res("question-input").enabled(true), timeoutMs = 30_000)
+        input.text = "MariaDB, please"
+        screenshot("14-own-answer")
+        find(By.res("question-answer").enabled(true)).click()
+        assertNotNull("the answer goes out as the next message and is answered", device.wait(Until.findObject(By.res("stop")), 10_000))
+        assertTrue("the answer is the newest message", device.hasObject(By.text("MariaDB, please")))
     }
 
     // ------------------------------------------------------------ helpers

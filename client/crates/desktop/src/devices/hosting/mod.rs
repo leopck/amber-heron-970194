@@ -97,7 +97,8 @@ pub struct OverlayState {
     pub sessions: Vec<SessionInfo>,
     /// Said for a moment after the person stopped everything.
     pub notice: Option<&'static str>,
-    /// Where the open question's buttons were last laid out, in display coordinates: the live test clicks them there.
+    /// Where the open question and its buttons were last laid out, in display coordinates: the live test checks that
+    /// the buttons lie inside the window and clicks them there.
     pub question_buttons: Option<QuestionButtons>,
     /// Counts `show`s, so an old one's timeout leaves a newer one alone.
     shown_generation: u64,
@@ -105,6 +106,8 @@ pub struct OverlayState {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QuestionButtons {
+    /// The question window, as gpui has it.
+    pub window: gpui::Bounds<gpui::Pixels>,
     pub allow: gpui::Bounds<gpui::Pixels>,
     pub refuse: gpui::Bounds<gpui::Pixels>,
 }

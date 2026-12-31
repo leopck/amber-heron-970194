@@ -7,7 +7,7 @@ use std::time::Instant;
 use agenthub_device::OsRect;
 use agenthub_device::prompts::{ALLOW, REFUSE};
 use gpui::{
-    App, InteractiveElement, StatefulInteractiveElement, AppContext, Bounds, Context, Entity, FontWeight, IntoElement, ParentElement, Pixels, Render, Styled, Subscription,
+    AnyWindowHandle, App, AsyncApp, InteractiveElement, StatefulInteractiveElement, AppContext, Bounds, Context, Entity, FontWeight, IntoElement, ParentElement, Pixels, Render, Styled, Subscription,
     TaskExt, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, canvas, div, point, prelude::FluentBuilder, px, size,
 };
 
@@ -76,26 +76,29 @@ pub fn open(state: &Entity<OverlayState>, numbers: &WindowNumbers, stop: Arc<dyn
         return;
     };
     let places = OverlayPlaces::on(display.bounds());
-    let marks = Overlay { bounds: places.marks, clicks: Clicks::PassThrough, shown_when: MarksView::has_content };
-    marks.open(state, numbers, cx, {
+    let marks = Overlay { place: |places| places.marks, clicks: Clicks::PassThrough, shown_when: MarksView::has_content };
+    marks.open(&places, state, numbers, cx, {
         let state = state.clone();
         move |cx| MarksView::new(state, cx)
     });
-    let indicator = Overlay { bounds: places.indicator, clicks: Clicks::Taken, shown_when: IndicatorView::has_content };
-    indicator.open(state, numbers, cx, {
+    let indicator = Overlay { place: |places| places.indicator, clicks: Clicks::Taken, shown_when: IndicatorView::has_content };
+    indicator.open(&places, state, numbers, cx, {
         let state = state.clone();
         move |cx| IndicatorView::new(state, stop, cx)
     });
-    let question = Overlay { bounds: places.question, clicks: Clicks::Taken, shown_when: QuestionView::has_content };
-    question.open(state, numbers, cx, {
+    let question = Overlay { place: |places| places.question, clicks: Clicks::Taken, shown_when: QuestionView::has_content };
+    question.open(&places, state, numbers, cx, {
         let state = state.clone();
         move |cx| QuestionView::new(state, cx)
     });
 }
 
-/// One overlay window: where it is, whether it takes clicks, and when it is on the screen.
+/// Which of the [`OverlayPlaces`] a window takes.
+type Place = fn(&OverlayPlaces) -> Bounds<Pixels>;
+
+/// One overlay window: where it goes, whether it takes clicks, and when it is on the screen.
 struct Overlay {
-    bounds: Bounds<Pixels>,
+    place: Place,
     clicks: Clicks,
     shown_when: fn(&OverlayState) -> bool,
 }
@@ -103,13 +106,14 @@ struct Overlay {
 impl Overlay {
     fn open<V: Render + 'static>(
         self,
+        places: &OverlayPlaces,
         state: &Entity<OverlayState>,
         numbers: &WindowNumbers,
         cx: &mut App,
         build: impl FnOnce(&mut Context<V>) -> V + 'static,
     ) {
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(self.bounds)),
+            window_bounds: Some(WindowBounds::Windowed((self.place)(places))),
             titlebar: None,
             focus: false,
             show: false,
@@ -120,7 +124,7 @@ impl Overlay {
             window_background: WindowBackgroundAppearance::Transparent,
             ..Default::default()
         };
-        let (numbers, state, clicks, shown_when) = (numbers.clone(), state.clone(), self.clicks, self.shown_when);
+        let (numbers, state, clicks, shown_when, place) = (numbers.clone(), state.clone(), self.clicks, self.shown_when, self.place);
         let opening = cx.open_window(options, move |window, cx| {
             native::make_overlay(window, clicks);
             if let Some(number) = native::window_number(window) {
@@ -131,28 +135,55 @@ impl Overlay {
                 }
             }
             let view = cx.new(build);
-            cx.new(|cx| OverlayWindow::new(view, &state, shown_when, window, cx))
+            cx.new(|cx| OverlayWindow::new(view, &state, shown_when, place, window, cx))
         });
-        #[cfg(windows)]
-        let opening = {
-            let bounds = self.bounds;
-            cx.spawn(async move |cx| opening.await?.update(cx, |_, window, _| native::place_hidden(window, bounds)))
-        };
-        opening.detach_and_log_err(cx);
+        // gpui does not place a hidden window on Windows, and macOS moved a titled one below the menu bar.
+        cx.spawn(async move |cx| place_now(opening.await?.into(), place, cx)).detach_and_log_err(cx);
     }
 }
 
-/// The root of an overlay window: shows the window while its view has something to show, hides it otherwise.
+/// Puts an overlay window at its place on the primary display as the display is now. Call it outside gpui's update of
+/// the window: gpui hears of the new size only while nothing holds the window.
+fn place_now(window: AnyWindowHandle, place: Place, cx: &mut AsyncApp) -> anyhow::Result<()> {
+    let unplaced = window.update(cx, |_, window, cx| {
+        let display = cx.primary_display()?.bounds();
+        native::unplaced(window, place(&OverlayPlaces::on(display)))
+    })?;
+    if let Some(unplaced) = unplaced {
+        unplaced.place();
+    }
+    Ok(())
+}
+
+/// The root of an overlay window: shows the window while its view has something to show, hides it otherwise. Each
+/// time it appears it is put at its place again, so it follows a changed display.
 struct OverlayWindow<V> {
     view: Entity<V>,
+    shown: bool,
     _visibility: Subscription,
 }
 
 impl<V: Render + 'static> OverlayWindow<V> {
-    fn new(view: Entity<V>, state: &Entity<OverlayState>, shown_when: fn(&OverlayState) -> bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        native::set_shown(window, shown_when(state.read(cx)));
-        let visibility = cx.observe_in(state, window, move |_, state, window, cx| native::set_shown(window, shown_when(state.read(cx))));
-        Self { view, _visibility: visibility }
+    fn new(
+        view: Entity<V>,
+        state: &Entity<OverlayState>,
+        shown_when: fn(&OverlayState) -> bool,
+        place: Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let shown = shown_when(state.read(cx));
+        native::set_shown(window, shown);
+        let visibility = cx.observe_in(state, window, move |this: &mut Self, state, window, cx| {
+            let shown = shown_when(state.read(cx));
+            native::set_shown(window, shown);
+            if shown && !this.shown {
+                let handle = window.window_handle();
+                cx.spawn(async move |_, cx| place_now(handle, place, cx)).detach_and_log_err(cx);
+            }
+            this.shown = shown;
+        });
+        Self { view, shown, _visibility: visibility }
     }
 }
 
@@ -291,13 +322,13 @@ impl QuestionView {
     }
 }
 
-/// Keeps where the question's two buttons are on the display (`bounds` are the footer's children, in window
-/// coordinates).
+/// Keeps where the question window and its two buttons are on the display (`bounds` are the footer's children, in
+/// window coordinates).
 fn record_buttons(state: &Entity<OverlayState>, bounds: &[Bounds<Pixels>], window: &Window, cx: &mut App) {
     let [allow, refuse] = bounds else { return };
-    let origin = window.bounds().origin;
-    let on_display = |b: &Bounds<Pixels>| Bounds { origin: b.origin + origin, size: b.size };
-    let buttons = QuestionButtons { allow: on_display(allow), refuse: on_display(refuse) };
+    let window = window.bounds();
+    let on_display = |b: &Bounds<Pixels>| Bounds { origin: b.origin + window.origin, size: b.size };
+    let buttons = QuestionButtons { window, allow: on_display(allow), refuse: on_display(refuse) };
     state.update(cx, |state, _| state.question_buttons = Some(buttons));
 }
 

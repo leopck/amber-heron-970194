@@ -88,6 +88,8 @@ struct FakePlatform {
     pictures: AtomicUsize,
     /// How many small ones.
     small_pictures: AtomicUsize,
+    /// Whether taking a picture makes the capture deliver a frame, as ScreenCaptureKit's stream does.
+    pictures_bring_frames: std::sync::atomic::AtomicBool,
 }
 
 /// The pixel value of the fake screen before anything changes it.
@@ -118,6 +120,7 @@ impl FakePlatform {
             screen: Mutex::new(FIRST_SCREEN),
             pictures: AtomicUsize::new(0),
             small_pictures: AtomicUsize::new(0),
+            pictures_bring_frames: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -209,6 +212,9 @@ impl CaptureStream for FakeCapture {
 
     fn small_picture(&self) -> Result<Option<Arc<dyn CapturedFrame>>> {
         self.0.small_pictures.fetch_add(1, Ordering::SeqCst);
+        if self.0.pictures_bring_frames.load(Ordering::SeqCst) {
+            self.0.change_screen_at(Some(Vec::new()));
+        }
         Ok(Some(Arc::new(FakeFrame::filled(self.0.screen(), None))))
     }
 }
@@ -2008,4 +2014,22 @@ fn nothing_is_glanced_at_without_a_viewer() {
     let after_viewer = setup.platform.small_pictures();
     thread::sleep(Duration::from_millis(500));
     assert_eq!(setup.platform.small_pictures(), after_viewer);
+}
+
+#[test]
+fn frames_that_small_pictures_bring_along_keep_the_pace_of_one_a_second() {
+    let setup = setup(Answer::Allow);
+    setup
+        .platform
+        .pictures_bring_frames
+        .store(true, Ordering::SeqCst);
+    let (sink, _) = picture_sink();
+    setup.host.start_capture(sink).unwrap();
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(
+        setup.platform.small_pictures(),
+        3,
+        "at 100 and 300 ms, then a second later"
+    );
+    assert_eq!(setup.platform.pictures(), 0);
 }

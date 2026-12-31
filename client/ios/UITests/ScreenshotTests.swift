@@ -33,7 +33,7 @@ final class ScreenshotTests: XCTestCase {
         XCTAssertTrue(projects.waitForExistence(timeout: 20), "the projects list appears after signing in")
         snapshot("1-projects")
 
-        tapRow("Demo")
+        tapRow("Demo", opens: "Welcome")
         tapRow("Welcome")
         XCTAssertTrue(element("question-card").waitForExistence(timeout: 30),
                       "the conversation with a question shows the question card")
@@ -69,7 +69,7 @@ final class ScreenshotTests: XCTestCase {
     /// simulator the numbers show the app's own work per frame, not what a real iPhone's display would show.
     func testScrollingALongConversation() throws {
         XCTAssertTrue(element("projects").waitForExistence(timeout: 20))
-        tapRow("Demo")
+        tapRow("Demo", opens: "Long conversation")
         tapRow("Long conversation")
         let chat = app.collectionViews["chat"]
         XCTAssertTrue(chat.waitForExistence(timeout: 15))
@@ -121,9 +121,13 @@ final class ScreenshotTests: XCTestCase {
 
     /// Taps the middle of a list row. XCUITest's own hit check can refuse a row while the list is still settling after
     /// a navigation; a tap on its middle is what a person does.
-    private func tapRow(_ identifier: String) {
+    /// A system alert answered by the interruption monitor swallows the tap that triggered it, so a tap whose
+    /// result (`opens`) does not appear is tried once more.
+    private func tapRow(_ identifier: String, opens next: String? = nil) {
         let row = element(identifier)
         XCTAssertTrue(row.waitForExistence(timeout: 15), "\(identifier) is listed")
+        row.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        guard let next, !element(next).waitForExistence(timeout: 5), row.exists else { return }
         row.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
     }
 
