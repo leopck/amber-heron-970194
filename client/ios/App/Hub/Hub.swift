@@ -50,8 +50,12 @@ final class Hub {
     /// Restores the saved login, if any. Called once at launch.
     func start() async {
         #if DEBUG
-        // UI tests start from the sign-in screen (UITests/ScreenshotTests.swift).
-        if UserDefaults.standard.bool(forKey: "AgentHubResetLogin") { settings.server = nil }
+        // UI tests start from the sign-in screen with nothing kept from an earlier test, such as a saved app key
+        // (UITests/ScreenshotTests.swift).
+        if UserDefaults.standard.bool(forKey: "AgentHubResetLogin") {
+            settings.server = nil
+            try? Keychain(accessGroup: settings.keychainGroup).removeAll()
+        }
         #endif
         guard let server = settings.server else { phase = .signedOut; return }
         do {

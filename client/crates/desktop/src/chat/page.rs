@@ -20,7 +20,7 @@ use gpui_component::input::{Input, InputEvent, InputState};
 
 use super::{
     composer::{Composer, ComposerEvent, ComposerStatus, MAX_FILES},
-    library::{Library, LibraryEvent},
+    library::{Library, LibraryEvent, Reach},
     model::{ConversationModel, IndexStatus},
     row::TurnState,
     source::ClientTurns,
@@ -540,6 +540,20 @@ impl ConversationPage {
     }
 }
 
+/// The notice over the chat while its requests do not get to the server.
+fn reach_notice(reach: Reach) -> Option<&'static str> {
+    match reach {
+        Reach::Reachable => None,
+        Reach::Unreachable => Some("Offline — showing what this computer has kept. Reconnecting…"),
+        Reach::CloudflareChallenge { app_key_sent: false } => {
+            Some("Cloudflare is stopping the app before it reaches your server — set the app key in Settings.")
+        }
+        Reach::CloudflareChallenge { app_key_sent: true } => Some(
+            "Cloudflare is stopping the app before it reaches your server, although the app key was sent — check the app key in Settings.",
+        ),
+    }
+}
+
 /// The server path and file name that download a file of `project`'s workspace.
 fn project_file_download(project: &str, path: &str) -> (String, String) {
     let query: String = url::form_urlencoded::Serializer::new(String::new()).append_pair("raw", "1").append_pair("path", path).finish();
@@ -654,9 +668,8 @@ impl ConversationPage {
 
     fn banners(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut banners = Vec::new();
-        if self.library.read(cx).is_offline() {
-            let text = "Offline — showing what this computer has kept. Reconnecting…".into();
-            banners.push(Self::banner("offline", text, t.warn, t.panel_2).into_any_element());
+        if let Some(text) = reach_notice(self.library.read(cx).reach()) {
+            banners.push(Self::banner("offline", text.into(), t.warn, t.panel_2).into_any_element());
         }
         if let Some((turn, TurnState::Interrupted)) = self.model.read(cx).last_turn(cx) {
             let text = "Interrupted — the server restarted before this answer finished.".into();

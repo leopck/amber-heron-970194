@@ -88,6 +88,8 @@ struct SignInView: View {
                 password = ""
                 appKey = ""
                 problem = nil
+            } catch CoreError.CloudflareChallenge {
+                problem = nil // the app key section says what to do
             } catch {
                 problem = error.userMessage
             }

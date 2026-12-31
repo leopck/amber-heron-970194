@@ -6,12 +6,14 @@
 // The binary must be a debug build with `--features window-pictures`. The server is either the AgentHub server of
 // the checkout at AGENTHUB_REPO (E2E_SERVER=repository, the default: temporary data, the agent of ./runner.mjs, seeded
 // with a conversation that has tool calls, a long tool output, a picture and generated files) or client/ci/standin
-// (E2E_SERVER=standin: its own fixed data, for machines without the repository). Then the app's tour
+// (E2E_SERVER=standin: its own fixed data, for machines without the repository; E2E_SERVER=standin-app-key: the same
+// behind Cloudflare's browser check, which only lets requests with a fresh app key through). Then the app's tour
 // (src/app/tour.rs) runs once per theme in E2E_THEMES (light,dark): the app signs in through `--sign-in`, lists,
 // opens, sends, streams, stops, attaches, answers a question, searches, and goes offline and back when this script
 // stops and restarts the server at the tour's request (repository server only). Pictures are rendered offscreen by
 // the app, or with E2E_ON_SCREEN=1 (Windows CI) taken as screenshots of the real window when the tour asks.
 import { spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -24,13 +26,16 @@ const kind = process.env.E2E_SERVER || 'repository';
 const onScreen = process.env.E2E_ON_SCREEN === '1';
 const repo = process.env.AGENTHUB_REPO;
 const [binary, picturesDir] = process.argv.slice(2);
-if (!binary || !picturesDir || !['repository', 'standin'].includes(kind) || (kind === 'repository' && !repo)) {
-  console.error('usage: [E2E_SERVER=repository|standin] [E2E_ON_SCREEN=1] AGENTHUB_REPO=<checkout> node run.mjs <agenthub binary> <pictures dir>');
+if (!binary || !picturesDir || !['repository', 'standin', 'standin-app-key'].includes(kind) || (kind === 'repository' && !repo)) {
+  console.error('usage: [E2E_SERVER=repository|standin|standin-app-key] [E2E_ON_SCREEN=1] AGENTHUB_REPO=<checkout> node run.mjs <agenthub binary> <pictures dir>');
   process.exit(2);
 }
 const ADMIN = { username: 'admin', temp: 'temp-pass-1', password: 'e2e-admin-password' };
 const STANDIN = { username: 'person', password: 'standin-password' };
 const login = kind === 'repository' ? { username: ADMIN.username, password: ADMIN.password } : STANDIN;
+// The stand-in's app key, for the requests this script makes and for the app; none outside 'standin-app-key'.
+const appKey = kind === 'standin-app-key' ? crypto.randomBytes(24).toString('base64url') : '';
+const appKeyHeaders = appKey ? { 'x-agenthub-app-key': appKey } : {};
 
 const freePort = () => new Promise((resolve, reject) => {
   const s = net.createServer();
@@ -57,8 +62,8 @@ let server = null;
 let serverLog = '';
 
 function spawnServer() {
-  if (kind === 'standin') {
-    const env = { ...process.env, STANDIN_PORT: String(port), STANDIN_HOST: '127.0.0.1' };
+  if (kind !== 'repository') {
+    const env = { ...process.env, STANDIN_PORT: String(port), STANDIN_HOST: '127.0.0.1', STANDIN_APP_KEY: appKey };
     return spawn(process.execPath, [path.join(here, '../../../ci/standin/server.mjs')], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   }
   const env = {
@@ -83,7 +88,7 @@ async function startServer() {
   server.stderr.on('data', (d) => { serverLog += d; });
   for (let i = 0; i < 400; i++) {
     if (server.exitCode != null) break;
-    try { if ((await fetch(url + '/api/health')).ok) return; } catch {}
+    try { if ((await fetch(url + '/api/health', { headers: appKeyHeaders })).ok) return; } catch {}
     await new Promise((r) => setTimeout(r, 50));
   }
   throw new Error(`the server did not start (exit ${server.exitCode}, signal ${server.signalCode}):\n${serverLog.slice(-3000)}`);
@@ -164,7 +169,7 @@ function tourArgs(theme) {
 function tour(theme) {
   return new Promise((resolve, reject) => {
     const app = spawn(binary, tourArgs(theme), {
-      env: { ...process.env, AGENTHUB_PASSWORD: login.password, RUST_LOG: process.env.RUST_LOG || 'warn' },
+      env: { ...process.env, AGENTHUB_PASSWORD: login.password, AGENTHUB_APP_KEY: appKey, RUST_LOG: process.env.RUST_LOG || 'warn' },
       stdio: ['ignore', 'pipe', 'inherit'],
     });
     let sampler = null;
