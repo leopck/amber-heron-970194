@@ -99,22 +99,17 @@ fun AccessLoginScreen(core: CoreApi, url: String) {
     }
 }
 
-/** Removes every cookie of the app's web views (the login among them). */
-fun clearWebLogin() {
-    CookieManager.getInstance().removeAllCookies(null)
-    CookieManager.getInstance().flush()
-}
-
 @SuppressLint("SetJavaScriptEnabled") // The House is the person's own server's web app.
 @Composable
 private fun ServerWebView(core: CoreApi, url: String, modifier: Modifier, onPageCookies: ((String) -> Unit)?) {
     val app = androidx.compose.ui.platform.LocalContext.current.app
     val server = app.settings.server
     // The login lives in the Keystore through the core; the web view's copy of it goes when the view does.
-    DisposableEffect(Unit) { onDispose { clearWebLogin() } }
+    DisposableEffect(Unit) { onDispose { WebLogin.clear(app.settings) } }
     AndroidView(
         modifier = modifier.fillMaxSize(),
         factory = { context ->
+            WebLogin.opening(app.settings)
             val cookies = CookieManager.getInstance()
             for (cookie in core.webCookies()) {
                 val origin = (if (cookie.secure) "https://" else "http://") + cookie.domain.trimStart('.')

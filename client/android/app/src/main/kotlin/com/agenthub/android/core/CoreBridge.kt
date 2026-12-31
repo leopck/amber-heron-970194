@@ -116,6 +116,8 @@ class CoreBridge private constructor(
         call { client.image(url, maxPx.toUInt()).let { DecodedImage(it.width.toInt(), it.height.toInt(), it.rgba) } }
     override suspend fun notifications(all: Boolean): List<Notification> = call { client.notifications(all).items.map { it.toKit() } }
     override suspend fun markRead(notificationId: String) = call { client.readNotification(notificationId) }
+    override fun refreshNotifications() = sync { client.refreshNotifications() }
+    override fun setPowerSaving(saving: Boolean) = sync { client.setPowerSaving(saving) }
     override suspend fun search(query: String): List<SearchHit> = call {
         client.search(query).map { SearchHit(it.conversationId, it.title, it.projectId, it.projectName, it.color, it.updatedAt) }
     }
@@ -336,6 +338,7 @@ private fun HubConnectionState.toKit(): ConnectionState = when (this) {
     is HubConnectionState.NeedsAccessLogin -> ConnectionState.NeedsAccessLogin(url)
     HubConnectionState.Replaced -> ConnectionState.Replaced
     is HubConnectionState.Refused -> ConnectionState.Refused(reason)
+    is HubConnectionState.Unavailable -> ConnectionState.Unavailable(reason)
     HubConnectionState.Disabled -> ConnectionState.Disabled
 }
 

@@ -3,28 +3,37 @@
 //! A new picture is cut into changed tiles on a background thread while the drawing thread keeps drawing; only those
 //! tiles are uploaded at the next frame, which also tells the device the picture is shown. Pictures that arrive while
 //! tiles are being made are taken together afterwards, so the newest picture wins and none queues up.
+//!
+//! While the keyboard is given to the device, shortcuts and other keys go to it as key presses before the app's own
+//! shortcuts see them; typed text reaches the window's input handler instead, after any input method, dead key or
+//! the system's character pickers composed it, and is sent once when it is committed.
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use agenthub_core::{InputEvent, MouseButton, Platform, ScreenSize};
 use gpui::{
-    AnyWindowHandle, App, AppContext, Bounds, Context, Corners, Entity, FocusHandle, Focusable, InputPreference, InteractiveElement,
-    IntoElement, KeyDownEvent, KeyUpEvent, KeystrokeEvent, ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, ScrollEvent, SharedString, Styled, Subscription, Window, canvas, div,
-    px,
+    AnyWindowHandle, App, AppContext, Bounds, Context, Corners, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
+    InputPreference, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, KeystrokeEvent, ModifiersChangedEvent, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent, SharedString, Styled, Subscription, UTF16Selection,
+    Window, anchored, canvas, deferred, div, px, size as bounds_size,
 };
 
+use super::composition::Composition;
 use super::fit::{Placement, Scale, place};
-use super::keyboard::Keyboard;
+use super::keyboard::{KeyPress, Keyboard};
 use super::pictures::{TilePictures, TileUpdate};
 use super::pointer;
 use super::source::ScreenSource;
+use super::stages::{PictureStages, Received, StageLog, TilesMade};
 use crate::devices::widgets::{ButtonKind, button, dot, muted};
 use crate::theme::{size, theme};
 
 pub const TOOLBAR_HEIGHT: Pixels = px(44.);
+/// The box showing composed text, whose bottom edge the input method's candidate window sits under.
+const COMPOSING_HEIGHT: Pixels = px(26.);
 
 /// What the window shows.
 pub enum Session {
@@ -34,15 +43,18 @@ pub enum Session {
     Closed(SharedString),
 }
 
-/// Times from a picture's arrival to the end of the frame that showed it, for the benchmark.
-pub type LatencyLog = Rc<RefCell<Vec<Duration>>>;
-
 /// What painting shares with event handling: where the screen was drawn, and the picture waiting to be acknowledged.
 #[derive(Default)]
 struct PaintState {
     placement: Option<Placement>,
-    /// New tiles are in place and not yet painted; the oldest picture among them arrived then.
-    unshown_since: Option<Instant>,
+    /// New tiles are in place and not yet painted: the way of the oldest picture among them so far.
+    unshown: Option<Unshown>,
+}
+
+#[derive(Clone, Copy)]
+struct Unshown {
+    tiles: TilesMade,
+    applied: Instant,
 }
 
 pub struct RemoteScreenView {
@@ -51,18 +63,20 @@ pub struct RemoteScreenView {
     pictures: TilePictures,
     /// A background thread is making tiles.
     building: bool,
-    /// Pictures arrived since the build under way took its changes.
-    more_arrived: bool,
-    /// The oldest picture not yet in the tiles.
-    waiting_since: Option<Instant>,
+    /// The oldest picture not yet taken into tiles.
+    waiting: Option<Received>,
     scale: Scale,
     keyboard: Keyboard,
     keyboard_captured: bool,
+    composition: Composition,
+    /// Where the person last clicked the screen, in window coordinates: most likely the field being typed in, so
+    /// composed text and the input method's candidates show there.
+    caret: Option<Point<Pixels>>,
     held_buttons: Vec<MouseButton>,
     pointer: Option<Point<Pixels>>,
     focus: FocusHandle,
     paint: Rc<RefCell<PaintState>>,
-    latency: Option<LatencyLog>,
+    stages: Option<StageLog>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -84,23 +98,24 @@ impl RemoteScreenView {
             session: Session::Opening,
             pictures: TilePictures::black(ScreenSize { width: 1, height: 1 }),
             building: false,
-            more_arrived: false,
-            waiting_since: None,
+            waiting: None,
             scale: Scale::Fit,
             keyboard: Keyboard::new(this_platform(), target),
             keyboard_captured: false,
+            composition: Composition::default(),
+            caret: None,
             held_buttons: Vec::new(),
             pointer: None,
             focus,
             paint: Rc::default(),
-            latency: None,
+            stages: None,
             _subscriptions: subscriptions,
         }
     }
 
-    /// Records the time from each picture's arrival to the frame that showed it.
-    pub fn log_latency(&mut self, log: LatencyLog) {
-        self.latency = Some(log);
+    /// Records, for each drawing that shows new pictures, when the oldest of them passed each stage.
+    pub fn log_stages(&mut self, log: StageLog) {
+        self.stages = Some(log);
     }
 
     pub fn opened(&mut self, source: Arc<dyn ScreenSource>, cx: &mut Context<Self>) {
@@ -118,6 +133,7 @@ impl RemoteScreenView {
     pub fn closed(&mut self, reason: SharedString, cx: &mut Context<Self>) {
         self.keyboard_captured = false;
         self.keyboard.release_all();
+        self.composition.caret_moved();
         self.held_buttons.clear();
         self.session = Session::Closed(reason);
         cx.notify();
@@ -130,48 +146,44 @@ impl RemoteScreenView {
         }
     }
 
-    /// A new picture (or a new screen size) is ready in the source.
+    /// A new picture (or a new screen size), which arrived `at`, is ready in the source.
     pub fn picture_arrived(&mut self, at: Instant, cx: &mut Context<Self>) {
-        self.waiting_since.get_or_insert(at);
-        if self.building {
-            self.more_arrived = true;
-        } else {
+        self.waiting.get_or_insert(Received { arrived: at, delivered: Instant::now() });
+        if !self.building {
             self.build_tiles(cx);
         }
     }
 
+    /// Takes every waiting picture into new tiles on a background thread.
     fn build_tiles(&mut self, cx: &mut Context<Self>) {
-        let Some(source) = self.source().cloned() else { return };
+        let (Some(source), Some(received)) = (self.source().cloned(), self.waiting.take()) else { return };
         self.building = true;
-        self.more_arrived = false;
-        let since = self.waiting_since.take();
         let pictures = self.pictures.clone();
         let made = cx.background_spawn(async move {
+            let started = Instant::now();
             let patches = source.take_changes();
-            pictures.updated(source.size(), &patches)
+            let update = pictures.updated(source.size(), &patches);
+            (update, TilesMade { received, started, made: Instant::now() })
         });
         cx.spawn(async move |this, cx| {
-            let update = made.await;
-            this.update(cx, |this, cx| this.tiles_made(update, since, cx)).ok();
+            let (update, tiles) = made.await;
+            this.update(cx, |this, cx| this.tiles_made(update, tiles, cx)).ok();
         })
         .detach();
     }
 
-    fn tiles_made(&mut self, update: TileUpdate, since: Option<Instant>, cx: &mut Context<Self>) {
+    fn tiles_made(&mut self, update: TileUpdate, tiles: TilesMade, cx: &mut Context<Self>) {
         self.building = false;
         if !update.is_empty() {
             for old in self.pictures.apply(update) {
                 cx.drop_image(old, None);
             }
-            let mut paint = self.paint.borrow_mut();
-            paint.unshown_since = paint.unshown_since.or(since);
+            self.paint.borrow_mut().unshown.get_or_insert(Unshown { tiles, applied: Instant::now() });
             cx.notify();
         } else if let Some(source) = self.source() {
             source.presented();
         }
-        if self.more_arrived {
-            self.build_tiles(cx);
-        }
+        self.build_tiles(cx);
     }
 
     fn send(&self, events: Vec<InputEvent>) {
@@ -204,6 +216,8 @@ impl RemoteScreenView {
             return;
         }
         self.capture_keyboard(window, cx);
+        self.caret = Some(event.position);
+        self.composition.caret_moved();
         let mut events = self.keyboard.before_click(&event.modifiers);
         events.push(InputEvent::Down { x, y, button });
         if !self.held_buttons.contains(&button) {
@@ -240,7 +254,8 @@ impl RemoteScreenView {
         }
     }
 
-    /// Handles a key press before the app's own shortcuts see it. Returns whether it went to the device.
+    /// Handles a key press before the app's own shortcuts see it. Returns whether it went to the device; a key that
+    /// types text does not, so the system hands its text to the input handler.
     fn intercepted(&mut self, event: &KeystrokeEvent) -> bool {
         if !self.keyboard_captured || event.keystroke.is_modifier_key() {
             return false;
@@ -250,9 +265,23 @@ impl RemoteScreenView {
             is_held: false,
             prefer_character_input: event.input_preference == InputPreference::CharacterInput,
         };
-        let events = self.keyboard.key_down(&down);
+        let KeyPress::Keys(events) = self.keyboard.key_down(&down) else { return false };
+        if !events.is_empty() {
+            self.composition.caret_moved();
+        }
         self.send(events);
         true
+    }
+
+    /// Text input reaches the device only while the person gave it the keyboard.
+    fn takes_text(&self) -> bool {
+        self.keyboard_captured && self.can_control()
+    }
+
+    /// Where composed text shows, and the input method's candidates under it.
+    fn composing_bounds(&self, screen: Bounds<Pixels>) -> Bounds<Pixels> {
+        let origin = self.caret.unwrap_or(screen.origin);
+        Bounds { origin, size: bounds_size(px(1.), COMPOSING_HEIGHT) }
     }
 
     fn key_up(&mut self, event: &KeyUpEvent) {
@@ -287,6 +316,7 @@ impl RemoteScreenView {
         let at = self.pointer.and_then(|p| self.remote_point_clamped(p)).unwrap_or((0, 0));
         events.extend(self.held_buttons.drain(..).map(|button| InputEvent::Up { x: at.0, y: at.1, button }));
         self.send(events);
+        self.composition.caret_moved();
         if self.keyboard_captured {
             self.keyboard_captured = false;
             cx.notify();
@@ -380,6 +410,27 @@ impl RemoteScreenView {
         )
     }
 
+    /// The text an input method is composing, at the caret; the device gets it once it is committed.
+    fn composing(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let marked = self.composition.marked()?.to_owned();
+        let at = self.caret?;
+        let t = theme(cx);
+        let text = div()
+            .h(COMPOSING_HEIGHT)
+            .px(px(6.))
+            .flex()
+            .items_center()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(t.accent)
+            .bg(t.panel_2)
+            .text_color(t.text)
+            .text_size(px(size::BODY))
+            .underline()
+            .child(marked);
+        Some(deferred(anchored().position(at).child(text)))
+    }
+
     fn screen(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tiles = self.pictures.tiles().to_vec();
         let layout = self.pictures.layout();
@@ -387,16 +438,21 @@ impl RemoteScreenView {
         let (scale, pointer) = (self.scale, self.pointer);
         let paint = self.paint.clone();
         let source = self.source().cloned();
-        let latency = self.latency.clone();
+        let stages = self.stages.clone();
         let shown = matches!(self.session, Session::Open(_) | Session::Closed(_));
         let prepaint_state = self.paint.clone();
+        let text_input = self.takes_text().then(|| (self.focus.clone(), cx.entity()));
         let screen_canvas = canvas(
             move |bounds: Bounds<Pixels>, window, _| {
                 let placement = place(size, bounds, scale, window.scale_factor(), pointer);
                 prepaint_state.borrow_mut().placement = Some(placement);
                 placement
             },
-            move |_, placement, window, _| {
+            move |bounds, placement, window, cx| {
+                if let Some((focus, view)) = text_input {
+                    window.handle_input(&focus, ElementInputHandler::new(bounds, view), cx);
+                }
+                let painting = Instant::now();
                 if shown {
                     for (index, tile) in tiles.into_iter().enumerate() {
                         let r = layout.rect(index);
@@ -406,12 +462,13 @@ impl RemoteScreenView {
                         }
                     }
                 }
-                let Some(since) = paint.borrow_mut().unshown_since.take() else { return };
+                let Some(unshown) = paint.borrow_mut().unshown.take() else { return };
                 if let Some(source) = &source {
                     source.presented();
                 }
-                if let Some(latency) = &latency {
-                    latency.borrow_mut().push(since.elapsed());
+                if let Some(stages) = &stages {
+                    let painted = Instant::now();
+                    stages.borrow_mut().push(PictureStages { tiles: unshown.tiles, applied: unshown.applied, painting, painted });
                 }
             },
         )
@@ -428,6 +485,65 @@ impl RemoteScreenView {
             .on_scroll(cx.listener(|this, e: &ScrollEvent, _, _| this.wheel(e)))
             .child(screen_canvas)
             .children(self.message(cx))
+            .children(self.composing(cx))
+    }
+}
+
+/// The system's text input: keys that type, input methods, dead keys and the character pickers. Everything committed
+/// goes to the device as text; composed text stays here until then.
+impl EntityInputHandler for RemoteScreenView {
+    fn text_for_range(&mut self, range: Range<usize>, adjusted: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
+        self.composition.text_for_range(range, adjusted)
+    }
+
+    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
+        let caret = self.composition.caret();
+        Some(UTF16Selection { range: caret..caret, reversed: false })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.composition.marked_range()
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let events = self.composition.unmark();
+        self.send(events);
+        cx.notify();
+    }
+
+    fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.takes_text() {
+            return;
+        }
+        let events = self.composition.commit(range, text);
+        self.send(events);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.takes_text() {
+            self.composition.mark(text);
+            cx.notify();
+        }
+    }
+
+    fn bounds_for_range(&mut self, _: Range<usize>, element_bounds: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        Some(self.composing_bounds(element_bounds))
+    }
+
+    fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        None
+    }
+
+    fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
+        self.takes_text()
     }
 }
 
@@ -470,5 +586,120 @@ impl Render for RemoteScreenView {
             .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, _, cx| this.modifiers_changed(e, cx)))
             .child(self.toolbar(cx))
             .child(self.screen(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use agenthub_core::screen::ScreenPatch;
+    use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
+
+    use super::*;
+    use crate::theme::{Mode, Theme};
+
+    /// A controlled screen that records the input sent to it.
+    #[derive(Default)]
+    struct RecordingScreen {
+        sent: Mutex<Vec<InputEvent>>,
+    }
+
+    impl RecordingScreen {
+        /// What reached the device since the last call, without pointer events.
+        fn typed(&self) -> Vec<InputEvent> {
+            let sent = std::mem::take(&mut *self.sent.lock().unwrap());
+            sent.into_iter().filter(|event| matches!(event, InputEvent::Key { .. } | InputEvent::Text { .. })).collect()
+        }
+    }
+
+    impl ScreenSource for RecordingScreen {
+        fn size(&self) -> ScreenSize {
+            ScreenSize { width: 800, height: 600 }
+        }
+
+        fn control(&self) -> bool {
+            true
+        }
+
+        fn take_changes(&self) -> Vec<ScreenPatch> {
+            Vec::new()
+        }
+
+        fn presented(&self) {}
+
+        fn input(&self, events: &[InputEvent]) -> agenthub_core::Result<()> {
+            self.sent.lock().unwrap().extend_from_slice(events);
+            Ok(())
+        }
+
+        fn close(&self) {}
+    }
+
+    fn text(text: &str) -> InputEvent {
+        InputEvent::Text { text: text.into() }
+    }
+
+    /// A remote screen window whose keyboard the person gave to the device by clicking the middle of the screen.
+    fn controlled(cx: &mut TestAppContext) -> (Entity<RemoteScreenView>, Arc<RecordingScreen>, Point<Pixels>, &mut VisualTestContext) {
+        cx.update(|cx| cx.set_global(Theme::new(Mode::Dark)));
+        let screen = Arc::new(RecordingScreen::default());
+        let source: Arc<dyn ScreenSource> = screen.clone();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let mut view = RemoteScreenView::new("Other".into(), this_platform(), window, cx);
+            view.opened(source, cx);
+            view
+        });
+        let window = cx.update(|window, _| window.bounds().size);
+        let middle = point(window.width / 2., window.height / 2.);
+        cx.simulate_click(middle, Modifiers::default());
+        screen.typed();
+        (view, screen, middle, cx)
+    }
+
+    #[gpui::test]
+    fn typed_characters_reach_the_device_once_as_text(cx: &mut TestAppContext) {
+        let (_, screen, _, cx) = controlled(cx);
+        cx.simulate_input("hé");
+        assert_eq!(screen.typed(), vec![text("h"), text("é")]);
+    }
+
+    #[gpui::test]
+    fn a_shortcut_goes_as_key_presses_and_types_nothing(cx: &mut TestAppContext) {
+        let (_, screen, _, cx) = controlled(cx);
+        cx.simulate_keystrokes("ctrl-c");
+        let control = InputEvent::Key { code: "ControlLeft".into(), down: true };
+        assert_eq!(screen.typed(), vec![control, InputEvent::Key { code: "KeyC".into(), down: true }]);
+    }
+
+    #[gpui::test]
+    fn composed_text_is_sent_once_when_it_is_committed(cx: &mut TestAppContext) {
+        let (view, screen, _, cx) = controlled(cx);
+        view.update_in(cx, |view, window, cx| {
+            view.replace_and_mark_text_in_range(None, "n", None, window, cx);
+            view.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+        });
+        assert_eq!(screen.typed(), Vec::new(), "nothing reaches the device while composing");
+        assert_eq!(view.read_with(cx, |view, _| view.composition.marked().map(str::to_owned)), Some("ni".into()));
+        view.update_in(cx, |view, window, cx| view.replace_text_in_range(None, "你", window, cx));
+        assert_eq!(screen.typed(), vec![text("你")]);
+    }
+
+    #[gpui::test]
+    fn the_candidate_window_sits_where_the_person_clicked(cx: &mut TestAppContext) {
+        let (view, _, middle, cx) = controlled(cx);
+        let elsewhere = Bounds { origin: point(px(3.), px(4.)), size: bounds_size(px(10.), px(10.)) };
+        let bounds = view.update_in(cx, |view, window, cx| view.bounds_for_range(0..0, elsewhere, window, cx)).unwrap();
+        assert_eq!(bounds.origin, middle);
+        assert_eq!(bounds.size.height, COMPOSING_HEIGHT);
+    }
+
+    #[gpui::test]
+    fn text_after_the_keyboard_was_given_back_stays_here(cx: &mut TestAppContext) {
+        let (view, screen, _, cx) = controlled(cx);
+        view.update(cx, |view, cx| view.give_keyboard_back(cx));
+        screen.typed();
+        view.update_in(cx, |view, window, cx| view.replace_text_in_range(None, "a", window, cx));
+        assert_eq!(screen.typed(), Vec::new());
     }
 }

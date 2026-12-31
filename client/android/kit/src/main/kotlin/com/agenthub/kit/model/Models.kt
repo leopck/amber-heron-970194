@@ -168,6 +168,8 @@ sealed interface ConnectionState {
     data object Replaced : ConnectionState
     /** The server refused this device; not retried. */
     data class Refused(val reason: String) : ConnectionState
+    /** The server works but offers no device link (an older server): chat works, devices and live notifications do not. */
+    data class Unavailable(val reason: String) : ConnectionState
     /** The device connection is turned off, or nobody is signed in. */
     data object Disabled : ConnectionState
 }

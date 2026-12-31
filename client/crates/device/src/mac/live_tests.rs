@@ -565,7 +565,10 @@ fn pointer_moves_reach_frames_with_rectangles_around_the_pointer() {
             .inject(&OsInput::Move(at))
             .expect("the pointer moves");
         // Other things change too (the menu bar clock), so any frame around the pointer counts.
-        if recorder.wait_for(before, |a| changed_around(a, pointer).is_some()).is_none() {
+        if recorder
+            .wait_for(before, |a| changed_around(a, pointer).is_some())
+            .is_none()
+        {
             problems.push(format!(
                 "step {step}: no frame's changed rectangles reached the pointer at {pointer:?}; frames since: {:?}",
                 recorder.dirty_since(before)
@@ -827,7 +830,8 @@ fn excluded_windows_stay_out_of_the_capture() {
 fn the_capture_ends_after_the_idle_time_following_a_call() {
     require_disposable_mac();
     let mut window = TestWindow::open();
-    let platform: Arc<dyn Platform> = Arc::new(MacPlatform::new(Box::new(Vec::new)));
+    let platform: Arc<dyn Platform> =
+        Arc::new(MacPlatform::new(Box::new(Vec::new), Box::new(Vec::new)));
     let feed = ScreenFeed::with(platform, Duration::from_secs(1), Arc::new(SystemClock));
     let interrupt = Interrupt::new(CancelToken::new());
     {
@@ -1058,6 +1062,48 @@ fn time_from_injected_click_to_changed_frame() {
         describe_counts(capture.counts())
     ));
     assert!(misses.is_empty(), "{misses:#?}");
+}
+
+#[test]
+#[ignore = "needs a disposable Mac desktop; see the module documentation"]
+fn a_panel_can_have_the_keyboard_while_another_app_is_in_front() {
+    require_disposable_mac();
+    let mut window = TestWindow::open();
+    let window_pid = i32::try_from(window.child.id()).expect("a process id");
+    let finder = Command::new("osascript")
+        .args(["-e", "tell application \"Finder\" to activate"])
+        .status();
+    assert!(
+        finder.is_ok_and(|status| status.success()),
+        "Finder comes to the front"
+    );
+    thread::sleep(Duration::from_secs(1));
+    window.command("panel");
+    let panel = window.next("panel");
+    let frontmost = objc2_app_kit::NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .map(|app| app.processIdentifier());
+    report(format!(
+        "non-activating panel: {panel}; frontmost app's process {frontmost:?}, the panel's {window_pid}"
+    ));
+    assert_ne!(
+        frontmost,
+        Some(window_pid),
+        "the panel's app is not the frontmost one"
+    );
+    assert_eq!(panel["panelKey"], true, "the panel has the keyboard");
+    assert_eq!(
+        panel["hasKeyWindow"], true,
+        "inside its app, NSApp.keyWindow shows it"
+    );
+    Injector::default()
+        .inject(&OsInput::Text("hi".into()))
+        .expect("the text is posted");
+    let typed = window.next("paneltext");
+    report(format!(
+        "text injected while another app was frontmost reached the panel: {typed}"
+    ));
+    assert_eq!(typed["value"], "hi");
 }
 
 // ---------------------------------------------------------------- watching the person

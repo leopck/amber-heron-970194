@@ -22,6 +22,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
+  INNO_SETUP_VERSION: 6.7.1
 
 jobs:
   windows-clippy:
@@ -78,8 +79,12 @@ jobs:
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           $dist = New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\dist"
           Compress-Archive -Path target\release\agenthub.exe -DestinationPath "$dist\AgentHub-$version-windows-x64.zip"
+          # A fixed Inno Setup, whatever the runner image brings; Chocolatey checks the download's checksum.
+          choco install innosetup --version $env:INNO_SETUP_VERSION --force --no-progress -y | Out-Null
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y | Out-Null }
+          $installed = (Get-Item $iscc).VersionInfo.ProductVersion
+          if (-not $installed.StartsWith($env:INNO_SETUP_VERSION)) { throw "Inno Setup $installed is installed, not $env:INNO_SETUP_VERSION" }
           & $iscc /Qp "/DAppVersion=$version" "/DSourceExe=$PWD\target\release\agenthub.exe" "/DOutputDir=$dist" packaging\windows\agenthub.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Get-ChildItem $dist | Format-Table Name, Length
@@ -101,6 +106,10 @@ jobs:
             throw "no compiled shaders of gpui_renderer_d3d11 under target\release\build"
           }
           $compiled | Copy-Item -Destination $shaders
+          # In the format of client/packaging/windows/gpui-d3d11-shaders.sha256, which xwin.sh checks the files against.
+          $sums = Get-ChildItem $shaders -Filter *.cso | Sort-Object Name | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" }
+          $sums
+          "### gpui Direct3D shaders (sha256)", '```', $sums, '```' | ForEach-Object { $_ >> $env:GITHUB_STEP_SUMMARY }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         continue-on-error: true
         with: { name: gpui-d3d11-shaders, path: '${{ runner.temp }}/shaders', retention-days: 3, if-no-files-found: error }
@@ -137,6 +146,12 @@ jobs:
         timeout-minutes: 12
         env: { AGENTHUB_DEVICE_LIVE_TESTS: disposable-runner }
         run: cargo test -p agenthub-device --lib windows::live_tests -- --ignored --test-threads=1 --nocapture
+      # After the device tests, so the two never share the pointer. `--overlay-live-test` exists in debug builds only.
+      - name: Overlay windows on the real desktop (click-through, on top, keyboard, capture, assistant bar)
+        if: always()
+        timeout-minutes: 20
+        env: { AGENTHUB_DEVICE_LIVE_TESTS: disposable-runner }
+        run: cargo run -p agenthub -- --overlay-live-test
       - name: Screenshot
         if: always()
         run: |
@@ -176,37 +191,20 @@ jobs:
           $run = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
           if ($run -and $run.PSObject.Properties.Name -contains 'AgentHub') { throw 'the installer turned on start at sign-in' }
           "AGENTHUB_EXE=$exe" >> $env:GITHUB_ENV
-      - name: Run the installed app (scroll benchmark on WARP) and take a screenshot
+      # The second run lets every loaded row be shaped at once: the "before" figure for the bounded shaping.
+      - name: Run the installed app (scroll benchmark on WARP), with a screenshot and whole-process memory
         run: |
           $pictures = "$env:RUNNER_TEMP\pictures"
-          $app = Start-Process -FilePath $env:AGENTHUB_EXE -ArgumentList '--bench-scroll' -PassThru -NoNewWindow `
-            -RedirectStandardOutput "$pictures\bench-scroll.txt" -RedirectStandardError "$pictures\bench-scroll-errors.txt"
-          $null = $app.Handle # keeps the handle open, so ExitCode can be read after the process ended
-          # The whole process as Windows counts it, sampled from outside: private bytes (committed memory only this
-          # process uses) and working set (what is in RAM now), highest values seen.
-          $privateMax = 0; $workingSetMax = 0; $deadline = (Get-Date).AddMinutes(15); $screenshotAt = (Get-Date).AddSeconds(8)
-          while (-not $app.HasExited -and (Get-Date) -lt $deadline) {
-            $app.Refresh()
-            $privateMax = [Math]::Max($privateMax, $app.PrivateMemorySize64)
-            $workingSetMax = [Math]::Max($workingSetMax, $app.WorkingSet64)
-            if ($screenshotAt -and (Get-Date) -ge $screenshotAt) {
-              Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-              $screen = [System.Windows.Forms.SystemInformation]::VirtualScreen
-              $bitmap = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
-              [System.Drawing.Graphics]::FromImage($bitmap).CopyFromScreen($screen.Left, $screen.Top, 0, 0, $bitmap.Size)
-              $bitmap.Save("$pictures\app-running.png")
-              $screenshotAt = $null
-            }
-            Start-Sleep -Milliseconds 250
-          }
-          if (-not $app.HasExited) { $app.Kill(); throw 'the scroll benchmark did not finish in 15 minutes' }
-          "### Scroll benchmark on this runner (1920x1080, WARP, no GPU: a pessimistic bound)" >> $env:GITHUB_STEP_SUMMARY
-          "Whole process, highest seen: private bytes $([Math]::Round($privateMax / 1MB)) MiB, working set $([Math]::Round($workingSetMax / 1MB)) MiB" >> $env:GITHUB_STEP_SUMMARY
-          '```' >> $env:GITHUB_STEP_SUMMARY
-          Get-Content "$pictures\bench-scroll.txt" >> $env:GITHUB_STEP_SUMMARY
-          '```' >> $env:GITHUB_STEP_SUMMARY
-          Get-Content "$pictures\bench-scroll-errors.txt"
-          if ($app.ExitCode) { throw "agenthub --bench-scroll exited with $($app.ExitCode)" }
+          ./packaging/windows/bench-scroll.ps1 -Exe $env:AGENTHUB_EXE -Label bounded -Out $pictures -Screenshot
+          ./packaging/windows/bench-scroll.ps1 -Exe $env:AGENTHUB_EXE -Label unbounded-shaping -Out $pictures -Extra '--unbounded-shaping'
+      - name: Remote screen benchmark (installed app; hidden window, WARP)
+        timeout-minutes: 5
+        run: |
+          $out = "$env:RUNNER_TEMP\pictures\bench-remote-screen.txt"
+          $app = Start-Process -FilePath $env:AGENTHUB_EXE -ArgumentList '--bench-remote-screen' -PassThru -NoNewWindow -Wait -RedirectStandardOutput $out -RedirectStandardError "$out.errors.txt"
+          "### Remote screen benchmark (1920x1080, WARP)", '```', (Get-Content $out), '```' | ForEach-Object { $_ >> $env:GITHUB_STEP_SUMMARY }
+          Get-Content $out; Get-Content "$out.errors.txt"
+          if ($app.ExitCode) { throw "agenthub --bench-remote-screen exited with $($app.ExitCode)" }
       - name: Uninstall and check that nothing is left
         run: |
           # The uninstaller hands over to a copy of itself and returns at once, so wait for the files to go.
@@ -276,6 +274,25 @@ jobs:
           tar -C target/release -czf "$RUNNER_TEMP/dist/AgentHub-$version-macos-arm64.tar.gz" agenthub
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: agenthub-macos, path: '${{ runner.temp }}/dist', retention-days: 3, if-no-files-found: error }
+      # Hosted Macs draw on a virtual display without a real GPU, so these are pessimistic figures too. The second run
+      # lets every loaded row be shaped at once: the "before" figure for the bounded shaping.
+      - name: Scroll benchmark (release build), bounded and unbounded shaping
+        timeout-minutes: 30
+        run: |
+          for variant in bounded unbounded-shaping; do
+            extra=(); [ "$variant" = unbounded-shaping ] && extra=(--unbounded-shaping)
+            out="$RUNNER_TEMP/bench-scroll-$variant.txt"
+            target/release/agenthub --bench-scroll "${extra[@]}" > "$out"
+            { echo "### Scroll benchmark on macOS, $variant"; echo '```'; cat "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            cat "$out"
+          done
+      - name: Remote screen benchmark (release build, hidden window)
+        timeout-minutes: 5
+        run: |
+          out="$RUNNER_TEMP/bench-remote-screen.txt"
+          target/release/agenthub --bench-remote-screen > "$out"
+          { echo '### Remote screen benchmark on macOS'; echo '```'; cat "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          cat "$out"
 
   macos-desktop:
     name: Mac desktop (ScreenCaptureKit, CGEvent, event tap, Accessibility)
@@ -309,6 +326,12 @@ jobs:
       - name: Device tests on the real desktop (ScreenCaptureKit, CGEvent, event tap, Accessibility)
         env: { AGENTHUB_DEVICE_LIVE_TESTS: disposable-runner }
         run: cargo test -p agenthub-device --lib mac::live_tests -- --ignored --test-threads=1 --nocapture
+      # After the device tests, so the two never share the pointer. `--overlay-live-test` exists in debug builds only.
+      - name: Overlay windows on the real desktop (click-through, on top, keyboard, capture, assistant bar)
+        if: always()
+        timeout-minutes: 20
+        env: { AGENTHUB_DEVICE_LIVE_TESTS: disposable-runner }
+        run: cargo run -p agenthub -- --overlay-live-test
       - name: Screenshot
         if: always()
         run: mkdir -p "$RUNNER_TEMP/pictures" && screencapture -x "$RUNNER_TEMP/pictures/desktop.png"

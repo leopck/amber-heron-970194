@@ -9,10 +9,21 @@
 use std::sync::LazyLock;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, POINT};
-use windows::Win32::Security::{GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel};
-use windows::Win32::System::StationsAndDesktops::{CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, OpenInputDesktop};
-use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, WindowFromPoint};
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
+    TOKEN_QUERY, TokenIntegrityLevel,
+};
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, OpenInputDesktop,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GA_ROOT, GA_ROOTOWNER, GUITHREADINFO, GetAncestor, GetForegroundWindow, GetGUIThreadInfo,
+    GetWindowThreadProcessId, WindowFromPoint,
+};
 
 use super::integrity::{IntegrityLevel, accepts_input_from};
 use super::process;
@@ -21,9 +32,13 @@ use super::process;
 pub enum InputRefusal {
     #[error("AgentHub does not put input into its own windows")]
     OwnWindow,
-    #[error("{app} runs as administrator, and Windows does not let AgentHub control it unless AgentHub runs as administrator too")]
+    #[error(
+        "{app} runs as administrator, and Windows does not let AgentHub control it unless AgentHub runs as administrator too"
+    )]
     Elevated { app: String },
-    #[error("Windows shows a secure screen (sign-in, lock screen or an administrator prompt), which no app can control")]
+    #[error(
+        "Windows shows a secure screen (sign-in, lock screen or an administrator prompt), which no app can control"
+    )]
     SecureDesktop,
 }
 
@@ -50,17 +65,29 @@ fn token_integrity(process: HANDLE) -> Option<IntegrityLevel> {
         // The first call only reports the size and fails by design.
         let _ = GetTokenInformation(token.0, TokenIntegrityLevel, None, 0, &mut needed);
         let mut buffer = vec![0u64; (needed as usize).div_ceil(size_of::<u64>())];
-        GetTokenInformation(token.0, TokenIntegrityLevel, Some(buffer.as_mut_ptr().cast()), needed, &mut needed).ok()?;
+        GetTokenInformation(
+            token.0,
+            TokenIntegrityLevel,
+            Some(buffer.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )
+        .ok()?;
         let label = &*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>();
         let count = *GetSidSubAuthorityCount(label.Label.Sid);
-        Some(IntegrityLevel(*GetSidSubAuthority(label.Label.Sid, u32::from(count.checked_sub(1)?))))
+        Some(IntegrityLevel(*GetSidSubAuthority(
+            label.Label.Sid,
+            u32::from(count.checked_sub(1)?),
+        )))
     }
 }
 
 /// This process's own level, read once: it cannot change while the process runs.
 static OWN_INTEGRITY: LazyLock<IntegrityLevel> =
     // SAFETY: the pseudo handle of the current process needs no closing.
-    LazyLock::new(|| token_integrity(unsafe { GetCurrentProcess() }).unwrap_or(IntegrityLevel::MEDIUM));
+    LazyLock::new(|| {
+        token_integrity(unsafe { GetCurrentProcess() }).unwrap_or(IntegrityLevel::MEDIUM)
+    });
 
 pub fn own_integrity() -> IntegrityLevel {
     *OWN_INTEGRITY
@@ -68,7 +95,9 @@ pub fn own_integrity() -> IntegrityLevel {
 
 fn process_integrity(pid: u32) -> Option<IntegrityLevel> {
     // SAFETY: the handle is closed by `OwnedHandle`. Limited query access is granted even on elevated processes.
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok().map(OwnedHandle)?;
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+        .ok()
+        .map(OwnedHandle)?;
     token_integrity(process.0)
 }
 
@@ -93,15 +122,36 @@ pub fn input_desktop_is_ours() -> bool {
     }
 }
 
+/// The window itself, its top-level window and the window that owns that one. A web view's content (WebView2) is a
+/// child window of `msedgewebview2.exe` inside AgentHub's own top-level window, and its pop-ups are owned by it, so
+/// AgentHub's windows are recognised by any of the three.
+fn window_family(window: HWND) -> [HWND; 3] {
+    // SAFETY: plain queries; a stale handle gives an invalid one back.
+    unsafe {
+        [
+            window,
+            GetAncestor(window, GA_ROOT),
+            GetAncestor(window, GA_ROOTOWNER),
+        ]
+    }
+}
+
 fn check_window(window: HWND) -> Result<(), InputRefusal> {
     if window.is_invalid() {
         return Ok(());
     }
-    let Some(pid) = window_process(window) else { return Ok(()) };
     // SAFETY: plain query.
-    if pid == unsafe { GetCurrentProcessId() } {
+    let own = unsafe { GetCurrentProcessId() };
+    if window_family(window)
+        .into_iter()
+        .filter(|w| !w.is_invalid())
+        .any(|w| window_process(w) == Some(own))
+    {
         return Err(InputRefusal::OwnWindow);
     }
+    let Some(pid) = window_process(window) else {
+        return Ok(());
+    };
     if accepts_input_from(process_integrity(pid), own_integrity()) {
         return Ok(());
     }
@@ -109,13 +159,32 @@ fn check_window(window: HWND) -> Result<(), InputRefusal> {
     Err(InputRefusal::Elevated { app })
 }
 
-/// Whether keys and text may go to the window in front.
+/// The window with the keyboard focus, which may be a child of another process inside the window in front (a web view).
+fn focus_window(foreground: HWND) -> Option<HWND> {
+    let mut thread = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain queries; `thread` is a properly sized out-parameter.
+    unsafe {
+        let thread_id = GetWindowThreadProcessId(foreground, None);
+        GetGUIThreadInfo(thread_id, &mut thread).ok()?;
+    }
+    (!thread.hwndFocus.is_invalid()).then_some(thread.hwndFocus)
+}
+
+/// Whether keys and text may go to the window in front and the window inside it that has the keyboard focus.
 pub fn check_keyboard_target() -> Result<(), InputRefusal> {
     if !input_desktop_is_ours() {
         return Err(InputRefusal::SecureDesktop);
     }
     // SAFETY: plain query.
-    check_window(unsafe { GetForegroundWindow() })
+    let foreground = unsafe { GetForegroundWindow() };
+    check_window(foreground)?;
+    match focus_window(foreground) {
+        Some(focused) => check_window(focused),
+        None => Ok(()),
+    }
 }
 
 /// Whether clicks and wheel turns at `point` (virtual-desktop pixels) may go to the window there. The caller must hold

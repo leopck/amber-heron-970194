@@ -2,8 +2,8 @@
 // object per line on standard output and takes commands, one per line, on standard input.
 //
 // Reports: ready (with frames in global points, origin top left of the main display), down, up, rightdown, scroll,
-// key, text, send, field, flashed, animating, still. Commands: flash, animate, still, field, focus-field, focus-pad,
-// quit.
+// key, text, paneltext, send, field, flashed, animating, still, panel. Commands: flash, animate, still, panel, field,
+// focus-field, focus-pad, quit.
 import AppKit
 import QuartzCore
 
@@ -98,6 +98,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     let password = NSSecureTextField(frame: NSRect(x: 340, y: 200, width: 280, height: 24))
     let send = NSButton(title: "Send", target: nil, action: nil)
     var animation: Timer?
+    /// A panel that can take the keyboard without making this app the active one, like AgentHub's assistant bar.
+    let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 320, height: 80), styleMask: [.titled, .nonactivatingPanel],
+                        backing: .buffered, defer: false)
+    let panelField = NSTextField(frame: NSRect(x: 20, y: 25, width: 280, height: 24))
 
     /// Keeps macOS from napping this app when another one is in front, which would hold back its drawing.
     var awake: NSObjectProtocol?
@@ -137,7 +141,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 
     @objc func sendPressed() { emit(["ev": "send"]) }
 
-    func controlTextDidChange(_ notification: Notification) { emit(["ev": "text", "value": field.stringValue]) }
+    func controlTextDidChange(_ notification: Notification) {
+        if (notification.object as? NSTextField) === panelField {
+            emit(["ev": "paneltext", "value": panelField.stringValue])
+        } else {
+            emit(["ev": "text", "value": field.stringValue])
+        }
+    }
 
     func readCommands() {
         while let line = readLine() {
@@ -169,6 +179,18 @@ final class Controller: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             animation?.invalidate()
             animation = nil
             emit(["ev": "still"])
+        case "panel":
+            panel.becomesKeyOnlyIfNeeded = false
+            panel.level = .floating
+            panel.contentView?.addSubview(panelField)
+            panelField.delegate = self
+            panel.setFrameTopLeftPoint(NSPoint(x: 600, y: (NSScreen.screens.first?.frame.maxY ?? 900) - 80))
+            panel.makeKeyAndOrderFront(nil)
+            panel.makeFirstResponder(panelField)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                emit(["ev": "panel", "panelKey": self.panel.isKeyWindow, "active": NSApp.isActive,
+                      "hasKeyWindow": NSApp.keyWindow != nil])
+            }
         case "field": emit(["ev": "field", "value": field.stringValue])
         case "focus-field": window.makeFirstResponder(field)
         case "focus-pad": window.makeFirstResponder(pad)

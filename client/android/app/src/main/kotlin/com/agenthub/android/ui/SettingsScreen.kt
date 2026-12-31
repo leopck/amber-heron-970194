@@ -110,7 +110,7 @@ fun SettingsScreen(core: CoreApi, navigation: Navigation) {
                         } catch (e: CoreException) {
                             android.util.Log.i("AgentHub", "Sign-out on the server failed: ${e.message}")
                         }
-                        clearWebLogin()
+                        WebLogin.clear(app.settings)
                         app.connection.stop()
                     }
                 },

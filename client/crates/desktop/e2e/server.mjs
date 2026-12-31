@@ -16,4 +16,17 @@ registerHooks({
   },
 });
 
+// Counts WebSocket upgrade requests (the device link), so a run can check the app does not retry in a storm against
+// a server without it. Printed once a minute and on SIGUSR1.
+const http = await import('node:http');
+let upgrades = 0;
+const listen = http.Server.prototype.listen;
+http.Server.prototype.listen = function (...args) {
+  this.on('upgrade', () => { upgrades += 1; });
+  return listen.apply(this, args);
+};
+const report = () => console.log(`[e2e] upgrade attempts so far: ${upgrades}`);
+process.on('SIGUSR1', report);
+setInterval(report, 60_000).unref();
+
 await import(pathToFileURL(path.join(process.env.AGENTHUB_REPO, 'server/src/index.js')).href);

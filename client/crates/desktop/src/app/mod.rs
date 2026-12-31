@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use gpui::{App, AppContext, Bounds, Global, QuitMode, WindowBounds, WindowHandle, WindowOptions, px, size};
 use gpui_component::Root;
+#[cfg(debug_assertions)]
 use url::Url;
 
 use crate::theme::{self, Mode};
@@ -24,16 +25,16 @@ pub struct Options {
     pub background: bool,
     /// `--close-windows-after <seconds>`: closes every window after that time, to measure the app idling.
     pub close_windows_after: Option<std::time::Duration>,
-    /// `--sign-in <server> <user>` (debug builds): signs in at start with the password in `AGENTHUB_PASSWORD`.
+    /// `--sign-in <server> <user>`: signs in at start with the password in `AGENTHUB_PASSWORD`.
+    #[cfg(debug_assertions)]
     pub sign_in: Option<SignIn>,
-    /// `--access-login <server> <login-url>` (debug builds): only tries the Cloudflare Access login, then quits.
+    /// `--access-login <server> <login-url>`: only tries the Cloudflare Access login, then quits.
+    #[cfg(debug_assertions)]
     pub access_login: Option<(Url, Url)>,
-    /// `--tour <dir> --tour-theme <light|dark>` (debug builds with window pictures): the end-to-end walk.
-    #[cfg(all(debug_assertions, feature = "window-pictures"))]
-    pub tour: Option<tour::TourOptions>,
 }
 
 /// A sign-in done at start instead of through the window, for development and end-to-end runs.
+#[cfg(debug_assertions)]
 #[derive(Clone, Debug)]
 pub struct SignIn {
     pub server: Url,
@@ -61,6 +62,7 @@ pub fn run(options: Options, cx: &mut App) {
         data_dir: options.data_dir.clone(),
         background: options.background,
         close_windows_after: options.close_windows_after,
+        ..Default::default()
     };
     let start = crate::shell::start_with(cx, shell_options);
     cx.observe_global::<crate::shell::Session>(|cx| {
@@ -71,16 +73,14 @@ pub fn run(options: Options, cx: &mut App) {
     if let Err(e) = shortcut::install(hotkey, cx) {
         log::error!("the global shortcut is not available: {e}");
     }
+    #[cfg(debug_assertions)]
     if let Some((server, login)) = options.access_login {
         crate::shell::try_access_login(server, login, cx);
         return;
     }
+    #[cfg(debug_assertions)]
     if let Some(sign_in) = options.sign_in {
         sign_in_at_start(sign_in, cx);
-    }
-    #[cfg(all(debug_assertions, feature = "window-pictures"))]
-    if let Some(tour) = options.tour {
-        tour::start(tour, cx);
     }
     match start {
         Ok(crate::shell::Start::Background) => {}
@@ -92,6 +92,7 @@ pub fn run(options: Options, cx: &mut App) {
     }
 }
 
+#[cfg(debug_assertions)]
 fn sign_in_at_start(sign_in: SignIn, cx: &mut App) {
     let signing_in = crate::shell::sign_in(sign_in.server, sign_in.username, sign_in.password, cx);
     cx.spawn(async move |_| {

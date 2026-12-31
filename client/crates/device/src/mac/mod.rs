@@ -46,13 +46,16 @@ pub(super) fn instant_at_host_seconds(then: f64) -> Instant {
 pub(crate) struct MacPlatform {
     injector: Mutex<input::Injector>,
     excluded_windows: ExcludedWindows,
+    pass_through_windows: ExcludedWindows,
 }
 
 impl MacPlatform {
-    pub fn new(excluded_windows: ExcludedWindows) -> Self {
+    /// `excluded_windows` are left out of captures; clicks pass through `pass_through_windows` to the app below.
+    pub fn new(excluded_windows: ExcludedWindows, pass_through_windows: ExcludedWindows) -> Self {
         Self {
             injector: Mutex::new(input::Injector::default()),
             excluded_windows,
+            pass_through_windows,
         }
     }
 }
@@ -83,7 +86,7 @@ impl Platform for MacPlatform {
     }
 
     fn inject(&self, events: &[OsInput]) -> Result<()> {
-        let overlay = (self.excluded_windows)();
+        let overlay = (self.pass_through_windows)();
         let mut injector = self.injector.lock().unwrap_or_else(PoisonError::into_inner);
         events.iter().try_for_each(|event| {
             own_windows::check(event, &overlay)?;

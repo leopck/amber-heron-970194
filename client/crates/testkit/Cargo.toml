@@ -8,4 +8,5 @@ description = "A real local AgentHub server for the clients' tests (dev-dependen
 [dependencies]
 agenthub-core.workspace = true
 sha2 = "0.10"
+tokio = { version = "1", features = ["net", "io-util", "rt", "macros"] }
 url = "2"

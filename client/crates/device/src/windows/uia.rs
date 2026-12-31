@@ -12,23 +12,29 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, VARIANT_FALSE, VARIANT_TRUE, WPARAM};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+};
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_I4, VariantClear};
 use windows::Win32::UI::Accessibility::{
-    AutomationElementMode, AutomationElementMode_Full, AutomationElementMode_None, CUIAutomation8, IUIAutomation, IUIAutomation2,
-    IUIAutomationCacheRequest, IUIAutomationCondition, IUIAutomationTreeWalker,
-    IUIAutomationElement, TreeScope_Descendants, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_HasKeyboardFocusPropertyId,
-    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId, UIA_PROPERTY_ID,
-    UIA_ValueValuePropertyId,
+    AutomationElementMode, AutomationElementMode_Full, AutomationElementMode_None, CUIAutomation8,
+    IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition,
+    IUIAutomationElement, IUIAutomationTreeWalker, TreeScope_Descendants,
+    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_HasKeyboardFocusPropertyId,
+    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
+    UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DC_HASDEFID, DM_GETDEFID, EnumWindows, GetClassNameW, GetDlgItem, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+    DC_HASDEFID, DM_GETDEFID, EnumWindows, GetClassNameW, GetDlgItem, GetForegroundWindow,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, SMTO_ABORTIFHUNG,
+    SendMessageTimeoutW,
 };
 use windows::core::BOOL;
 
 use super::display::PhysicalPixels;
-use super::elements::{UiaElement, control_type, element_under_click, is_pressable, raw_elements, without_access_key};
+use super::elements::{
+    UiaElement, control_type, element_under_click, is_pressable, raw_elements, without_access_key,
+};
 use super::process;
 use crate::elements::RawElement;
 use crate::geometry::OsRect;
@@ -58,7 +64,9 @@ pub enum UiaError {
     Ended,
     #[error("an app did not answer UI Automation within {0:?}")]
     TimedOut(Duration),
-    #[error("UI Automation is unavailable: earlier requests are still stuck in an app that does not answer")]
+    #[error(
+        "UI Automation is unavailable: earlier requests are still stuck in an app that does not answer"
+    )]
     Stuck,
 }
 
@@ -87,7 +95,9 @@ pub struct Automation {
 impl Automation {
     /// The app in front, its window title and its interactable elements on `display`, at most `limit`.
     pub fn foreground(&self, display: OsRect, limit: usize) -> Result<Foreground, UiaError> {
-        self.run(FOREGROUND_DEADLINE, move |session| session.foreground(display, limit))
+        self.run(FOREGROUND_DEADLINE, move |session| {
+            session.foreground(display, limit)
+        })
     }
 
     /// The app in front and the buttons that Enter or Space would press there, read without walking any tree.
@@ -103,17 +113,25 @@ impl Automation {
     /// Runs `work` on the UI Automation thread and waits at most `deadline` for its answer. A thread that is still
     /// busy then (an app that hangs inside a UI Automation call) is left to finish on its own, and the next call starts
     /// a fresh one, so a stuck app costs each caller at most the deadline.
-    fn run<T: Send + 'static>(&self, deadline: Duration, work: impl FnOnce(&Session) -> Result<T, UiaError> + Send + 'static) -> Result<T, UiaError> {
+    fn run<T: Send + 'static>(
+        &self,
+        deadline: Duration,
+        work: impl FnOnce(&Session) -> Result<T, UiaError> + Send + 'static,
+    ) -> Result<T, UiaError> {
         let (answer, answered) = mpsc::sync_channel(1);
         let job: Job = Box::new(move |session| {
-            let result = session.map_err(|error| UiaError::Com(error.clone())).and_then(work);
+            let result = session
+                .map_err(|error| UiaError::Com(error.clone()))
+                .and_then(work);
             // The asker may have given up; then nobody needs the answer.
             let _ = answer.send(result);
         });
         let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
         let sender = match jobs.as_ref() {
             Some(sender) => Arc::clone(sender),
-            None if self.threads.load(Ordering::Acquire) >= MAX_THREADS => return Err(UiaError::Stuck),
+            None if self.threads.load(Ordering::Acquire) >= MAX_THREADS => {
+                return Err(UiaError::Stuck);
+            }
             None => Arc::clone(jobs.insert(Arc::new(start_thread(Arc::clone(&self.threads))?))),
         };
         if sender.send(job).is_err() {
@@ -135,7 +153,10 @@ impl Automation {
     /// it once it finishes, which their callers see as `Ended` or as their own timeout.
     fn abandon(&self, stuck: &Arc<mpsc::Sender<Job>>) {
         let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
-        if jobs.as_ref().is_some_and(|current| Arc::ptr_eq(current, stuck)) {
+        if jobs
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, stuck))
+        {
             *jobs = None;
         }
     }
@@ -154,10 +175,12 @@ fn start_thread(threads: Arc<AtomicUsize>) -> Result<mpsc::Sender<Job>, UiaError
     let (sender, receiver) = mpsc::channel::<Job>();
     threads.fetch_add(1, Ordering::AcqRel);
     let count = ThreadCount(threads);
-    std::thread::Builder::new().name("agenthub-ui-automation".into()).spawn(move || {
-        let _count = count;
-        automation_thread(&receiver);
-    })?;
+    std::thread::Builder::new()
+        .name("agenthub-ui-automation".into())
+        .spawn(move || {
+            let _count = count;
+            automation_thread(&receiver);
+        })?;
     Ok(sender)
 }
 
@@ -204,7 +227,12 @@ fn cached_string(element: &IUIAutomationElement, property: UIA_PROPERTY_ID) -> O
 }
 
 fn os_rect(rect: RECT) -> OsRect {
-    OsRect { x: f64::from(rect.left), y: f64::from(rect.top), w: f64::from(rect.right - rect.left), h: f64::from(rect.bottom - rect.top) }
+    OsRect {
+        x: f64::from(rect.left),
+        y: f64::from(rect.top),
+        w: f64::from(rect.right - rect.left),
+        h: f64::from(rect.bottom - rect.top),
+    }
 }
 
 fn uia_element(element: &IUIAutomationElement) -> windows::core::Result<UiaElement> {
@@ -248,7 +276,8 @@ impl Session {
         // SAFETY: COM is initialised for this thread, which lives as long as these objects.
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-            let automation: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+            let automation: IUIAutomation =
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
             let timeouts: IUIAutomation2 = windows::core::Interface::cast(&automation)?;
             timeouts.SetConnectionTimeout(CONNECTION_TIMEOUT_MS)?;
             timeouts.SetTransactionTimeout(TRANSACTION_TIMEOUT_MS)?;
@@ -256,12 +285,22 @@ impl Session {
             let walk_cache = Self::cache_request(&automation, AutomationElementMode_Full)?;
             let walker = automation.ControlViewWalker()?;
             let condition = Self::condition(&automation)?;
-            Ok(Self { automation, cache, walk_cache, walker, condition, names: RefCell::default() })
+            Ok(Self {
+                automation,
+                cache,
+                walk_cache,
+                walker,
+                condition,
+                names: RefCell::default(),
+            })
         }
     }
 
     /// Every property `uia_element` reads, with live references to the elements or without them (`mode`).
-    unsafe fn cache_request(automation: &IUIAutomation, mode: AutomationElementMode) -> windows::core::Result<IUIAutomationCacheRequest> {
+    unsafe fn cache_request(
+        automation: &IUIAutomation,
+        mode: AutomationElementMode,
+    ) -> windows::core::Result<IUIAutomationCacheRequest> {
         // SAFETY: calls on a valid automation object.
         unsafe {
             let cache = automation.CreateCacheRequest()?;
@@ -283,16 +322,24 @@ impl Session {
     }
 
     /// Control elements of an interactable type that are on screen, evaluated inside the app.
-    unsafe fn condition(automation: &IUIAutomation) -> windows::core::Result<IUIAutomationCondition> {
+    unsafe fn condition(
+        automation: &IUIAutomation,
+    ) -> windows::core::Result<IUIAutomationCondition> {
         // SAFETY: calls on a valid automation object; the VARIANTs own no resources.
         unsafe {
             let types = control_type::INTERACTABLE
                 .iter()
-                .map(|&id| automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &i32_variant(id)).map(Some))
+                .map(|&id| {
+                    automation
+                        .CreatePropertyCondition(UIA_ControlTypePropertyId, &i32_variant(id))
+                        .map(Some)
+                })
                 .collect::<windows::core::Result<Vec<_>>>()?;
             let interactable = automation.CreateOrConditionFromNativeArray(&types)?;
-            let on_screen = automation.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &bool_variant(false))?;
-            let visible_controls = automation.CreateAndCondition(&automation.ControlViewCondition()?, &on_screen)?;
+            let on_screen = automation
+                .CreatePropertyCondition(UIA_IsOffscreenPropertyId, &bool_variant(false))?;
+            let visible_controls =
+                automation.CreateAndCondition(&automation.ControlViewCondition()?, &on_screen)?;
             automation.CreateAndCondition(&visible_controls, &interactable)
         }
     }
@@ -311,22 +358,37 @@ impl Session {
                 elements.extend(found);
             }
         }
-        Ok(Foreground { app: pid.and_then(process::display_name), title: window_title(front), elements: raw_elements(elements, display, limit) })
+        Ok(Foreground {
+            app: pid.and_then(process::display_name),
+            title: window_title(front),
+            elements: raw_elements(elements, display, limit),
+        })
     }
 
     fn focus(&self) -> Result<Focus, UiaError> {
         // SAFETY: plain query.
         let front = unsafe { GetForegroundWindow() };
         let names = window_process(front).map(|pid| self.process_names(pid));
-        let (app, executable) = names.map_or((None, None), |names| (names.display, names.executable));
-        Ok(Focus { app, executable, default_button: dialog_default_button(front), focused_button: self.focused_button()? })
+        let (app, executable) =
+            names.map_or((None, None), |names| (names.display, names.executable));
+        Ok(Focus {
+            app,
+            executable,
+            default_button: dialog_default_button(front),
+            focused_button: self.focused_button()?,
+        })
     }
 
     /// The names of process `pid`, remembered by id and start time: a later process with the same id (ids are reused)
     /// is looked up afresh, which matters because the terminal check goes by the executable's name.
     fn process_names(&self, pid: u32) -> ProcessNames {
-        let read = || ProcessNames { display: process::display_name(pid), executable: process::executable_name(pid) };
-        let Some(started) = process::start_time(pid) else { return read() };
+        let read = || ProcessNames {
+            display: process::display_name(pid),
+            executable: process::executable_name(pid),
+        };
+        let Some(started) = process::start_time(pid) else {
+            return read();
+        };
         let mut names = self.names.borrow_mut();
         if names.len() > MAX_REMEMBERED_PROCESSES {
             names.clear();
@@ -341,10 +403,15 @@ impl Session {
         let mut path = Vec::with_capacity(MAX_CLIMB + 1);
         // SAFETY: calls on valid UI Automation objects of this thread, reading properties the cache request asked for.
         unsafe {
-            let mut element = self.automation.ElementFromPointBuildCache(point, &self.walk_cache)?;
+            let mut element = self
+                .automation
+                .ElementFromPointBuildCache(point, &self.walk_cache)?;
             for _ in 0..=MAX_CLIMB {
                 path.push(uia_element(&element)?);
-                match self.walker.GetParentElementBuildCache(&element, &self.walk_cache) {
+                match self
+                    .walker
+                    .GetParentElementBuildCache(&element, &self.walk_cache)
+                {
                     Ok(parent) => element = parent,
                     // The root has no parent: the walker answers with no element and no failure code.
                     Err(error) if error.code().is_ok() => break,
@@ -372,11 +439,15 @@ impl Session {
         // SAFETY: calls on valid UI Automation objects of this thread.
         unsafe {
             let root = self.automation.ElementFromHandle(window)?;
-            let found = root.FindAllBuildCache(TreeScope_Descendants, &self.condition, &self.cache)?;
+            let found =
+                root.FindAllBuildCache(TreeScope_Descendants, &self.condition, &self.cache)?;
             let count = found.Length()?;
             let mut elements = Vec::with_capacity(count.max(0) as usize);
             for index in 0..count {
-                if let Ok(element) = found.GetElement(index).and_then(|element| uia_element(&element)) {
+                if let Ok(element) = found
+                    .GetElement(index)
+                    .and_then(|element| uia_element(&element))
+                {
                     elements.push(element);
                 }
             }
@@ -407,7 +478,17 @@ fn dialog_default_button(window: HWND) -> Option<String> {
     }
     let mut answer = 0usize;
     // SAFETY: DM_GETDEFID has no pointer parameters; the timeout keeps a hung dialog from blocking this thread.
-    let sent = unsafe { SendMessageTimeoutW(window, DM_GETDEFID, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, DIALOG_ANSWER_MS, Some(&mut answer)) };
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            window,
+            DM_GETDEFID,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            DIALOG_ANSWER_MS,
+            Some(&mut answer),
+        )
+    };
     let (high, id) = ((answer >> 16) & 0xFFFF, answer & 0xFFFF);
     if sent.0 == 0 || high != DC_HASDEFID as usize {
         return None;
@@ -448,10 +529,19 @@ unsafe extern "system" fn collect_window(window: HWND, walk: LPARAM) -> BOOL {
 /// The visible top-level windows of the app in front that lie above its main window (its open menus, drop-downs and
 /// dialogs), topmost first, followed by the main window itself. `EnumWindows` lists windows from the top down.
 fn windows_on_top_of(front: HWND, pid: Option<u32>) -> Vec<HWND> {
-    let mut walk = WindowWalk { front, pid, found: Vec::new() };
+    let mut walk = WindowWalk {
+        front,
+        pid,
+        found: Vec::new(),
+    };
     // SAFETY: the callback only touches `walk`, which outlives the call. Stopping early makes EnumWindows report an
     // error that means nothing here.
-    let _ = unsafe { EnumWindows(Some(collect_window), LPARAM(&mut walk as *mut WindowWalk as isize)) };
+    let _ = unsafe {
+        EnumWindows(
+            Some(collect_window),
+            LPARAM(&mut walk as *mut WindowWalk as isize),
+        )
+    };
     if walk.found.last() != Some(&front) {
         walk.found.push(front);
     }

@@ -29,10 +29,19 @@ adb install -r "$apks/agenthub-e2e.apk"
 # On this throwaway emulator the test turns AgentHub control on directly; on a phone the person does it in Settings.
 adb shell settings put secure enabled_accessibility_services "$APP/$APP.device.ControlService"
 adb shell settings put secure accessibility_enabled 1
-adb logcat -c
-instrument e2e -e server "$SERVER" "${ACCOUNT[@]}" "$APP.test/androidx.test.runner.AndroidJUnitRunner" || status=1
-adb pull "/sdcard/Android/data/$APP/files/screenshots" "$out/" || status=1
-adb logcat -d >"$out/logcat-e2e.txt"
+# The whole run once in the light theme and once in the dark one, each with its own screenshots.
+shots="/sdcard/Android/data/$APP/files/screenshots"
+for theme in light dark; do
+  night=no
+  [[ $theme == dark ]] && night=yes
+  adb shell cmd uimode night "$night"
+  adb shell rm -rf "$shots"
+  adb logcat -c
+  instrument "e2e-$theme" -e server "$SERVER" "${ACCOUNT[@]}" "$APP.test/androidx.test.runner.AndroidJUnitRunner" || status=1
+  adb pull "$shots" "$out/screenshots-$theme" || status=1
+  adb logcat -d >"$out/logcat-e2e-$theme.txt"
+done
+adb shell cmd uimode night no
 adb uninstall "$APP.test"
 adb uninstall "$APP"
 

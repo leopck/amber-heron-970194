@@ -14,6 +14,9 @@ const SESSION_KEY: &str = "session";
 const ACCESS_KEY: &str = "cf-access";
 const AGENTS_STOP_KEY: &str = "agents-stop";
 const PUSH_CLEAR_KEY: &str = "push-clear";
+/// An old login kept to forget the push registration is deleted unused after this long: it stays valid on the
+/// server, so it must not lie around.
+pub(crate) const PUSH_CLEAR_KEEP: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
 
 /// A cookie a web view needs to open the server's pages signed in.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,10 +66,15 @@ impl Credentials {
     }
 
     /// Returns whether a login was present before.
+    /// Only a real change is written and wakes what waits for the login (a repeated cookie does neither).
     pub(crate) fn set_session(&self, value: Option<&str>) -> Result<bool> {
+        let previous = lock(&self.session).clone();
+        if previous.as_deref() == value {
+            return Ok(previous.is_some());
+        }
         store(&*self.secrets, SESSION_KEY, value)?;
-        let previous = std::mem::replace(&mut *lock(&self.session), value.map(str::to_string));
-        self.signed_in.send_replace(value.is_some());
+        *lock(&self.session) = value.map(str::to_string);
+        self.signed_in.send_if_modified(|signed_in| std::mem::replace(signed_in, value.is_some()) != value.is_some());
         Ok(previous.is_some())
     }
 
@@ -98,17 +106,34 @@ impl Credentials {
     }
 
     /// The `Cookie` header for a login that was signed out here but whose push registration the server still has.
+    /// Kept at most [`PUSH_CLEAR_KEEP`]; an older one is deleted and `None` returned.
     pub(crate) fn pending_push_clear(&self) -> Result<Option<String>> {
-        let session = self.secrets.get(PUSH_CLEAR_KEY)?;
+        self.pending_push_clear_at(std::time::SystemTime::now())
+    }
+
+    fn pending_push_clear_at(&self, now: std::time::SystemTime) -> Result<Option<String>> {
+        let Some(stored) = self.secrets.get(PUSH_CLEAR_KEY)? else { return Ok(None) };
+        let saved = stored.split_once(' ').and_then(|(at, session)| Some((at.parse::<u64>().ok()?, session.to_string())));
+        let fresh = saved.filter(|(at, _)| {
+            let age = now.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs().saturating_sub(*at);
+            age <= PUSH_CLEAR_KEEP.as_secs()
+        });
+        let Some((_, session)) = fresh else {
+            self.secrets.delete(PUSH_CLEAR_KEY)?;
+            return Ok(None);
+        };
         let access = lock(&self.access).clone();
-        Ok(session.map(|session| match access {
+        Ok(Some(match access {
             Some(access) => format!("{SESSION_COOKIE}={session}; {ACCESS_COOKIE}={access}"),
             None => format!("{SESSION_COOKIE}={session}"),
         }))
     }
 
+    /// Keeps (with the time it was signed out) or forgets the old login.
     pub(crate) fn set_pending_push_clear(&self, session: Option<&str>) -> Result<()> {
-        store(&*self.secrets, PUSH_CLEAR_KEY, session)
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        let value = session.map(|session| format!("{now} {session}"));
+        store(&*self.secrets, PUSH_CLEAR_KEY, value.as_deref())
     }
 
     /// A Stop of the agents that the server has not heard yet (see `device::stop`).
@@ -154,6 +179,19 @@ fn cookie_value<'a>(header: &'a str, name: &str) -> Option<&'a str> {
 mod tests {
     use super::*;
     use crate::secret::FileSecretStore;
+
+    #[test]
+    fn an_old_login_kept_for_the_push_registration_runs_out() {
+        let dir = std::env::temp_dir().join(format!("agenthub-push-clear-{}", std::process::id()));
+        let credentials = Credentials::load(Arc::new(FileSecretStore::new(&dir))).unwrap();
+        credentials.set_pending_push_clear(Some("old.sig")).unwrap();
+        let soon = std::time::SystemTime::now() + PUSH_CLEAR_KEEP / 2;
+        assert_eq!(credentials.pending_push_clear_at(soon).unwrap().as_deref(), Some("ah_session=old.sig"));
+        let later = std::time::SystemTime::now() + PUSH_CLEAR_KEEP + std::time::Duration::from_secs(60);
+        assert_eq!(credentials.pending_push_clear_at(later).unwrap(), None);
+        assert!(!dir.join("push-clear").exists(), "it is deleted, not only ignored");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn keeps_a_login_from_set_cookie_and_forgets_it_on_logout() {

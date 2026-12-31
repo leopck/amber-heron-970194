@@ -8,14 +8,23 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use windows::Foundation::TypedEventHandler;
-use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
-use windows::Win32::Graphics::Direct3D11::{D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Texture2D,
+};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
+use windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::core::{IInspectable, Interface};
 
@@ -36,18 +45,31 @@ fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext), CaptureError> 
         let (mut device, mut context) = (None, None);
         // SAFETY: out-parameters are valid locals; no adapter is given, so the driver type chooses.
         unsafe {
-            D3D11CreateDevice(None, driver, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context))
+            D3D11CreateDevice(
+                None,
+                driver,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
         }
         .map(|()| device.zip(context))
     };
-    let created = create(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| create(D3D_DRIVER_TYPE_WARP)).map_err(failed("D3D11CreateDevice"))?;
+    let created = create(D3D_DRIVER_TYPE_HARDWARE)
+        .or_else(|_| create(D3D_DRIVER_TYPE_WARP))
+        .map_err(failed("D3D11CreateDevice"))?;
     created.ok_or(CaptureError::Lost)
 }
 
 fn winrt_device(device: &ID3D11Device) -> Result<IDirect3DDevice, CaptureError> {
     let dxgi: IDXGIDevice = device.cast().map_err(failed("IDXGIDevice"))?;
     // SAFETY: wraps a valid DXGI device for WinRT.
-    let inspectable: IInspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }.map_err(failed("CreateDirect3D11DeviceFromDXGIDevice"))?;
+    let inspectable: IInspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
+        .map_err(failed("CreateDirect3D11DeviceFromDXGIDevice"))?;
     inspectable.cast().map_err(failed("IDirect3DDevice"))
 }
 
@@ -56,7 +78,8 @@ fn primary_item() -> Result<GraphicsCaptureItem, CaptureError> {
         let _pixels = PhysicalPixels::enter();
         display::primary_monitor()?
     };
-    let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().map_err(failed("GraphicsCaptureItem factory"))?;
+    let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+        .map_err(failed("GraphicsCaptureItem factory"))?;
     // SAFETY: the monitor handle was just read from Windows.
     unsafe { interop.CreateForMonitor(monitor.handle) }.map_err(failed("CreateForMonitor"))
 }
@@ -73,29 +96,48 @@ pub(super) struct GraphicsCapture {
 
 impl GraphicsCapture {
     pub fn open_primary() -> Result<Self, CaptureError> {
-        if !GraphicsCaptureSession::IsSupported().map_err(failed("GraphicsCaptureSession::IsSupported"))? {
+        if !GraphicsCaptureSession::IsSupported()
+            .map_err(failed("GraphicsCaptureSession::IsSupported"))?
+        {
             return Err(CaptureError::GraphicsCaptureMissing);
         }
         let item = primary_item()?;
         let size = item.Size().map_err(failed("GraphicsCaptureItem::Size"))?;
         let (device, context) = create_device()?;
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt_device(&device)?, DirectXPixelFormat::B8G8R8A8UIntNormalized, POOL_FRAMES, size)
-            .map_err(failed("Direct3D11CaptureFramePool::CreateFreeThreaded"))?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &winrt_device(&device)?,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            POOL_FRAMES,
+            size,
+        )
+        .map_err(failed("Direct3D11CaptureFramePool::CreateFreeThreaded"))?;
         let (signal, arrived) = mpsc::sync_channel(1);
-        let handler = TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
-            // One pending signal is enough: the waiting side takes the newest frame anyway.
-            let _ = signal.try_send(());
-            Ok(())
-        });
-        let arrival_token = pool.FrameArrived(&handler).map_err(failed("FrameArrived"))?;
-        let session = pool.CreateCaptureSession(&item).map_err(failed("CreateCaptureSession"))?;
+        let handler =
+            TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
+                // One pending signal is enough: the waiting side takes the newest frame anyway.
+                let _ = signal.try_send(());
+                Ok(())
+            });
+        let arrival_token = pool
+            .FrameArrived(&handler)
+            .map_err(failed("FrameArrived"))?;
+        let session = pool
+            .CreateCaptureSession(&item)
+            .map_err(failed("CreateCaptureSession"))?;
         // Both are optional: the pointer is drawn by the viewer itself, and only Windows 11 can drop the border.
         let _ = session.SetIsCursorCaptureEnabled(false);
         let _ = session.SetIsBorderRequired(false);
         session.StartCapture().map_err(failed("StartCapture"))?;
         let staging = Staging::new(&device, context, size.Width as u32, size.Height as u32)?;
         let whole = [staging.bounds()];
-        Ok(Self { pool, session, arrival_token, arrived, staging, whole })
+        Ok(Self {
+            pool,
+            session,
+            arrival_token,
+            arrived,
+            staging,
+            whole,
+        })
     }
 
     /// The newest frame the pool holds, dropping older ones; `None` when there is none.
@@ -113,21 +155,31 @@ impl GraphicsCapture {
 }
 
 impl FrameSource for GraphicsCapture {
-    fn next_frame(&mut self, on_frame: &mut dyn FnMut(&SourceFrame<'_>)) -> Result<(), CaptureError> {
+    fn next_frame(
+        &mut self,
+        on_frame: &mut dyn FnMut(&SourceFrame<'_>),
+    ) -> Result<(), CaptureError> {
         match self.arrived.recv_timeout(FRAME_WAIT) {
             Ok(()) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => return Ok(()),
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(CaptureError::Lost),
         }
-        let Some(frame) = self.newest_frame()? else { return Ok(()) };
+        let Some(frame) = self.newest_frame()? else {
+            return Ok(());
+        };
         let size = frame.ContentSize().map_err(failed("ContentSize"))?;
         if (size.Width as u32, size.Height as u32) != (self.staging.width, self.staging.height) {
             // The display changed its resolution: start over with buffers of the new size.
             return Err(CaptureError::Lost);
         }
-        let access: IDirect3DDxgiInterfaceAccess = frame.Surface().map_err(failed("Surface"))?.cast().map_err(failed("IDirect3DDxgiInterfaceAccess"))?;
+        let access: IDirect3DDxgiInterfaceAccess = frame
+            .Surface()
+            .map_err(failed("Surface"))?
+            .cast()
+            .map_err(failed("IDirect3DDxgiInterfaceAccess"))?;
         // SAFETY: the surface of a capture frame is a Direct3D 11 texture of the pool's size and format.
-        let texture: ID3D11Texture2D = unsafe { access.GetInterface() }.map_err(failed("GetInterface"))?;
+        let texture: ID3D11Texture2D =
+            unsafe { access.GetInterface() }.map_err(failed("GetInterface"))?;
         self.staging.copy_rects(&texture, &self.whole);
         let mapped = self.staging.map()?;
         // The compositor may reuse the frame's buffer once it is closed; the copy into staging is complete after Map.

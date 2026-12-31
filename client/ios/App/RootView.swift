@@ -30,15 +30,18 @@ struct RootView: View {
         }
         .sheet(item: Binding(get: { hub.accessLogin.map(AccessURL.init) }, set: { hub.accessLogin = $0?.url })) { access in
             NavigationStack {
-                AccessLoginView(loginURL: access.url, serverHost: hub.server?.host() ?? "") { cookie in Task { await hub.finishAccessLogin(cookie: cookie) } }
-                    .navigationTitle("Cloudflare Access")
-                    .navigationBarTitleDisplayMode(.inline)
+                if let server = hub.server {
+                    AccessLoginWindow(loginURL: access.url, server: server) { cookie in
+                        Task { await hub.finishAccessLogin(cookie: cookie) }
+                    }
+                }
             }
         }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .active:
                 hub.devices.checkBroadcast()
+                hub.client?.refreshNotifications()
                 Task { await hub.refreshMeta() }
             case .background:
                 BackgroundRefresh.schedule()

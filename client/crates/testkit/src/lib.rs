@@ -48,6 +48,8 @@ echo "fake claude: no real runs in tests" >&2; exit 1
 pub struct Server {
     pub dir: PathBuf,
     pub port: u16,
+    /// The repository whose server runs (this one, or a released tree from [`released_tree`]).
+    root: PathBuf,
     child: Option<Child>,
     log: Arc<Mutex<String>>,
     extra_env: Vec<(String, String)>,
@@ -60,6 +62,11 @@ impl Server {
 
     /// A server with `extra` environment variables, applied after the defaults (so they override them).
     pub fn start_with_env(extra: &[(&str, &str)]) -> Server {
+        Self::start_in(&repo_root(), extra)
+    }
+
+    /// The server of another tree (see [`released_tree`]), with `extra` environment variables.
+    pub fn start_in(root: &Path, extra: &[(&str, &str)]) -> Server {
         let dir = std::env::temp_dir().join(format!("agenthub-core-test-{}-{}", std::process::id(), free_port()));
         std::fs::create_dir_all(dir.join("data")).unwrap();
         std::fs::create_dir_all(dir.join("bin")).unwrap();
@@ -67,7 +74,7 @@ impl Server {
         std::fs::write(&claude, FAKE_CLAUDE).unwrap();
         std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let extra_env = extra.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        let mut server = Server { dir, port: free_port(), child: None, log: Arc::default(), extra_env };
+        let mut server = Server { dir, port: free_port(), root: root.to_path_buf(), child: None, log: Arc::default(), extra_env };
         server.start_again();
         server
     }
@@ -83,7 +90,7 @@ impl Server {
     /// Starts the server (again) with the same data, port and environment, and waits until it is healthy.
     pub fn start_again(&mut self) {
         assert!(self.child.is_none(), "the server is running");
-        let root = repo_root();
+        let root = self.root.clone();
         let data = self.dir.join("data");
         let path = format!("{}:{}", self.dir.join("bin").display(), std::env::var("PATH").unwrap_or_default());
         let mut command = Command::new(node());
@@ -203,6 +210,18 @@ pub struct Events {
 }
 
 impl Events {
+    /// Fails when an event `pick` accepts arrives within `quiet`.
+    pub fn wait_for_none(&self, what: &str, quiet: Duration, mut pick: impl FnMut(&Event) -> Option<()>) {
+        let deadline = Instant::now() + quiet;
+        let receiver = self.receiver.lock().unwrap();
+        loop {
+            match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(event) => assert!(pick(&event).is_none(), "{what} arrived: {event:?}"),
+                Err(_) => return,
+            }
+        }
+    }
+
     /// Waits for an event `pick` accepts, skipping others.
     pub fn wait_for<T>(&self, what: &str, timeout: Duration, mut pick: impl FnMut(&Event) -> Option<T>) -> T {
         let deadline = Instant::now() + timeout;
@@ -279,4 +298,109 @@ pub async fn sign_in(client: &Client) {
 
 pub fn words(n: usize) -> String {
     (1..=n).map(|i| format!("w{i:03}")).collect::<Vec<_>>().join(" ")
+}
+
+/// The server as released at git revision `rev` (e.g. the user's `main`), extracted once into the cache:
+/// `server/` (with this checkout's `node_modules`), `agent-skills/`, `apps/` and `tests/e2e/mock/`, whose scripted
+/// agent is replaced by this checkout's (so the same directives work). For [`Server::start_in`].
+pub fn released_tree(rev: &str) -> PathBuf {
+    let root = repo_root();
+    let home = std::env::var_os("HOME").expect("HOME is set");
+    let tree = PathBuf::from(home).join(".cache/agenthub-client").join(format!("server-{rev}"));
+    let marker = tree.join(".extracted");
+    if !marker.exists() {
+        let _ = std::fs::remove_dir_all(&tree);
+        std::fs::create_dir_all(&tree).unwrap();
+        let archive = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["archive", "--format=tar", rev, "server", "agent-skills", "apps", "tests/e2e/mock"])
+            .output()
+            .expect("git runs");
+        assert!(archive.status.success(), "git archive {rev}: {}", String::from_utf8_lossy(&archive.stderr));
+        let mut tar = Command::new("tar").arg("-x").arg("-C").arg(&tree).stdin(Stdio::piped()).spawn().expect("tar runs");
+        std::io::Write::write_all(tar.stdin.as_mut().unwrap(), &archive.stdout).unwrap();
+        drop(tar.stdin.take());
+        assert!(tar.wait().unwrap().success(), "tar -x");
+        std::os::unix::fs::symlink(root.join("server/node_modules"), tree.join("server/node_modules")).unwrap();
+        std::fs::write(&marker, rev).unwrap();
+    }
+    std::fs::copy(root.join("tests/e2e/mock/runner.mjs"), tree.join("tests/e2e/mock/runner.mjs")).unwrap();
+    tree
+}
+
+/// A proxy in front of the server that counts the requests whose start line begins with `prefix`
+/// (e.g. "GET /api/notifications"). Plain HTTP/1.1 only, as the test server speaks.
+pub struct CountingProxy {
+    pub port: u16,
+    count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CountingProxy {
+    pub async fn start(server_port: u16, prefix: &'static str) -> CountingProxy {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let counted = count.clone();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                tokio::spawn(forward(client, server_port, prefix, counted.clone()));
+            }
+        });
+        CountingProxy { port, count }
+    }
+
+    pub fn url(&self) -> url::Url {
+        format!("http://127.0.0.1:{}/", self.port).parse().unwrap()
+    }
+
+    pub fn count(&self) -> usize {
+        self.count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+async fn forward(client: tokio::net::TcpStream, server_port: u16, prefix: &'static str, count: Arc<std::sync::atomic::AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Ok(server) = tokio::net::TcpStream::connect(("127.0.0.1", server_port)).await else { return };
+    let (mut client_read, mut client_write) = client.into_split();
+    let (mut server_read, mut server_write) = server.into_split();
+    let upstream = async {
+        // A request follows the previous one's headers or body directly, so the start line is looked for anywhere.
+        let pattern = prefix.as_bytes();
+        let mut carry = Vec::new();
+        let mut buffer = [0u8; 16384];
+        loop {
+            let n = match client_read.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            carry.extend_from_slice(&buffer[..n]);
+            let found = carry.windows(pattern.len()).filter(|w| *w == pattern).count();
+            count.fetch_add(found, std::sync::atomic::Ordering::SeqCst);
+            carry.drain(..carry.len().saturating_sub(pattern.len() - 1));
+            if server_write.write_all(&buffer[..n]).await.is_err() {
+                break;
+            }
+        }
+        let _ = server_write.shutdown().await;
+    };
+    let downstream = async {
+        let _ = tokio::io::copy(&mut server_read, &mut client_write).await;
+        let _ = client_write.shutdown().await;
+    };
+    tokio::join!(upstream, downstream);
+}
+
+/// A client of the test server reached through `address`, with its own data directory and settings.
+pub fn client_with_config(server: &Server, name: &str, change: impl FnOnce(&mut ClientConfig), address: &url::Url, device_info: DeviceInfo) -> (Client, Arc<Events>, PathBuf) {
+    let data_dir = server.dir.join(format!("client-{name}"));
+    let (sender, receiver): (Sender<Event>, Receiver<Event>) = channel();
+    let sender = Mutex::new(sender);
+    let mut config = ClientConfig::new(address.clone(), data_dir.clone(), device_info);
+    change(&mut config);
+    let client = Client::new(config, move |event| {
+        let _ = sender.lock().unwrap().send(event);
+    })
+    .unwrap();
+    (client, Arc::new(Events { receiver: Mutex::new(receiver) }), data_dir)
 }

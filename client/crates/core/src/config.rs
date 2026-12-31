@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -15,11 +16,27 @@ pub struct ClientConfig {
     pub device: DeviceInfo,
     /// Where the login cookies are kept. `None`: files in `data_dir` with mode 0600.
     pub secrets: Option<Arc<dyn SecretStore>>,
+    /// How often notifications are read while the device link is down or missing.
+    pub notification_poll: PollIntervals,
 }
 
 impl ClientConfig {
     pub fn new(server: Url, data_dir: PathBuf, device: DeviceInfo) -> Self {
-        Self { server, data_dir, device, secrets: None }
+        Self { server, data_dir, device, secrets: None, notification_poll: PollIntervals::default() }
+    }
+}
+
+/// Reading notifications from the server while the device link cannot bring them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PollIntervals {
+    pub normal: Duration,
+    /// While the app says power is short ([`crate::Client::set_power_saving`]).
+    pub power_saving: Duration,
+}
+
+impl Default for PollIntervals {
+    fn default() -> Self {
+        Self { normal: Duration::from_secs(60), power_saving: Duration::from_secs(5 * 60) }
     }
 }
 

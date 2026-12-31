@@ -64,26 +64,36 @@ pub(super) fn focus() -> Result<Focus> {
     let Some(app) = focused_app(&names)? else {
         return Ok(Focus::default());
     };
-    let default_button = attribute(&app, &names.focused_window)
-        .and_then(as_element)
-        .and_then(|window| attribute(&window, &names.default_button))
-        .and_then(as_element)
-        .and_then(|button| label_of(&button, &names));
-    let focused_button = attribute(&app, &names.focused_element)
-        .and_then(as_element)
-        .filter(|element| {
-            let role = attribute(element, &names.role)
-                .and_then(|v| as_string(&v))
-                .unwrap_or_default();
-            role_of(&role, "").is_some_and(Role::is_pressable)
-        })
-        .and_then(|element| label_of(&element, &names));
+    let window = read(&app, &names.focused_window)?.and_then(as_element);
+    let default_button = match window
+        .map(|w| read(&w, &names.default_button))
+        .transpose()?
+        .flatten()
+    {
+        Some(button) => as_element(button)
+            .map(|b| checked_label(&b, &names))
+            .transpose()?
+            .flatten(),
+        None => None,
+    };
+    let focused = read(&app, &names.focused_element)?.and_then(as_element);
+    let focused_button = match focused {
+        Some(element) if pressable(&element, &names)? => checked_label(&element, &names)?,
+        _ => None,
+    };
     Ok(Focus {
         app: attribute(&app, &names.title).and_then(|v| as_string(&v)),
         executable: executable_of(&app),
         default_button,
         focused_button,
     })
+}
+
+fn pressable(element: &AXUIElement, names: &Names) -> Result<bool> {
+    let role = read(element, &names.role)?
+        .and_then(|v| as_string(&v))
+        .unwrap_or_default();
+    Ok(role_of(&role, "").is_some_and(Role::is_pressable))
 }
 
 /// The app with the keyboard focus. The system-wide element's AXFocusedApplication can come back empty while an app
@@ -156,19 +166,19 @@ pub(super) fn element_at(at: OsPoint) -> Result<Option<RawElement>> {
     let names = Names::new();
     let mut first = None;
     for _ in 0..=MAX_CLIMB {
-        let text = |name: &CFString| {
-            attribute(&element, name)
+        let text = |name: &CFString| -> Result<String> {
+            Ok(read(&element, name)?
                 .and_then(|v| as_string(&v))
-                .unwrap_or_default()
+                .unwrap_or_default())
         };
-        if let Some(role) = role_of(&text(&names.role), &text(&names.subrole)) {
-            let found = reported_at(&element, role, &names);
+        if let Some(role) = role_of(&text(&names.role)?, &text(&names.subrole)?) {
+            let found = reported_at(&element, role, &names)?;
             if role.is_pressable() {
                 return Ok(Some(found));
             }
             first.get_or_insert(found);
         }
-        match attribute(&element, &names.parent).and_then(as_element) {
+        match read(&element, &names.parent)?.and_then(as_element) {
             Some(parent) => element = parent,
             None => break,
         }
@@ -177,7 +187,7 @@ pub(super) fn element_at(at: OsPoint) -> Result<Option<RawElement>> {
 }
 
 /// An element found under a point, described like the walk's elements but without its value, which nothing needs.
-fn reported_at(element: &AXUIElement, role: Role, names: &Names) -> RawElement {
+fn reported_at(element: &AXUIElement, role: Role, names: &Names) -> Result<RawElement> {
     let point = attribute(element, &names.position).and_then(|v| as_point(&v));
     let size = attribute(element, &names.size).and_then(|v| as_size(&v));
     let frame = point.zip(size).map_or(
@@ -189,20 +199,44 @@ fn reported_at(element: &AXUIElement, role: Role, names: &Names) -> RawElement {
         },
         |(p, s)| frame_of(p, s),
     );
-    RawElement {
+    Ok(RawElement {
         role,
-        label: label_of(element, names).unwrap_or_default(),
+        label: checked_label(element, names)?.unwrap_or_default(),
         value: None,
         focused: false,
         frame,
+    })
+}
+
+/// The element's label; an app that does not answer is an error, because a missing label must not pass as harmless.
+fn checked_label(element: &AXUIElement, names: &Names) -> Result<Option<String>> {
+    for name in [&names.title, &names.description] {
+        if let Some(label) = read(element, name)?
+            .and_then(|v| as_string(&v))
+            .filter(|l| !l.trim().is_empty())
+        {
+            return Ok(Some(label));
+        }
+    }
+    Ok(None)
+}
+
+/// An attribute's value, `None` when the element has no such value, and an error when the app does not answer
+/// (CannotComplete after the messaging timeout) or the element is gone.
+fn read(element: &AXUIElement, name: &CFString) -> Result<Option<CFRetained<CFType>>> {
+    match attribute_or_error(element, name) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if is_absent(error) => Ok(None),
+        Err(error) => Err(DeviceError::os(
+            "AXUIElementCopyAttributeValue",
+            format!("AXError {}", error.0),
+        )),
     }
 }
 
-fn label_of(element: &AXUIElement, names: &Names) -> Option<String> {
-    [&names.title, &names.description]
-        .into_iter()
-        .filter_map(|name| attribute(element, name).and_then(|v| as_string(&v)))
-        .find(|label| !label.trim().is_empty())
+/// Errors that mean "there is no such value", as opposed to "the app could not be asked".
+fn is_absent(error: AXError) -> bool {
+    matches!(error, AXError::NoValue | AXError::AttributeUnsupported)
 }
 
 /// The file name of the app's executable, e.g. `Terminal`.
@@ -558,6 +592,15 @@ fn ax_value<T>(value: &CFType, kind: AXValueType, mut out: T) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_app_that_does_not_answer_is_not_an_absent_value() {
+        assert!(is_absent(AXError::NoValue));
+        assert!(is_absent(AXError::AttributeUnsupported));
+        assert!(!is_absent(AXError::CannotComplete));
+        assert!(!is_absent(AXError::APIDisabled));
+        assert!(!is_absent(AXError::InvalidUIElement));
+    }
 
     #[test]
     fn secure_fields_are_password_fields_whatever_their_role() {

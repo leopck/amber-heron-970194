@@ -54,17 +54,33 @@ impl OwnedFrame {
 
 impl CapturedFrame for OwnedFrame {
     fn frame(&self) -> Frame<'_> {
-        Frame { width: self.width, height: self.height, stride: self.stride(), bgra: &self.bgra, dirty: Some(&self.dirty) }
+        Frame {
+            width: self.width,
+            height: self.height,
+            stride: self.stride(),
+            bgra: &self.bgra,
+            dirty: Some(&self.dirty),
+        }
     }
 }
 
 fn whole(source: &SourceFrame<'_>) -> PixelRect {
-    PixelRect { left: 0, top: 0, right: source.width as i32, bottom: source.height as i32 }
+    PixelRect {
+        left: 0,
+        top: 0,
+        right: source.width as i32,
+        bottom: source.height as i32,
+    }
 }
 
 fn wire_rect(rect: &PixelRect) -> Rect {
     // Changed rectangles were clipped to the frame, so none of these is negative.
-    Rect::new(rect.left as u32, rect.top as u32, rect.width() as u32, rect.height() as u32)
+    Rect::new(
+        rect.left as u32,
+        rect.top as u32,
+        rect.width() as u32,
+        rect.height() as u32,
+    )
 }
 
 #[derive(Default)]
@@ -83,7 +99,11 @@ impl FramePool {
     pub fn copy(&mut self, source: &SourceFrame<'_>) -> Arc<OwnedFrame> {
         self.release_unneeded(source);
         let patch_latest = self.first_is_latest && is_free(&self.buffers[0]);
-        let index = if patch_latest { 0 } else { self.free_or_new(source) };
+        let index = if patch_latest {
+            0
+        } else {
+            self.free_or_new(source)
+        };
         let frame = Arc::get_mut(&mut self.buffers[index]).expect("only free buffers are filled");
         if patch_latest {
             for &rect in source.changed {
@@ -101,7 +121,11 @@ impl FramePool {
 
     /// Lets go of free buffers that have another size or exceed [`KEPT_BUFFERS`], keeping the latest one first.
     fn release_unneeded(&mut self, source: &SourceFrame<'_>) {
-        let latest = self.buffers.first().filter(|_| self.first_is_latest).map(Arc::as_ptr);
+        let latest = self
+            .buffers
+            .first()
+            .filter(|_| self.first_is_latest)
+            .map(Arc::as_ptr);
         let mut kept = 0;
         self.buffers.retain(|buffer| {
             if !is_free(buffer) {
@@ -111,15 +135,27 @@ impl FramePool {
             kept += usize::from(keep);
             keep
         });
-        self.first_is_latest = self.buffers.first().is_some_and(|first| Some(Arc::as_ptr(first)) == latest && first.fits(source));
+        self.first_is_latest = self
+            .buffers
+            .first()
+            .is_some_and(|first| Some(Arc::as_ptr(first)) == latest && first.fits(source));
     }
 
     fn free_or_new(&mut self, source: &SourceFrame<'_>) -> usize {
-        if let Some(index) = self.buffers.iter().position(|buffer| is_free(buffer) && buffer.fits(source)) {
+        if let Some(index) = self
+            .buffers
+            .iter()
+            .position(|buffer| is_free(buffer) && buffer.fits(source))
+        {
             return index;
         }
         let len = source.width as usize * BYTES_PER_PIXEL * source.height as usize;
-        self.buffers.push(Arc::new(OwnedFrame { width: source.width, height: source.height, bgra: vec![0; len], dirty: Vec::new() }));
+        self.buffers.push(Arc::new(OwnedFrame {
+            width: source.width,
+            height: source.height,
+            bgra: vec![0; len],
+            dirty: Vec::new(),
+        }));
         self.buffers.len() - 1
     }
 }
@@ -138,7 +174,13 @@ mod tests {
     }
 
     fn source<'a>(bgra: &'a [u8], changed: &'a [PixelRect]) -> SourceFrame<'a> {
-        SourceFrame { width: W, height: H, stride: SOURCE_STRIDE, bgra, changed }
+        SourceFrame {
+            width: W,
+            height: H,
+            stride: SOURCE_STRIDE,
+            bgra,
+            changed,
+        }
     }
 
     fn pixel(frame: &OwnedFrame, x: u32, y: u32) -> u8 {
@@ -146,8 +188,18 @@ mod tests {
         f.bgra[y as usize * f.stride + x as usize * 4]
     }
 
-    const ALL: PixelRect = PixelRect { left: 0, top: 0, right: W as i32, bottom: H as i32 };
-    const TOP_LEFT: PixelRect = PixelRect { left: 0, top: 0, right: 1, bottom: 1 };
+    const ALL: PixelRect = PixelRect {
+        left: 0,
+        top: 0,
+        right: W as i32,
+        bottom: H as i32,
+    };
+    const TOP_LEFT: PixelRect = PixelRect {
+        left: 0,
+        top: 0,
+        right: 1,
+        bottom: 1,
+    };
 
     #[test]
     fn the_first_frame_is_copied_whole_without_the_row_padding() {
@@ -170,7 +222,14 @@ mod tests {
         // which proves that nothing else was copied.
         let second = pool.copy(&source(&source_pixels(2), &[TOP_LEFT]));
         assert_eq!(second.frame().bgra.as_ptr(), first_ptr);
-        assert_eq!((pixel(&second, 0, 0), pixel(&second, 1, 0), pixel(&second, 3, 2)), (2, 1, 1));
+        assert_eq!(
+            (
+                pixel(&second, 0, 0),
+                pixel(&second, 1, 0),
+                pixel(&second, 3, 2)
+            ),
+            (2, 1, 1)
+        );
         assert_eq!(second.frame().dirty, Some(&[Rect::new(0, 0, 1, 1)][..]));
     }
 
@@ -201,8 +260,19 @@ mod tests {
         let mut pool = FramePool::default();
         drop(pool.copy(&source(&source_pixels(1), &[ALL])));
         let bigger = vec![5u8; 8 * 4 * 2];
-        let changed = [PixelRect { left: 0, top: 0, right: 8, bottom: 2 }];
-        let frame = pool.copy(&SourceFrame { width: 8, height: 2, stride: 32, bgra: &bigger, changed: &changed });
+        let changed = [PixelRect {
+            left: 0,
+            top: 0,
+            right: 8,
+            bottom: 2,
+        }];
+        let frame = pool.copy(&SourceFrame {
+            width: 8,
+            height: 2,
+            stride: 32,
+            bgra: &bigger,
+            changed: &changed,
+        });
         assert_eq!((frame.frame().width, frame.frame().height), (8, 2));
         assert!(frame.frame().bgra.iter().all(|&b| b == 5));
     }
@@ -210,7 +280,9 @@ mod tests {
     #[test]
     fn buffers_beyond_the_kept_number_are_released_once_unused_and_the_latest_is_still_patched() {
         let mut pool = FramePool::default();
-        let held: Vec<_> = (0..5).map(|i| pool.copy(&source(&source_pixels(i), &[ALL]))).collect();
+        let held: Vec<_> = (0..5)
+            .map(|i| pool.copy(&source(&source_pixels(i), &[ALL])))
+            .collect();
         assert_eq!(pool.buffers.len(), 5);
         drop(held);
         let next = pool.copy(&source(&source_pixels(9), &[TOP_LEFT]));

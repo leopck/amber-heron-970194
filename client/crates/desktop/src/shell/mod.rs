@@ -11,6 +11,7 @@ pub mod inbox;
 pub mod login;
 pub mod notifications;
 pub mod notify;
+pub mod power;
 #[cfg(feature = "window-pictures")]
 pub mod pictures;
 pub mod preferences;
@@ -49,6 +50,18 @@ pub struct Options {
     /// `--close-windows-after <seconds>`: closes every window after that time, as the person closing them would,
     /// to measure the app idling in the menu bar or notification area.
     pub close_windows_after: Option<std::time::Duration>,
+    pub presence: Presence,
+}
+
+/// How much of the desktop the app takes part in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Presence {
+    /// Tray icon, system notifications, Dock changes and this computer's devices part.
+    #[default]
+    Desktop,
+    /// None of these: nothing shows outside the app's own windows and nothing can ask for a permission. For
+    /// tests that run the app on gpui's headless platform.
+    Headless,
 }
 
 /// Whether the main window should open now.
@@ -71,6 +84,7 @@ pub struct AppData {
     pub dir: PathBuf,
     pub secrets: SecretsLocation,
     pub preferences: Preferences,
+    pub presence: Presence,
 }
 
 impl Global for AppData {}
@@ -99,7 +113,26 @@ pub fn start_with(cx: &mut App, options: Options) -> Result<Start, StartError> {
     cx.set_global(data);
     settings::apply_theme(cx);
     Session::install(cx);
+    if options.presence == Presence::Desktop {
+        join_desktop(cx);
+    }
+    session::restore_saved(on_event, cx);
+    if let Some(delay) = options.close_windows_after {
+        idle::close_windows_after(delay, cx);
+    }
+    let in_background = options.background || (options.presence == Presence::Desktop && launched_at_login());
+    Ok(if in_background { Start::Background } else { Start::OpenWindow })
+}
+
+/// Whether the app shows itself outside its windows (tray, alerts, badge); see [`Presence`].
+fn on_desktop(cx: &App) -> bool {
+    cx.global::<AppData>().presence == Presence::Desktop
+}
+
+/// The tray icon, system notifications and the Dock's following of the windows.
+fn join_desktop(cx: &mut App) {
     idle::install(cx);
+    power::install(cx);
     if let Err(e) = tray::install(on_tray_action, cx) {
         log::error!("the menu-bar icon is not available: {e}");
     }
@@ -107,11 +140,6 @@ pub fn start_with(cx: &mut App, options: Options) -> Result<Start, StartError> {
         log::info!("{e}");
     }
     cx.observe_global::<Session>(show_unread).detach();
-    session::restore_saved(on_event, cx);
-    if let Some(delay) = options.close_windows_after {
-        idle::close_windows_after(delay, cx);
-    }
-    Ok(if options.background || launched_at_login() { Start::Background } else { Start::OpenWindow })
 }
 
 #[cfg(target_os = "macos")]
@@ -131,7 +159,7 @@ fn app_data(options: &Options) -> Result<AppData, StartError> {
         None => (dirs::data_dir().ok_or(StartError::NoDataDir)?.join(APP_DIR), SecretsLocation::System),
     };
     let preferences = Preferences::load(&dir)?;
-    Ok(AppData { dir, secrets, preferences })
+    Ok(AppData { dir, secrets, preferences, presence: options.presence })
 }
 
 /// Changes the preferences and saves them off the UI thread.
@@ -163,15 +191,16 @@ pub fn sign_in(server: Url, username: String, password: String, cx: &mut App) ->
 }
 
 /// `--access-login <server> <login-url>` (debug builds): runs the Cloudflare Access login window on `login_url`
-/// for `server`, prints whether the client got the cookie, and quits.
+/// for `server`, prints whether the client kept a cookie (never its value), and quits.
+#[cfg(debug_assertions)]
 pub fn try_access_login(server: Url, login_url: Url, cx: &mut App) {
     let started = session::start_client(server, on_event, cx);
     cx.spawn(async move |cx: &mut AsyncApp| {
         let outcome = match started.await {
             Ok((_, client)) => {
                 let result = cx.update(|cx| access::log_in(client.clone(), login_url, cx)).await;
-                let cookie = client.web_cookies().into_iter().find(|c| c.name == "CF_Authorization").map(|c| c.value);
-                format!("access login: {result:?}; CF_Authorization kept by the client: {cookie:?}; windows open: {}", cx.update(|cx| cx.windows().len()))
+                let kept = client.web_cookies().iter().any(|c| c.name == "CF_Authorization");
+                format!("access login: {result:?}; CF_Authorization kept by the client: {kept}; windows open: {}", cx.update(|cx| cx.windows().len()))
             }
             Err(e) => format!("access login: {e}"),
         };
@@ -206,10 +235,15 @@ fn save_device_settings(settings: &crate::devices::DeviceSettings, cx: &mut App)
 
 /// Called once the session holds a signed-in client.
 fn signed_in(cx: &mut App) {
-    let Some(client) = Session::client(cx) else { return };
-    let settings = device_settings(&cx.global::<AppData>().preferences.device);
-    crate::devices::init(client, settings, Rc::new(save_device_settings), cx);
     notifications::signed_in(cx);
+    let data = cx.global::<AppData>();
+    if data.presence == Presence::Headless {
+        return;
+    }
+    let settings = device_settings(&data.preferences.device);
+    let Some(client) = Session::client(cx) else { return };
+    crate::devices::init(client, settings, Rc::new(save_device_settings), cx);
+    power::signed_in(cx);
 }
 
 /// Called before the session lets go of its client.

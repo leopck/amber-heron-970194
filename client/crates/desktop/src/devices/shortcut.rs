@@ -78,6 +78,7 @@ impl ShortcutSetting {
             Ok(hotkey) => match crate::app::shortcut::change(cx, hotkey) {
                 Ok(()) => {
                     crate::shell::update_preferences(cx, |preferences| preferences.assistant_shortcut = Some(written.clone()));
+                    super::reserve_assistant_shortcut(cx);
                     None
                 }
                 Err(e) => Some(format!("That shortcut is not available: {e}").into()),
@@ -152,6 +153,13 @@ mod tests {
         let written = from_keystroke(&stroke("a", shift_cmd)).unwrap();
         let parsed: global_hotkey::hotkey::HotKey = written.parse().unwrap();
         assert_eq!(parsed.into_string(), written);
+    }
+
+    #[test]
+    fn the_written_form_names_a_key_combination_the_device_can_reserve() {
+        for written in ["shift+super+Space", "control+alt+KeyK", "shift+control+Digit7"] {
+            assert!(agenthub_device::KeyCombo::parse(written).is_ok(), "{written}");
+        }
     }
 
     #[test]

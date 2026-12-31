@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- web/src/styles.css --bg, dark -->
+    <color name="window">#FF0B0C10</color>
+</resources>

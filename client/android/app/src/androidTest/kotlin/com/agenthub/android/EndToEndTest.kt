@@ -150,7 +150,8 @@ class EndToEndTest {
         }.apply { start() }
         find(By.text("Allow"), timeoutMs = 15_000)
         screenshot("13-approve-prompt")
-        find(By.text("Allow")).click()
+        // Allow takes a tap only 0.8 s after the prompt was drawn.
+        find(By.text("Allow").enabled(true), timeoutMs = 5_000).click()
         call.join(20_000)
         assertTrue("the agent is allowed: $answer", answer?.contains("\"allowed\":true") == true)
     }

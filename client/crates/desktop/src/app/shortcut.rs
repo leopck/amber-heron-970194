@@ -61,8 +61,25 @@ pub fn install(hotkey: HotKey, cx: &mut App) -> Result<(), ShortcutError> {
     Ok(())
 }
 
+/// A shortcut shown in pictures without registering anything with the system.
+#[cfg(feature = "window-pictures")]
+struct ShownForPictures(HotKey);
+
+#[cfg(feature = "window-pictures")]
+impl Global for ShownForPictures {}
+
+/// Makes [`current`] answer `hotkey` without registering it, for pictures of the controls that show it.
+#[cfg(feature = "window-pictures")]
+pub fn show_for_pictures(hotkey: HotKey, cx: &mut App) {
+    cx.set_global(ShownForPictures(hotkey));
+}
+
 /// The shortcut that opens the assistant now.
 pub fn current(cx: &App) -> Option<HotKey> {
+    #[cfg(feature = "window-pictures")]
+    if let Some(shown) = cx.try_global::<ShownForPictures>() {
+        return Some(shown.0);
+    }
     cx.try_global::<Registered>().map(|r| r.current)
 }
 

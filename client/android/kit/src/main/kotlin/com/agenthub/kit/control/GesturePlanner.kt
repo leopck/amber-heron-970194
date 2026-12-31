@@ -33,7 +33,7 @@ class AgentActionPlanner(private val geometry: CaptureGeometry, private val elem
         is AgentAction.Move -> emptyList()
         is AgentAction.Drag -> listOf(drag(point(action.at), geometry.toDisplay(action.toX, action.toY)))
         is AgentAction.Scroll -> swipes(point(action.at), geometry.toDisplayLength(action.dx), geometry.toDisplayLength(action.dy))
-        is AgentAction.Type -> listOf(DeviceStep.TypeText(action.text))
+        is AgentAction.Type -> KeyPlans.typing(action.text)
         is AgentAction.Key -> listOf(KeyPlans.forAgent(action.keys))
         is AgentAction.Open -> listOf(DeviceStep.Open(action.target))
         is AgentAction.Wait -> listOf(DeviceStep.Pause(action.ms.toLong()))

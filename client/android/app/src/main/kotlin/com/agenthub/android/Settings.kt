@@ -36,6 +36,14 @@ class Settings(context: Context) {
         get() = prefs.getBoolean(KEY_KEEP_CONNECTED, true)
         set(value) = prefs.edit { putBoolean(KEY_KEEP_CONNECTED, value) }
 
+    /**
+     * The web views may hold a copy of the login. Written at once (commit), so it is on disk before the cookies are
+     * and survives Android ending the app.
+     */
+    var webLoginHeld: Boolean
+        get() = prefs.getBoolean(KEY_WEB_LOGIN_HELD, false)
+        set(value) = prefs.edit(commit = true) { putBoolean(KEY_WEB_LOGIN_HELD, value) }
+
     private fun newDeviceId(): String {
         val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
         val random = SecureRandom()
@@ -49,5 +57,6 @@ class Settings(context: Context) {
         const val KEY_ALLOW_CONTROL = "allow_control"
         const val KEY_ALLOW_AGENTS = "allow_agents"
         const val KEY_KEEP_CONNECTED = "keep_connected"
+        const val KEY_WEB_LOGIN_HELD = "web_login_held"
     }
 }
