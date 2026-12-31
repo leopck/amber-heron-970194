@@ -129,7 +129,7 @@ final class ScreenshotTests: XCTestCase {
         var pending = [allow, notNow]
         let deadline = Date().addingTimeInterval(Self.systemQuestionsDeadline)
         while !pending.isEmpty, Date() < deadline {
-            if let shown = pending.firstIndex(where: \.exists) {
+            if let shown = pending.firstIndex(where: { $0.exists }) {
                 pending.remove(at: shown).tap()
             } else {
                 Thread.sleep(forTimeInterval: 0.25)
