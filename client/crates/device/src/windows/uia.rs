@@ -5,26 +5,38 @@
 //! UI Automation runs on a thread of its own in the multithreaded apartment, per-monitor DPI aware so bounds are
 //! physical pixels, and with connection and transaction timeouts so an app that hangs costs seconds, not forever.
 
-use std::sync::{Mutex, PoisonError, mpsc};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::Duration;
 
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, VARIANT_FALSE, VARIANT_TRUE, WPARAM};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, VARIANT_FALSE, VARIANT_TRUE, WPARAM};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+};
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_I4, VariantClear};
 use windows::Win32::UI::Accessibility::{
-    AutomationElementMode_None, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition,
-    IUIAutomationElement, TreeScope_Descendants, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_HasKeyboardFocusPropertyId,
-    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId, UIA_PROPERTY_ID,
-    UIA_ValueValuePropertyId,
+    AutomationElementMode, AutomationElementMode_Full, AutomationElementMode_None, CUIAutomation8,
+    IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition,
+    IUIAutomationElement, IUIAutomationTreeWalker, TreeScope_Descendants,
+    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_HasKeyboardFocusPropertyId,
+    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
+    UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DC_HASDEFID, DM_GETDEFID, EnumWindows, GetClassNameW, GetDlgItem, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+    DC_HASDEFID, DM_GETDEFID, EnumWindows, GetClassNameW, GetDlgItem, GetForegroundWindow,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, SMTO_ABORTIFHUNG,
+    SendMessageTimeoutW,
 };
 use windows::core::BOOL;
 
 use super::display::PhysicalPixels;
-use super::elements::{UiaElement, control_type, is_pressable, raw_elements, without_access_key};
+use super::elements::{
+    UiaElement, control_type, element_under_click, is_pressable, raw_elements, without_access_key,
+};
 use super::process;
+use crate::elements::RawElement;
 use crate::geometry::OsRect;
 use crate::platform::{Focus, Foreground};
 
@@ -33,6 +45,10 @@ const CONNECTION_TIMEOUT_MS: u32 = 2000;
 const TRANSACTION_TIMEOUT_MS: u32 = 3000;
 /// Longest window title passed on, in UTF-16 units.
 const MAX_TITLE_UNITS: usize = 512;
+/// How many parents `element_at` looks through: a label inside a link inside a list item is about as deep as it gets.
+const MAX_CLIMB: usize = 4;
+/// Processes whose names `focus` remembers before starting over.
+const MAX_REMEMBERED_PROCESSES: usize = 256;
 /// The window class of standard Win32 dialogs, the only windows whose `DM_GETDEFID` is known to mean "default button".
 const DIALOG_CLASS: &str = "#32770";
 /// How long a dialog may take to name its default button; a hung app must not stall the agent.
@@ -46,7 +62,23 @@ pub enum UiaError {
     Thread(#[from] std::io::Error),
     #[error("the UI Automation thread ended")]
     Ended,
+    #[error("an app did not answer UI Automation within {0:?}")]
+    TimedOut(Duration),
+    #[error(
+        "UI Automation is unavailable: earlier requests are still stuck in an app that does not answer"
+    )]
+    Stuck,
 }
+
+/// At most this many UI Automation threads exist at once, the current one included. Each abandoned one waits inside an
+/// app that hangs; beyond this, elements are reported unavailable until one of them returns.
+const MAX_THREADS: usize = 3;
+
+/// The longest a caller waits for the elements of the app in front; windows are read one by one, each bounded by the
+/// transaction timeout, so a slow but working app still fits.
+const FOREGROUND_DEADLINE: Duration = Duration::from_secs(8);
+/// The longest a check before a click or Enter waits: it runs before every risky step and must stay quick.
+const CHECK_DEADLINE: Duration = Duration::from_secs(2);
 
 /// Work for the UI Automation thread, given its session or the error that kept the session from opening.
 type Job = Box<dyn FnOnce(Result<&Session, &windows::core::Error>) + Send>;
@@ -54,45 +86,101 @@ type Job = Box<dyn FnOnce(Result<&Session, &windows::core::Error>) + Send>;
 /// The UI Automation thread, started on first use and again if it ever ended.
 #[derive(Default)]
 pub struct Automation {
-    jobs: Mutex<Option<mpsc::Sender<Job>>>,
+    /// The current thread's queue; shared so a caller that gave up can tell whether it is still the current one.
+    jobs: Mutex<Option<Arc<mpsc::Sender<Job>>>>,
+    /// UI Automation threads that have not ended yet, abandoned ones included.
+    threads: Arc<AtomicUsize>,
 }
 
 impl Automation {
     /// The app in front, its window title and its interactable elements on `display`, at most `limit`.
     pub fn foreground(&self, display: OsRect, limit: usize) -> Result<Foreground, UiaError> {
-        self.run(move |session| session.foreground(display, limit))
+        self.run(FOREGROUND_DEADLINE, move |session| {
+            session.foreground(display, limit)
+        })
     }
 
     /// The app in front and the buttons that Enter or Space would press there, read without walking any tree.
     pub fn focus(&self) -> Result<Focus, UiaError> {
-        self.run(Session::focus)
+        self.run(CHECK_DEADLINE, Session::focus)
     }
 
-    /// Runs `work` on the UI Automation thread and waits for its answer.
-    fn run<T: Send + 'static>(&self, work: impl FnOnce(&Session) -> Result<T, UiaError> + Send + 'static) -> Result<T, UiaError> {
+    /// The button, link or menu item a click at `point` (virtual-desktop pixels) would press, if any.
+    pub fn element_at(&self, point: POINT) -> Result<Option<RawElement>, UiaError> {
+        self.run(CHECK_DEADLINE, move |session| session.element_at(point))
+    }
+
+    /// Runs `work` on the UI Automation thread and waits at most `deadline` for its answer. A thread that is still
+    /// busy then (an app that hangs inside a UI Automation call) is left to finish on its own, and the next call starts
+    /// a fresh one, so a stuck app costs each caller at most the deadline.
+    fn run<T: Send + 'static>(
+        &self,
+        deadline: Duration,
+        work: impl FnOnce(&Session) -> Result<T, UiaError> + Send + 'static,
+    ) -> Result<T, UiaError> {
         let (answer, answered) = mpsc::sync_channel(1);
         let job: Job = Box::new(move |session| {
-            let result = session.map_err(|error| UiaError::Com(error.clone())).and_then(work);
+            let result = session
+                .map_err(|error| UiaError::Com(error.clone()))
+                .and_then(work);
             // The asker may have given up; then nobody needs the answer.
             let _ = answer.send(result);
         });
         let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
         let sender = match jobs.as_ref() {
-            Some(sender) => sender.clone(),
-            None => jobs.insert(start_thread()?).clone(),
+            Some(sender) => Arc::clone(sender),
+            None if self.threads.load(Ordering::Acquire) >= MAX_THREADS => {
+                return Err(UiaError::Stuck);
+            }
+            None => Arc::clone(jobs.insert(Arc::new(start_thread(Arc::clone(&self.threads))?))),
         };
         if sender.send(job).is_err() {
             *jobs = None;
             return Err(UiaError::Ended);
         }
         drop(jobs);
-        answered.recv().map_err(|mpsc::RecvError| UiaError::Ended)?
+        match answered.recv_timeout(deadline) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.abandon(&sender);
+                Err(UiaError::TimedOut(deadline))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(UiaError::Ended),
+        }
+    }
+
+    /// Forgets the thread behind `stuck`, unless another caller already replaced it. Its queued jobs are dropped with
+    /// it once it finishes, which their callers see as `Ended` or as their own timeout.
+    fn abandon(&self, stuck: &Arc<mpsc::Sender<Job>>) {
+        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        if jobs
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, stuck))
+        {
+            *jobs = None;
+        }
     }
 }
 
-fn start_thread() -> Result<mpsc::Sender<Job>, UiaError> {
+/// Counts a UI Automation thread from its start until it ends, however it ends.
+struct ThreadCount(Arc<AtomicUsize>);
+
+impl Drop for ThreadCount {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn start_thread(threads: Arc<AtomicUsize>) -> Result<mpsc::Sender<Job>, UiaError> {
     let (sender, receiver) = mpsc::channel::<Job>();
-    std::thread::Builder::new().name("agenthub-ui-automation".into()).spawn(move || automation_thread(&receiver))?;
+    threads.fetch_add(1, Ordering::AcqRel);
+    let count = ThreadCount(threads);
+    std::thread::Builder::new()
+        .name("agenthub-ui-automation".into())
+        .spawn(move || {
+            let _count = count;
+            automation_thread(&receiver);
+        })?;
     Ok(sender)
 }
 
@@ -139,7 +227,12 @@ fn cached_string(element: &IUIAutomationElement, property: UIA_PROPERTY_ID) -> O
 }
 
 fn os_rect(rect: RECT) -> OsRect {
-    OsRect { x: f64::from(rect.left), y: f64::from(rect.top), w: f64::from(rect.right - rect.left), h: f64::from(rect.bottom - rect.top) }
+    OsRect {
+        x: f64::from(rect.left),
+        y: f64::from(rect.top),
+        w: f64::from(rect.right - rect.left),
+        h: f64::from(rect.bottom - rect.top),
+    }
 }
 
 fn uia_element(element: &IUIAutomationElement) -> windows::core::Result<UiaElement> {
@@ -158,10 +251,24 @@ fn uia_element(element: &IUIAutomationElement) -> windows::core::Result<UiaEleme
     }
 }
 
+/// A program's name for a person and its file name, the two things `focus` reports about it.
+#[derive(Clone)]
+struct ProcessNames {
+    display: Option<String>,
+    executable: Option<String>,
+}
+
 struct Session {
     automation: IUIAutomation,
+    /// For snapshots: no live references to the elements.
     cache: IUIAutomationCacheRequest,
+    /// For `element_at`, which walks from the element to its parents and so needs live references.
+    walk_cache: IUIAutomationCacheRequest,
+    walker: IUIAutomationTreeWalker,
     condition: IUIAutomationCondition,
+    /// Names by process id and start time, so the focus check before every click or Enter reads no program file. Only
+    /// this thread uses it.
+    names: RefCell<HashMap<(u32, u64), ProcessNames>>,
 }
 
 impl Session {
@@ -169,18 +276,31 @@ impl Session {
         // SAFETY: COM is initialised for this thread, which lives as long as these objects.
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-            let automation: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+            let automation: IUIAutomation =
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
             let timeouts: IUIAutomation2 = windows::core::Interface::cast(&automation)?;
             timeouts.SetConnectionTimeout(CONNECTION_TIMEOUT_MS)?;
             timeouts.SetTransactionTimeout(TRANSACTION_TIMEOUT_MS)?;
-            let cache = Self::cache_request(&automation)?;
+            let cache = Self::cache_request(&automation, AutomationElementMode_None)?;
+            let walk_cache = Self::cache_request(&automation, AutomationElementMode_Full)?;
+            let walker = automation.ControlViewWalker()?;
             let condition = Self::condition(&automation)?;
-            Ok(Self { automation, cache, condition })
+            Ok(Self {
+                automation,
+                cache,
+                walk_cache,
+                walker,
+                condition,
+                names: RefCell::default(),
+            })
         }
     }
 
-    /// Every property `uia_element` reads, and no live references to the elements: an answer is a snapshot.
-    unsafe fn cache_request(automation: &IUIAutomation) -> windows::core::Result<IUIAutomationCacheRequest> {
+    /// Every property `uia_element` reads, with live references to the elements or without them (`mode`).
+    unsafe fn cache_request(
+        automation: &IUIAutomation,
+        mode: AutomationElementMode,
+    ) -> windows::core::Result<IUIAutomationCacheRequest> {
         // SAFETY: calls on a valid automation object.
         unsafe {
             let cache = automation.CreateCacheRequest()?;
@@ -196,22 +316,30 @@ impl Session {
             ] {
                 cache.AddProperty(property)?;
             }
-            cache.SetAutomationElementMode(AutomationElementMode_None)?;
+            cache.SetAutomationElementMode(mode)?;
             Ok(cache)
         }
     }
 
     /// Control elements of an interactable type that are on screen, evaluated inside the app.
-    unsafe fn condition(automation: &IUIAutomation) -> windows::core::Result<IUIAutomationCondition> {
+    unsafe fn condition(
+        automation: &IUIAutomation,
+    ) -> windows::core::Result<IUIAutomationCondition> {
         // SAFETY: calls on a valid automation object; the VARIANTs own no resources.
         unsafe {
             let types = control_type::INTERACTABLE
                 .iter()
-                .map(|&id| automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &i32_variant(id)).map(Some))
+                .map(|&id| {
+                    automation
+                        .CreatePropertyCondition(UIA_ControlTypePropertyId, &i32_variant(id))
+                        .map(Some)
+                })
                 .collect::<windows::core::Result<Vec<_>>>()?;
             let interactable = automation.CreateOrConditionFromNativeArray(&types)?;
-            let on_screen = automation.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &bool_variant(false))?;
-            let visible_controls = automation.CreateAndCondition(&automation.ControlViewCondition()?, &on_screen)?;
+            let on_screen = automation
+                .CreatePropertyCondition(UIA_IsOffscreenPropertyId, &bool_variant(false))?;
+            let visible_controls =
+                automation.CreateAndCondition(&automation.ControlViewCondition()?, &on_screen)?;
             automation.CreateAndCondition(&visible_controls, &interactable)
         }
     }
@@ -230,30 +358,80 @@ impl Session {
                 elements.extend(found);
             }
         }
-        Ok(Foreground { app: pid.and_then(process::display_name), title: window_title(front), elements: raw_elements(elements, display, limit) })
+        Ok(Foreground {
+            app: pid.and_then(process::display_name),
+            title: window_title(front),
+            elements: raw_elements(elements, display, limit),
+        })
     }
 
     fn focus(&self) -> Result<Focus, UiaError> {
         // SAFETY: plain query.
         let front = unsafe { GetForegroundWindow() };
-        let pid = window_process(front);
+        let names = window_process(front).map(|pid| self.process_names(pid));
+        let (app, executable) =
+            names.map_or((None, None), |names| (names.display, names.executable));
         Ok(Focus {
-            app: pid.and_then(process::display_name),
-            executable: pid.and_then(process::executable_name),
+            app,
+            executable,
             default_button: dialog_default_button(front),
-            focused_button: self.focused_button(),
+            focused_button: self.focused_button()?,
         })
     }
 
-    /// The label of the focused element when Enter or Space would press it; one cached request.
-    fn focused_button(&self) -> Option<String> {
+    /// The names of process `pid`, remembered by id and start time: a later process with the same id (ids are reused)
+    /// is looked up afresh, which matters because the terminal check goes by the executable's name.
+    fn process_names(&self, pid: u32) -> ProcessNames {
+        let read = || ProcessNames {
+            display: process::display_name(pid),
+            executable: process::executable_name(pid),
+        };
+        let Some(started) = process::start_time(pid) else {
+            return read();
+        };
+        let mut names = self.names.borrow_mut();
+        if names.len() > MAX_REMEMBERED_PROCESSES {
+            names.clear();
+        }
+        names.entry((pid, started)).or_insert_with(read).clone()
+    }
+
+    /// What a click at `point` (virtual-desktop pixels) would press: the element there and up to [`MAX_CLIMB`] of its
+    /// parents, chosen by `element_under_click`. Any failure to read them is an error, never "nothing there": the
+    /// check before a click asks the person when it cannot see what the click would press.
+    fn element_at(&self, point: POINT) -> Result<Option<RawElement>, UiaError> {
+        let mut path = Vec::with_capacity(MAX_CLIMB + 1);
         // SAFETY: calls on valid UI Automation objects of this thread, reading properties the cache request asked for.
         unsafe {
-            let focused = self.automation.GetFocusedElementBuildCache(&self.cache).ok()?;
-            if !is_pressable(focused.CachedControlType().ok()?.0) {
-                return None;
+            let mut element = self
+                .automation
+                .ElementFromPointBuildCache(point, &self.walk_cache)?;
+            for _ in 0..=MAX_CLIMB {
+                path.push(uia_element(&element)?);
+                match self
+                    .walker
+                    .GetParentElementBuildCache(&element, &self.walk_cache)
+                {
+                    Ok(parent) => element = parent,
+                    // The root has no parent: the walker answers with no element and no failure code.
+                    Err(error) if error.code().is_ok() => break,
+                    Err(error) => return Err(error.into()),
+                }
             }
-            Some(focused.CachedName().ok()?.to_string())
+        }
+        Ok(element_under_click(path))
+    }
+
+    /// The label of the focused element when Enter or Space would press it; one cached request. A failure to read it is
+    /// an error, so the check before Enter or Space asks instead of assuming nothing is pressed.
+    fn focused_button(&self) -> Result<Option<String>, UiaError> {
+        // SAFETY: calls on valid UI Automation objects of this thread, reading properties the cache request asked for.
+        unsafe {
+            let focused = self.automation.GetFocusedElementBuildCache(&self.cache)?;
+            if !is_pressable(focused.CachedControlType()?.0) {
+                return Ok(None);
+            }
+            Ok(Some(focused.CachedName()?.to_string()))
         }
     }
 
@@ -261,11 +439,15 @@ impl Session {
         // SAFETY: calls on valid UI Automation objects of this thread.
         unsafe {
             let root = self.automation.ElementFromHandle(window)?;
-            let found = root.FindAllBuildCache(TreeScope_Descendants, &self.condition, &self.cache)?;
+            let found =
+                root.FindAllBuildCache(TreeScope_Descendants, &self.condition, &self.cache)?;
             let count = found.Length()?;
             let mut elements = Vec::with_capacity(count.max(0) as usize);
             for index in 0..count {
-                if let Ok(element) = found.GetElement(index).and_then(|element| uia_element(&element)) {
+                if let Ok(element) = found
+                    .GetElement(index)
+                    .and_then(|element| uia_element(&element))
+                {
                     elements.push(element);
                 }
             }
@@ -296,7 +478,17 @@ fn dialog_default_button(window: HWND) -> Option<String> {
     }
     let mut answer = 0usize;
     // SAFETY: DM_GETDEFID has no pointer parameters; the timeout keeps a hung dialog from blocking this thread.
-    let sent = unsafe { SendMessageTimeoutW(window, DM_GETDEFID, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, DIALOG_ANSWER_MS, Some(&mut answer)) };
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            window,
+            DM_GETDEFID,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            DIALOG_ANSWER_MS,
+            Some(&mut answer),
+        )
+    };
     let (high, id) = ((answer >> 16) & 0xFFFF, answer & 0xFFFF);
     if sent.0 == 0 || high != DC_HASDEFID as usize {
         return None;
@@ -337,10 +529,19 @@ unsafe extern "system" fn collect_window(window: HWND, walk: LPARAM) -> BOOL {
 /// The visible top-level windows of the app in front that lie above its main window (its open menus, drop-downs and
 /// dialogs), topmost first, followed by the main window itself. `EnumWindows` lists windows from the top down.
 fn windows_on_top_of(front: HWND, pid: Option<u32>) -> Vec<HWND> {
-    let mut walk = WindowWalk { front, pid, found: Vec::new() };
+    let mut walk = WindowWalk {
+        front,
+        pid,
+        found: Vec::new(),
+    };
     // SAFETY: the callback only touches `walk`, which outlives the call. Stopping early makes EnumWindows report an
     // error that means nothing here.
-    let _ = unsafe { EnumWindows(Some(collect_window), LPARAM(&mut walk as *mut WindowWalk as isize)) };
+    let _ = unsafe {
+        EnumWindows(
+            Some(collect_window),
+            LPARAM(&mut walk as *mut WindowWalk as isize),
+        )
+    };
     if walk.found.last() != Some(&front) {
         walk.found.push(front);
     }

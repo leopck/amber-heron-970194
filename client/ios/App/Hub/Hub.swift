@@ -18,6 +18,8 @@ final class Hub {
 
     private(set) var phase: Phase = .starting
     private(set) var connection: HubConnectionState = .connecting
+    /// The server's DEVICE_CONTROL switch; viewing, agents and the assistant are refused while it is off.
+    private(set) var deviceControlAllowed = false
     private(set) var meta: HubMeta?
     /// Set when Cloudflare Access wants a login before the server can be reached.
     var accessLogin: URL?
@@ -30,6 +32,7 @@ final class Hub {
     private(set) var client: HubClient?
     private var openConversations: [String: WeakConversation] = [:]
     private var eventTask: Task<Void, Never>?
+    @ObservationIgnored private var powerObserver: NSObjectProtocol?
 
     init(settings: SharedSettings) {
         self.settings = settings
@@ -119,13 +122,26 @@ final class Hub {
 
     private func signedIn(_ user: HubUser, with client: HubClient) {
         phase = .signedIn(user)
+        followLowPowerMode(client)
         devices.attach(client)
         notifications.attach(client)
         client.setHost(host: AppDeviceHost())
         PushRegistrar.shared.attach(client)
     }
 
+    /// Without the device link, core asks for notifications every minute; in Low Power Mode every five.
+    private func followLowPowerMode(_ client: HubClient) {
+        client.setPowerSaving(saving: ProcessInfo.processInfo.isLowPowerModeEnabled)
+        powerObserver = NotificationCenter.default.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main
+        ) { [weak client] _ in
+            client?.setPowerSaving(saving: ProcessInfo.processInfo.isLowPowerModeEnabled)
+        }
+    }
+
     private func tearDown() {
+        if let powerObserver { NotificationCenter.default.removeObserver(powerObserver) }
+        powerObserver = nil
         eventTask?.cancel()
         eventTask = nil
         devices.detach()
@@ -140,14 +156,19 @@ final class Hub {
         switch event {
         case .connection(let state):
             connection = state
+            deviceControlAllowed = client?.serverAllowsDeviceControl() ?? false
             if case .needsAccessLogin(let url) = state { accessLogin = URL(string: url) }
         case .conversation(let id, let page):
             conversation(id)?.applyNewest(page)
+        case .indexGrew:
+            // The chat list pages through history with `earlierTurns` as the person scrolls up, so a longer index
+            // changes nothing on screen.
+            break
         case .turn(let conversationID, let turn, let change):
             conversation(conversationID)?.apply(turn, change: change)
         case .notification(let notification):
             notifications.received(notification)
-            LocalNotifier.announce(notification)
+            if notification.status == .unread { LocalNotifier.announce(notification) }
         case .devices(let list):
             devices.update(list)
         case .screenChanged(let session):

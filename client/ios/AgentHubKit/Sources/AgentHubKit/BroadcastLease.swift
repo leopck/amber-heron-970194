@@ -39,4 +39,6 @@ public struct BroadcastLease: Equatable, Sendable {
 public enum BroadcastSignal: String, Sendable, CaseIterable {
     case started = "com.agenthub.broadcast.started"
     case ended = "com.agenthub.broadcast.ended"
+    /// From the app to the extension: stop every agent on this device now.
+    case stopAgents = "com.agenthub.broadcast.stop-agents"
 }

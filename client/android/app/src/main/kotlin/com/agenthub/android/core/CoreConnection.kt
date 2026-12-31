@@ -36,9 +36,9 @@ class CoreConnection(private val context: Context, private val settings: Setting
     private val _hosting = MutableStateFlow<HostingIndicator>(HostingIndicator.Nobody)
     val hosting: StateFlow<HostingIndicator> = _hosting.asStateFlow()
 
-    private val _signedOut = MutableStateFlow(false)
-    /** The login ended; the app shows the sign-in screen. */
-    val signedOut: StateFlow<Boolean> = _signedOut.asStateFlow()
+    private val _signedIn = MutableStateFlow(false)
+    /** A login is in place; without one the app shows the sign-in screen. */
+    val signedIn: StateFlow<Boolean> = _signedIn.asStateFlow()
 
     // Every turn event carries the whole turn, so one dropped under a burst is healed by the next.
     private val _events = MutableSharedFlow<CoreEvent>(extraBufferCapacity = 512, onBufferOverflow = BufferOverflow.DROP_OLDEST)
@@ -50,10 +50,10 @@ class CoreConnection(private val context: Context, private val settings: Setting
 
     val host = PhoneHostImpl(context, settings)
 
-    fun start(server: ServerAddress) {
-        _core.value?.let { return }
-        _signedOut.value = false
-        _core.value = CoreBridge.create(
+    /** Starts the core for `server`, restoring a saved login. Returns the running core. */
+    fun start(server: ServerAddress): CoreApi {
+        _core.value?.let { return it }
+        val core = CoreBridge.create(
             context = context,
             server = server,
             device = DeviceDescription(settings.deviceId, settings.deviceName, settings.allowControl, settings.allowAgents),
@@ -61,13 +61,22 @@ class CoreConnection(private val context: Context, private val settings: Setting
             host = host,
             onEvent = ::onEvent,
         )
+        core.setPowerSaving(context.getSystemService(android.os.PowerManager::class.java).isPowerSaveMode)
+        _core.value = core
+        _signedIn.value = core.isSignedIn()
         if (settings.keepConnected) DeviceConnectionService.start(context)
+        return core
+    }
+
+    fun signedIn() {
+        _signedIn.value = true
     }
 
     /** Signed out or the server changed: the core is dropped with its connection. */
     fun stop() {
         (_core.value as? AutoCloseable)?.close()
         _core.value = null
+        _signedIn.value = false
         _state.value = ConnectionState.Disabled
         DeviceConnectionService.stop(context)
     }
@@ -80,11 +89,13 @@ class CoreConnection(private val context: Context, private val settings: Setting
                 _hosting.value = HostingIndicator.of(event.sessions)
                 DeviceConnectionService.update(context)
             }
-            is CoreEvent.NotificationArrived ->
-                if (event.notification.conversationId == null || event.notification.conversationId != visibleConversation) {
+            // The same notification comes again when its status changes (read, answered, dismissed elsewhere).
+            is CoreEvent.NotificationArrived -> when {
+                event.notification.read -> Notifications.cancel(context, event.notification.id.hashCode())
+                event.notification.conversationId == null || event.notification.conversationId != visibleConversation ->
                     Notifications.post(context, event.notification)
-                }
-            CoreEvent.SignedOut -> _signedOut.value = true
+            }
+            CoreEvent.SignedOut -> _signedIn.value = false
             else -> Unit
         }
         _events.tryEmit(event)

@@ -1,16 +1,21 @@
+import AgentHubKit
 import SwiftUI
 import WebKit
 
 /// The House, `<server>/house/`, signed in with the app's login. The web view keeps no data of its own: the cookies
-/// are handed over each time it opens, from the login the core holds.
+/// are handed over each time it opens, from the login the core holds. It stays on the server's origin, so the login
+/// never reaches another site; web links elsewhere open in Safari.
 struct HouseView: UIViewRepresentable {
     let url: URL
     let cookies: [HTTPCookie]
+
+    func makeCoordinator() -> OriginGuard { OriginGuard(server: url) }
 
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         let webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.navigationDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
         webView.isInspectable = isDebugBuild
         Task { @MainActor in
@@ -23,24 +28,62 @@ struct HouseView: UIViewRepresentable {
     func updateUIView(_ webView: WKWebView, context: Context) {}
 }
 
-/// Cloudflare Access in front of the server wants a login in a browser. This shows its page and, once Access set its
-/// `CF_Authorization` cookie for the server, hands the cookie's value back.
-struct AccessLoginView: UIViewRepresentable {
+@MainActor
+final class OriginGuard: NSObject, WKNavigationDelegate {
+    private let server: URL
+
+    init(server: URL) {
+        self.server = server
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+        guard let target = action.request.url else { return .cancel }
+        if ServerAddress.isSameOrigin(target, as: server) { return .allow }
+        if action.targetFrame?.isMainFrame != false, let external = ServerAddress.linkTarget(target, server: server) {
+            await UIApplication.shared.open(external)
+        }
+        return .cancel
+    }
+}
+
+/// Cloudflare Access in front of the server wants a login in a browser. Any site may be visited on the way (Access
+/// sends people to identity providers such as Google), and the window shows which host is open. The
+/// `CF_Authorization` cookie is taken only once the login has come back to the server's own origin.
+struct AccessLoginWindow: View {
+    let loginURL: URL
+    let server: URL
+    let onCookie: @MainActor (String) -> Void
+    @State private var host = ""
+
+    var body: some View {
+        AccessLoginView(loginURL: loginURL, server: server, onHost: { host = $0 }, onCookie: onCookie)
+            .navigationTitle("Cloudflare Access")
+            .navigationBarTitleDisplayMode(.inline)
+            .safeAreaInset(edge: .top) {
+                Label(host, systemImage: server.host() == host ? "lock.fill" : "globe")
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity).padding(.vertical, 4).background(.bar)
+            }
+    }
+}
+
+private struct AccessLoginView: UIViewRepresentable {
     static let cookieName = "CF_Authorization"
 
     let loginURL: URL
-    let serverHost: String
+    let server: URL
+    let onHost: @MainActor (String) -> Void
     let onCookie: @MainActor (String) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(serverHost: serverHost, onCookie: onCookie)
+        Coordinator(server: server, onHost: onHost, onCookie: onCookie)
     }
 
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
-        context.coordinator.observe(configuration.websiteDataStore.httpCookieStore)
         let webView = WKWebView(frame: .zero, configuration: configuration)
+        webView.navigationDelegate = context.coordinator
         webView.load(URLRequest(url: loginURL))
         return webView
     }
@@ -48,37 +91,38 @@ struct AccessLoginView: UIViewRepresentable {
     func updateUIView(_ webView: WKWebView, context: Context) {}
 
     @MainActor
-    final class Coordinator: NSObject, WKHTTPCookieStoreObserver {
-        private let serverHost: String
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        private let server: URL
+        private let onHost: @MainActor (String) -> Void
         private let onCookie: @MainActor (String) -> Void
-        private var cookieStore: WKHTTPCookieStore?
         private var delivered = false
 
-        init(serverHost: String, onCookie: @escaping @MainActor (String) -> Void) {
-            self.serverHost = serverHost
+        init(server: URL, onHost: @escaping @MainActor (String) -> Void, onCookie: @escaping @MainActor (String) -> Void) {
+            self.server = server
+            self.onHost = onHost
             self.onCookie = onCookie
         }
 
-        func observe(_ store: WKHTTPCookieStore) {
-            cookieStore = store
-            store.add(self)
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            onHost(webView.url?.host() ?? "")
         }
 
-        nonisolated func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
-            Task { @MainActor in await self.deliverAccessCookie() }
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            guard !delivered, let url = webView.url, ServerAddress.isSameOrigin(url, as: server) else { return }
+            Task { await deliverAccessCookie(from: webView.configuration.websiteDataStore.httpCookieStore) }
         }
 
-        private func deliverAccessCookie() async {
-            guard !delivered, let cookies = await cookieStore?.allCookies(),
-                  let cookie = cookies.first(where: isAccessCookie) else { return }
+        private func deliverAccessCookie(from store: WKHTTPCookieStore) async {
+            let cookies = await store.allCookies()
+            guard !delivered, let cookie = cookies.first(where: isServersAccessCookie) else { return }
             delivered = true
             onCookie(cookie.value)
         }
 
-        private func isAccessCookie(_ cookie: HTTPCookie) -> Bool {
-            guard cookie.name == AccessLoginView.cookieName else { return false }
-            let domain = cookie.domain.hasPrefix(".") ? String(cookie.domain.dropFirst()) : cookie.domain
-            return serverHost == domain || serverHost.hasSuffix(".\(domain)")
+        private func isServersAccessCookie(_ cookie: HTTPCookie) -> Bool {
+            guard cookie.name == AccessLoginView.cookieName, let host = server.host()?.lowercased() else { return false }
+            let domain = (cookie.domain.hasPrefix(".") ? String(cookie.domain.dropFirst()) : cookie.domain).lowercased()
+            return host == domain || host.hasSuffix(".\(domain)")
         }
     }
 }

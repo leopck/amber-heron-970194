@@ -51,3 +51,17 @@ struct ChatTimelineTests {
         #expect(!ScrollFollow.isAtBottom(contentHeight: 5000, offsetY: 3000, viewportHeight: 800, bottomInset: 0))
     }
 }
+
+struct FrameStatsTests {
+    @Test func summarisesFrameTimesAndLateFrames() {
+        var stats = FrameStats()
+        for _ in 0..<18 { stats.record(intervalSeconds: 1.0 / 60) }
+        stats.record(intervalSeconds: 0.050)
+        stats.record(intervalSeconds: 0.020)
+        #expect(stats.summary(budgetSeconds: 1.0 / 60) == "frames 20, median 16.7 ms, p95 20.0 ms, max 50.0 ms, over 1.5x budget 1")
+    }
+
+    @Test func saysSoWhenNothingWasRecorded() {
+        #expect(FrameStats().summary(budgetSeconds: 1.0 / 60) == "no frames")
+    }
+}

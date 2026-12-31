@@ -83,13 +83,15 @@ final class PushRegistrar: NSObject, UNUserNotificationCenterDelegate {
 
 /// Hands the person's Allow or Refuse for an agent back to the broadcast extension, which waits for it.
 enum ApprovalRelay {
-    static let category = UNNotificationCategory(
-        identifier: AgentApproval.category,
-        actions: [
-            UNNotificationAction(identifier: AgentApproval.allowAction, title: String(localized: "Allow"), options: [.authenticationRequired]),
-            UNNotificationAction(identifier: AgentApproval.refuseAction, title: String(localized: "Refuse"), options: [.destructive]),
-        ],
-        intentIdentifiers: [], options: [.customDismissAction])
+    static var category: UNNotificationCategory {
+        UNNotificationCategory(
+            identifier: AgentApproval.category,
+            actions: [
+                UNNotificationAction(identifier: AgentApproval.allowAction, title: String(localized: "Allow"), options: [.authenticationRequired]),
+                UNNotificationAction(identifier: AgentApproval.refuseAction, title: String(localized: "Refuse"), options: [.destructive]),
+            ],
+            intentIdentifiers: [], options: [.customDismissAction])
+    }
 
     /// Anything but Allow, including dismissing the notification, refuses.
     static func decide(_ request: String, allowed: Bool, in settings: SharedSettings) {
@@ -106,6 +108,7 @@ enum LocalNotifier {
     private static let rememberedCount = 200
 
     static func announce(_ notification: HubNotification) {
+        // Catch-ups after a reconnect repeat notifications; each one is shown once.
         guard !PushRegistrar.shared.pushEnabled, UIApplication.shared.applicationState != .active,
               !wasAnnounced(notification.id) else { return }
         let content = UNMutableNotificationContent()

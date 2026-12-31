@@ -35,7 +35,8 @@ final class RemoteScreenRenderer: NSObject, MTKViewDelegate {
     private var texture: MTLTexture
     private var mipmapsStale = true
     var viewport: RemoteViewport
-    /// Called once a drawn picture is on the display; the core then acknowledges it to the remote device.
+    /// Called once a changed picture is on the display (on a simulator: once it is drawn); the core then acknowledges
+    /// it to the remote device.
     var onPresented: (@Sendable () -> Void)?
     private var acknowledgeNextDraw = false
 
@@ -79,15 +80,13 @@ final class RemoteScreenRenderer: NSObject, MTKViewDelegate {
         view.setNeedsDisplay()
     }
 
-    nonisolated func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
-        MainActor.assumeIsolated {
-            viewport = RemoteViewport(screen: viewport.screen, bounds: view.bounds.size)
-            view.setNeedsDisplay()
-        }
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        viewport = RemoteViewport(screen: viewport.screen, bounds: view.bounds.size)
+        view.setNeedsDisplay()
     }
 
-    nonisolated func draw(in view: MTKView) {
-        MainActor.assumeIsolated { render(in: view) }
+    func draw(in view: MTKView) {
+        render(in: view)
     }
 
     private func render(in view: MTKView) {
@@ -106,7 +105,12 @@ final class RemoteScreenRenderer: NSObject, MTKViewDelegate {
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         encoder.endEncoding()
         if acknowledgeNextDraw, let onPresented {
+            #if targetEnvironment(simulator)
+            // The simulator's Metal has no presented handlers: there the picture counts once it is drawn.
+            commands.addCompletedHandler { _ in onPresented() }
+            #else
             drawable.addPresentedHandler { _ in onPresented() }
+            #endif
             acknowledgeNextDraw = false
         }
         commands.present(drawable)

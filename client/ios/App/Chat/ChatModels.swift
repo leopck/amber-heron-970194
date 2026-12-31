@@ -84,7 +84,7 @@ struct ResponseState {
         if let error, !error.isEmpty { return error }
         switch status {
         case .cancelled: return String(localized: "Stopped")
-        case .interrupted: return String(localized: "Interrupted when the server restarted")
+        case .interrupted: return String(localized: "Interrupted when the server restarted. Tap to continue.")
         default: return nil
         }
     }
@@ -100,7 +100,7 @@ struct TurnState {
     let status: HubStatus
     let createdAt: Int64
     let attachments: [HubAttachment]
-    let files: [String]
+    let files: [HubGeneratedFile]
     var responses: [ResponseState]
 
     /// `rows(response, part, from)` fetches Markdown rows from the core. Rows of `previous` before `keep(response,
@@ -186,5 +186,5 @@ enum RowContent {
     case block(BlockItem, interactive: Bool)
     case detail(PartState, expanded: Bool)
     case footer(String)
-    case files(paths: [String])
+    case files([HubGeneratedFile])
 }

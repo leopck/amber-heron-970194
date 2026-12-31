@@ -1,6 +1,7 @@
 //! What the shared part needs from an operating system. `mac::MacPlatform` and `windows::WindowsPlatform`
 //! implement [`Platform`]; tests use a fake one.
 use std::sync::Arc;
+use std::time::Instant;
 
 use agenthub_core::screen::Frame;
 use url::Url;
@@ -29,7 +30,10 @@ pub(crate) trait Platform: Send + Sync + 'static {
         frames: Arc<dyn FrameReceiver>,
     ) -> Result<Box<dyn CaptureStream>>;
 
-    /// Injects `events`, marked so that [`Platform::watch_person`] does not report them.
+    /// Injects `events`, marked so that [`Platform::watch_person`] does not report them. Refuses with
+    /// [`DeviceError::Blocked`] input that would reach this app's own windows: a click or wheel on one of them, keys
+    /// or text while this app is in front. Agents and viewers must not be able to answer its questions or change its
+    /// settings.
     fn inject(&self, events: &[OsInput]) -> Result<()>;
 
     /// The focused app and its visible, interactable elements on `display`, at most `limit` of them, in reading
@@ -38,6 +42,10 @@ pub(crate) trait Platform: Send + Sync + 'static {
 
     /// The focused app, and the buttons that Enter or Space would press in it. Quick: a few reads, no walk.
     fn focus(&self) -> Result<Focus>;
+
+    /// The element a click at `at` would press: the one under the point, or the button, link or menu item it is part
+    /// of (a click often lands on a button's text or image). Quick: no walk of the whole window.
+    fn element_at(&self, at: OsPoint) -> Result<Option<RawElement>>;
 
     fn open(&self, target: &OpenTarget) -> Result<()>;
 
@@ -52,6 +60,11 @@ pub(crate) trait Platform: Send + Sync + 'static {
 /// A frame from the capture, kept alive (and its pixels readable) for as long as it is held.
 pub(crate) trait CapturedFrame: Send + Sync {
     fn frame(&self) -> Frame<'_>;
+
+    /// When the system put this picture on the display, when it says; for latency measurements.
+    fn displayed_at(&self) -> Option<Instant> {
+        None
+    }
 }
 
 pub(crate) trait FrameReceiver: Send + Sync {
@@ -59,7 +72,30 @@ pub(crate) trait FrameReceiver: Send + Sync {
 }
 
 /// A running capture; dropping it stops the capture.
-pub(crate) trait CaptureStream: Send {}
+pub(crate) trait CaptureStream: Send {
+    fn method(&self) -> CaptureMethod;
+}
+
+/// How the screen is being captured, for the person to see: a fallback is slower and should not go unnoticed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureMethod {
+    ScreenCaptureKit,
+    DesktopDuplication,
+    /// Windows gives no changed rectangles this way, so every frame is compared in full.
+    GraphicsCapture,
+}
+
+impl std::fmt::Display for CaptureMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            CaptureMethod::ScreenCaptureKit => "ScreenCaptureKit",
+            CaptureMethod::DesktopDuplication => "DXGI desktop duplication",
+            CaptureMethod::GraphicsCapture => {
+                "Windows.Graphics.Capture (fallback: no changed rectangles from Windows, slower)"
+            }
+        })
+    }
+}
 
 /// A running watch for the person's input; dropping it stops watching.
 pub(crate) trait PersonWatch: Send {}

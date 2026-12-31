@@ -20,6 +20,8 @@ object Prompts {
     /** Above the agent's own description, which the phone cannot check. */
     const val AGENT_SAYS_HEADING = "The agent says (not checked)"
     const val ACT_FOOTNOTE = "Allow runs all of the agent's next steps; Refuse runs none of them."
+    /** For a question in the middle of an `act`, after some steps already ran. */
+    const val ACT_FOOTNOTE_PARTWAY = "Some of the agent's steps have already run. Allow runs the rest; Refuse stops here."
 
     const val APPROVE_TITLE = "Allow an agent to use this device?"
     const val APPROVE_AGENT_HEADING = "Agent"
@@ -51,6 +53,15 @@ object Prompts {
 
     fun pressButton(label: String, app: String?): String = "Press ${quotedLabel(label)}${inApp(app)}"
 
+    /** A button whose app gives it no label, which is asked about only when something else points to a risk. */
+    fun pressUnlabelled(app: String?): String = "Press a button without a label${inApp(app)}; this device cannot tell what it does"
+
+    /** A touch where the phone finds no control it can read, such as a drawn button or a screen it could not read. */
+    fun touchNoControl(app: String?): String = "Touch where this device sees no control${inApp(app)}; it cannot tell what this does"
+
+    /** The keyboard's Enter sends a message in many apps, so the phone asks before an agent presses it. */
+    fun pressEnter(app: String?): String = "Press the keyboard's Enter key${inApp(app)}, which may send what is typed"
+
     private fun inApp(app: String?): String = app?.let { oneLine(it, APP_NAME_MAX_CHARS) }?.takeIf { it.isNotEmpty() }?.let { " in $it" }.orEmpty()
 
     private val WHITESPACE = Regex("\\s+")
@@ -69,6 +80,25 @@ data class ActQuestion(
     companion object {
         fun of(recognised: List<String>, agentText: String?): ActQuestion =
             ActQuestion(recognised, agentText?.let { Prompts.oneLine(it, Prompts.AGENT_SAYS_MAX_CHARS) }?.takeIf { it.isNotEmpty() })
+    }
+}
+
+/**
+ * Allow takes a tap only [DELAY_MS] after the question was first drawn, so a tap meant for the app below cannot land
+ * on it (as the desktops' question window).
+ */
+class AllowDelay {
+    private var drawnAtMs: Long? = null
+
+    /** The question was drawn; only the first drawing counts. */
+    fun drawn(nowMs: Long) {
+        if (drawnAtMs == null) drawnAtMs = nowMs
+    }
+
+    fun isArmed(nowMs: Long): Boolean = drawnAtMs?.let { nowMs - it >= DELAY_MS } == true
+
+    companion object {
+        const val DELAY_MS = 800L
     }
 }
 

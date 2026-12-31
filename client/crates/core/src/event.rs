@@ -27,6 +27,10 @@ pub enum ConnectionState {
     Online,
     /// Lost; the client tries again by itself.
     Offline { reason: String },
+    /// The server is reachable but refused the device link itself (an older server without it, or a refusal):
+    /// chat works, devices and live notifications do not. Tried again every few minutes, and at once when the login,
+    /// the Access cookie or `set_device_connection` changes.
+    Unavailable { reason: String },
     /// Cloudflare Access wants a login: show `url` in a web view, then hand the `CF_Authorization` cookie to
     /// [`crate::Client::set_access_cookie`].
     NeedsAccessLogin { url: Url },

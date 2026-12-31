@@ -166,6 +166,8 @@ extension PreformattedCell: UIContextMenuInteractionDelegate {
 }
 
 final class ImageBlockCell: ChatCell {
+    /// Pictures in answers are shown at most this wide, so one does not fill a whole iPad screen.
+    static let maxWidth: CGFloat = 480
     private let picture = UIImageView()
     private var aspect: NSLayoutConstraint?
     private var loading: Task<Void, Never>?
@@ -176,7 +178,17 @@ final class ImageBlockCell: ChatCell {
         picture.layer.cornerRadius = 8
         picture.clipsToBounds = true
         picture.isAccessibilityElement = true
-        pin(picture)
+        picture.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(picture)
+        let fullWidth = picture.widthAnchor.constraint(equalTo: contentView.widthAnchor, constant: -2 * ChatLayout.margin)
+        fullWidth.priority = .defaultHigh
+        NSLayoutConstraint.activate([
+            picture.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: ChatLayout.margin),
+            picture.topAnchor.constraint(equalTo: contentView.topAnchor, constant: ChatLayout.rowSpacing / 2),
+            picture.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -ChatLayout.rowSpacing / 2),
+            picture.widthAnchor.constraint(lessThanOrEqualToConstant: Self.maxWidth),
+            fullWidth,
+        ])
         setAspect(0.6)
     }
 
@@ -268,7 +280,7 @@ final class DetailCell: ChatCell {
 
     static func describe(_ part: PartState) -> (heading: String, text: String) {
         switch part {
-        case .tool(let tool): ("\(tool.name) \(tool.input)", tool.output)
+        case .tool(_, let tool): ("\(tool.name) \(tool.input)", tool.output)
         case .thinking(_, let text): (String(localized: "Thinking"), text)
         case .other(_, let summary): (summary, "")
         // Text parts are drawn block by block and never reach a detail row.

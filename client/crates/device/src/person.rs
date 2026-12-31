@@ -105,22 +105,28 @@ fn take_unneeded_watch(state: &mut MonitorState) -> Option<Box<dyn PersonWatch>>
 
 fn on_person_input(state: &Weak<Mutex<MonitorState>>, overlay: &dyn Overlay, input: PersonInput) {
     let Some(state) = state.upgrade() else { return };
-    let escape_twice = {
+    let stopped = {
         let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(guarded) = &state.guarded {
-            guarded.stop(match input {
+        // Taken, so the stream of input that follows a takeover reports it only once.
+        let takeover = state.guarded.take().map(|guarded| {
+            let reason = match input {
                 PersonInput::KeyDown(_) => StopReason::PersonTyped,
                 PersonInput::MouseMoved | PersonInput::MouseUsed => StopReason::PersonMoved,
-            });
+            };
+            guarded.stop(reason);
+            reason
+        });
+        if note_escape(&mut state, input) {
+            if let Some(call) = &state.call {
+                call.stop(StopReason::EscapeTwice);
+            }
+            Some(StopReason::EscapeTwice)
+        } else {
+            takeover
         }
-        let escape_twice = note_escape(&mut state, input);
-        if let (true, Some(call)) = (escape_twice, &state.call) {
-            call.stop(StopReason::EscapeTwice);
-        }
-        escape_twice
     };
-    if escape_twice {
-        overlay.stop_all_sessions();
+    if let Some(reason) = stopped {
+        overlay.agents_stopped(reason);
     }
 }
 

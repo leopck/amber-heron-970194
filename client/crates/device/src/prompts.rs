@@ -16,6 +16,9 @@ pub const DEVICE_SEES_HEADING: &str = "This device sees";
 pub const AGENT_SAYS_HEADING: &str = "The agent says (not checked)";
 pub const ACT_FOOTNOTE: &str =
     "Allow runs all of the agent's next steps; Refuse runs none of them.";
+/// For a question in the middle of an `act`, after some steps already ran.
+pub const ACT_FOOTNOTE_PARTWAY: &str =
+    "Some of the agent's steps have already run. Allow runs the rest; Refuse stops here.";
 
 pub const APPROVE_TITLE: &str = "Allow an agent to use this device?";
 pub const APPROVE_AGENT_HEADING: &str = "Agent";
@@ -28,6 +31,7 @@ pub const AGENT_SAYS_MAX_CHARS: usize = 300;
 pub const LABEL_MAX_CHARS: usize = 80;
 pub const APP_NAME_MAX_CHARS: usize = 60;
 pub const COMMAND_MAX_CHARS: usize = 200;
+pub const REASON_MAX_CHARS: usize = 120;
 
 /// One line of plain text, at most `max_chars` characters: line breaks, tabs, control and invisible formatting
 /// characters (which could imitate the dialog's own lines or reorder its text) become spaces, runs of spaces become
@@ -81,6 +85,30 @@ pub fn key_on_focused_button(key: &str, label: &str, app: Option<&str>) -> Strin
     )
 }
 
+/// A button whose app gives it no label, which is asked about only when something else points to a risk.
+pub fn press_unlabelled(app: Option<&str>) -> String {
+    format!(
+        "Press a button without a label{}; this device cannot tell what it does",
+        in_app(app)
+    )
+}
+
+/// A click where the device finds no control it can read, such as a drawn button.
+pub fn press_no_control(app: Option<&str>) -> String {
+    format!(
+        "Click where this device sees no control{}; it cannot tell what this does",
+        in_app(app)
+    )
+}
+
+/// The device could not look at what the next press or key would do.
+pub fn cannot_see(reason: &str) -> String {
+    format!(
+        "A press or key whose effect this device cannot see ({})",
+        one_line(reason, REASON_MAX_CHARS)
+    )
+}
+
 pub fn run_in_terminal(typed: &str, app: Option<&str>) -> String {
     let typed = one_line(typed, COMMAND_MAX_CHARS);
     if typed.is_empty() {
@@ -89,7 +117,10 @@ pub fn run_in_terminal(typed: &str, app: Option<&str>) -> String {
             in_app(app)
         )
     } else {
-        format!("Run a command in a terminal{}: {typed}", in_app(app))
+        format!(
+            "Run a command in a terminal{}: {typed} (together with anything typed there before)",
+            in_app(app)
+        )
     }
 }
 
@@ -138,7 +169,7 @@ mod tests {
         );
         assert_eq!(
             run_in_terminal("rm -rf ~/x", Some("Terminal")),
-            "Run a command in a terminal in Terminal: rm -rf ~/x"
+            "Run a command in a terminal in Terminal: rm -rf ~/x (together with anything typed there before)"
         );
         assert_eq!(
             run_in_terminal("", None),

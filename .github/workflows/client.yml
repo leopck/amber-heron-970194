@@ -8,8 +8,9 @@
 # screenshot. Hosted runners have no GPU, so the app draws with WARP (Direct3D in software) and its scroll figures are
 # a pessimistic bound.
 #
-# Clippy runs in jobs of its own: a lint failure shows, but does not hold back tests, packages or device tests. Only
-# the `windows` and `macos` jobs save the build cache, one key each; every other job only restores it.
+# Clippy and the unit tests run in jobs of their own: a failure shows, but holds back neither packages, benchmarks nor
+# device tests. Two caches per system, each saved by one job only: debug builds by `*-tests` (restored by Clippy and the
+# device jobs), release builds by `windows` and `macos`.
 name: Desktop app
 on:
   push:
@@ -22,6 +23,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
+  INNO_SETUP_VERSION: 6.7.1
 
 jobs:
   windows-clippy:
@@ -43,13 +45,13 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             client/target
-          key: windows-${{ hashFiles('client/Cargo.lock', 'client/rust-toolchain.toml') }}
-          restore-keys: windows-
+          key: windows-debug-${{ hashFiles('client/Cargo.lock', 'client/rust-toolchain.toml') }}
+          restore-keys: windows-debug-
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-  windows:
-    name: Windows app (test, build, package)
+  windows-tests:
+    name: Windows tests
     runs-on: windows-2025
     timeout-minutes: 60
     defaults:
@@ -65,11 +67,32 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             client/target
-          key: windows-${{ hashFiles('client/Cargo.lock', 'client/rust-toolchain.toml') }}
-          restore-keys: windows-
-      # Unit tests only: crates/core/tests start the real AgentHub server from the private repository.
+          key: windows-debug-${{ hashFiles('client/Cargo.lock', 'client/rust-toolchain.toml') }}
+          restore-keys: windows-debug-
+      # Without the default `repository-tests` feature, tests that need the private AgentHub repository (its server)
+      # are listed as ignored, with the reason.
       - name: Tests
-        run: cargo test --workspace --lib --bins
+        run: cargo test --workspace --lib --bins --no-default-features
+
+  windows:
+    name: Windows app (build, package)
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run: { shell: bash, working-directory: client }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Rust toolchain (client/rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            client/target
+          key: windows-release-${{ hashFiles('client/Cargo.lock', 'client/rust-toolchain.toml') }}
+          restore-keys: windows-release-
       - name: Release build
         run: cargo build --release -p agenthub
       - name: Zip and per-user installer
@@ -78,19 +101,40 @@ jobs:
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           $dist = New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\dist"
           Compress-Archive -Path target\release\agenthub.exe -DestinationPath "$dist\AgentHub-$version-windows-x64.zip"
+          # A fixed Inno Setup, whatever the runner image brings; Chocolatey checks the download's checksum.
+          choco install innosetup --version $env:INNO_SETUP_VERSION --force --no-progress -y | Out-Null
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # ISCC.exe carries no version resource (it reads 0.0.0.0), so ask Chocolatey what it installed.
+          $installed = (choco list innosetup --exact --limit-output) -replace '^innosetup\|', ''
+          if ($installed -ne $env:INNO_SETUP_VERSION) { throw "Inno Setup $installed is installed, not $env:INNO_SETUP_VERSION" }
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y | Out-Null }
           & $iscc /Qp "/DAppVersion=$version" "/DSourceExe=$PWD\target\release\agenthub.exe" "/DOutputDir=$dist" packaging\windows\agenthub.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Get-ChildItem $dist | Format-Table Name, Length
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: agenthub-windows, path: '${{ runner.temp }}/dist', retention-days: 3, if-no-files-found: error }
+      # Only release cross-builds from a Mac need these, so they never decide over the job. This Cargo keeps build
+      # script output in build\<crate>\<hash>\out, and a restored cache can hold older hashes: the newest file of each
+      # name is the one this build compiled.
       - name: Collect gpui's compiled Direct3D shaders for release builds from a Mac (client/packaging/windows/xwin.sh)
+        continue-on-error: true
         shell: pwsh
         run: |
           $shaders = New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\shaders"
-          Get-ChildItem target\release\build\gpui_renderer_d3d11-*\out\*.cso | Copy-Item -Destination $shaders
+          $compiled = Get-ChildItem -Path target\release\build -Recurse -Filter *.cso | Where-Object { $_.FullName -match 'gpui_renderer_d3d11' } |
+            Sort-Object LastWriteTime -Descending | Group-Object Name | ForEach-Object { $_.Group[0] }
+          $compiled | Format-Table FullName, Length
+          if (-not $compiled) {
+            Get-ChildItem -Path target\release\build -Directory -Filter 'gpui_renderer_d3d11*' | Get-ChildItem -Recurse | Format-Table FullName, Length
+            throw "no compiled shaders of gpui_renderer_d3d11 under target\release\build"
+          }
+          $compiled | Copy-Item -Destination $shaders
+          # In the format of client/packaging/windows/gpui-d3d11-shaders.sha256, which xwin.sh checks the files against.
+          $sums = Get-ChildItem $shaders -Filter *.cso | Sort-Object Name | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" }
+          $sums
+          "### gpui Direct3D shaders (sha256)", '```', $sums, '```' | ForEach-Object { $_ >> $env:GITHUB_STEP_SUMMARY }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
         with: { name: gpui-d3d11-shaders, path: '${{ runner.temp }}/shaders', retention-days: 3, if-no-files-found: error }
 
   windows-device:
@@ -111,16 +155,26 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             client/target
-          key: windows-${{ hashFiles('client/Cargo.lock', 'client/rust-toolchain.toml') }}
-          restore-keys: windows-
+          key: windows-debug-${{ hashFiles('client/Cargo.lock', 'client/rust-toolchain.toml') }}
+          restore-keys: windows-debug-
       - name: What this machine has
         run: |
           Get-CimInstance Win32_OperatingSystem | Format-List Caption, Version
           Get-CimInstance Win32_VideoController | Format-List Name, CurrentHorizontalResolution, CurrentVerticalResolution
           whoami /groups | Select-String 'Mandatory Label'
+      - name: Display at 1920x1080, like the target laptop
+        run: ./packaging/windows/set-resolution.ps1
       - name: Device tests on the real desktop (desktop duplication, SendInput, hooks, UI Automation, Start menu)
+        # Each test ends itself after its own limit and names where it was; this is the backstop.
+        timeout-minutes: 12
         env: { AGENTHUB_DEVICE_LIVE_TESTS: disposable-runner }
         run: cargo test -p agenthub-device --lib windows::live_tests -- --ignored --test-threads=1 --nocapture
+      # After the device tests, so the two never share the pointer. `--overlay-live-test` exists in debug builds only.
+      - name: Overlay windows on the real desktop (click-through, on top, keyboard, capture, assistant bar)
+        if: always()
+        timeout-minutes: 20
+        env: { AGENTHUB_DEVICE_LIVE_TESTS: disposable-runner }
+        run: cargo run -p agenthub -- --overlay-live-test
       - name: Screenshot
         if: always()
         run: |
@@ -140,12 +194,16 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 30
     defaults:
-      run: { shell: pwsh }
+      run: { shell: pwsh, working-directory: client }
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: agenthub-windows, path: '${{ runner.temp }}/dist' }
       - name: What this machine has
         run: Get-CimInstance Win32_VideoController | Format-List Name, CurrentHorizontalResolution, CurrentVerticalResolution
+      - name: Display at 1920x1080, like the target laptop
+        run: ./packaging/windows/set-resolution.ps1
       - name: Install for this user only, without administrator rights
         run: |
           $setup = Get-ChildItem "$env:RUNNER_TEMP\dist\*-setup.exe" | Select-Object -First 1
@@ -156,24 +214,20 @@ jobs:
           $run = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
           if ($run -and $run.PSObject.Properties.Name -contains 'AgentHub') { throw 'the installer turned on start at sign-in' }
           "AGENTHUB_EXE=$exe" >> $env:GITHUB_ENV
-      - name: Run the installed app (scroll benchmark on WARP) and take a screenshot
+      # The second run lets every loaded row be shaped at once: the "before" figure for the bounded shaping.
+      - name: Run the installed app (scroll benchmark on WARP), with a screenshot and whole-process memory
         run: |
           $pictures = "$env:RUNNER_TEMP\pictures"
-          $app = Start-Process -FilePath $env:AGENTHUB_EXE -ArgumentList '--bench-scroll' -PassThru -NoNewWindow `
-            -RedirectStandardOutput "$pictures\bench-scroll.txt" -RedirectStandardError "$pictures\bench-scroll-errors.txt"
-          Start-Sleep -Seconds 8
-          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          $screen = [System.Windows.Forms.SystemInformation]::VirtualScreen
-          $bitmap = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
-          [System.Drawing.Graphics]::FromImage($bitmap).CopyFromScreen($screen.Left, $screen.Top, 0, 0, $bitmap.Size)
-          $bitmap.Save("$pictures\app-running.png")
-          if (-not $app.WaitForExit(15 * 60 * 1000)) { $app.Kill(); throw 'the scroll benchmark did not finish in 15 minutes' }
-          "### Scroll benchmark on this runner (WARP, no GPU: a pessimistic bound)" >> $env:GITHUB_STEP_SUMMARY
-          '```' >> $env:GITHUB_STEP_SUMMARY
-          Get-Content "$pictures\bench-scroll.txt" >> $env:GITHUB_STEP_SUMMARY
-          '```' >> $env:GITHUB_STEP_SUMMARY
-          Get-Content "$pictures\bench-scroll-errors.txt"
-          if ($app.ExitCode) { throw "agenthub --bench-scroll exited with $($app.ExitCode)" }
+          ./packaging/windows/bench-scroll.ps1 -Exe $env:AGENTHUB_EXE -Label bounded -Out $pictures -Screenshot
+          ./packaging/windows/bench-scroll.ps1 -Exe $env:AGENTHUB_EXE -Label unbounded-shaping -Out $pictures -Extra '--unbounded-shaping'
+      - name: Remote screen benchmark (installed app; hidden window, WARP)
+        timeout-minutes: 5
+        run: |
+          $out = "$env:RUNNER_TEMP\pictures\bench-remote-screen.txt"
+          $app = Start-Process -FilePath $env:AGENTHUB_EXE -ArgumentList '--bench-remote-screen' -PassThru -NoNewWindow -Wait -RedirectStandardOutput $out -RedirectStandardError "$out.errors.txt"
+          "### Remote screen benchmark (1920x1080, WARP)", '```', (Get-Content $out), '```' | ForEach-Object { $_ >> $env:GITHUB_STEP_SUMMARY }
+          Get-Content $out; Get-Content "$out.errors.txt"
+          if ($app.ExitCode) { throw "agenthub --bench-remote-screen exited with $($app.ExitCode)" }
       - name: Uninstall and check that nothing is left
         run: |
           # The uninstaller hands over to a copy of itself and returns at once, so wait for the files to go.
@@ -181,6 +235,9 @@ jobs:
           $deadline = (Get-Date).AddMinutes(2)
           while ((Test-Path $env:AGENTHUB_EXE) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 1 }
           if (Test-Path $env:AGENTHUB_EXE) { throw 'the uninstaller left agenthub.exe behind' }
+          if (Test-Path 'HKCU:\Software\Classes\AppUserModelId\AgentHub.Desktop') { throw 'the uninstaller left the notification registration behind' }
+          $run = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
+          if ($run -and $run.PSObject.Properties.Name -contains 'AgentHub') { throw 'the uninstaller left start at sign-in behind' }
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: windows-desktop-pictures, path: '${{ runner.temp }}/pictures', retention-days: 3, if-no-files-found: ignore }
@@ -204,13 +261,13 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             client/target
-          key: macos-${{ hashFiles('client/Cargo.lock', 'client/rust-toolchain.toml') }}
-          restore-keys: macos-
+          key: macos-debug-${{ hashFiles('client/Cargo.lock', 'client/rust-toolchain.toml') }}
+          restore-keys: macos-debug-
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-  macos:
-    name: Mac app (test, build)
+  macos-tests:
+    name: Mac tests
     runs-on: macos-15
     timeout-minutes: 60
     defaults:
@@ -226,11 +283,32 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             client/target
-          key: macos-${{ hashFiles('client/Cargo.lock', 'client/rust-toolchain.toml') }}
-          restore-keys: macos-
-      # Unit tests only: crates/core/tests start the real AgentHub server from the private repository.
+          key: macos-debug-${{ hashFiles('client/Cargo.lock', 'client/rust-toolchain.toml') }}
+          restore-keys: macos-debug-
+      # Without the default `repository-tests` feature, tests that need the private AgentHub repository (its server)
+      # are listed as ignored, with the reason.
       - name: Tests
-        run: cargo test --workspace --lib --bins
+        run: cargo test --workspace --lib --bins --no-default-features
+
+  macos:
+    name: Mac app (build, benchmarks)
+    runs-on: macos-15
+    timeout-minutes: 60
+    defaults:
+      run: { shell: bash, working-directory: client }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Rust toolchain (client/rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            client/target
+          key: macos-release-${{ hashFiles('client/Cargo.lock', 'client/rust-toolchain.toml') }}
+          restore-keys: macos-release-
       - name: Release build
         run: cargo build --release -p agenthub
       - name: Archive
@@ -240,6 +318,25 @@ jobs:
           tar -C target/release -czf "$RUNNER_TEMP/dist/AgentHub-$version-macos-arm64.tar.gz" agenthub
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: agenthub-macos, path: '${{ runner.temp }}/dist', retention-days: 3, if-no-files-found: error }
+      # Hosted Macs draw on a virtual display without a real GPU, so these are pessimistic figures too. The second run
+      # lets every loaded row be shaped at once: the "before" figure for the bounded shaping.
+      - name: Scroll benchmark (release build), bounded and unbounded shaping
+        timeout-minutes: 30
+        run: |
+          for variant in bounded unbounded-shaping; do
+            extra=(); [ "$variant" = unbounded-shaping ] && extra=(--unbounded-shaping)
+            out="$RUNNER_TEMP/bench-scroll-$variant.txt"
+            target/release/agenthub --bench-scroll "${extra[@]}" > "$out"
+            { echo "### Scroll benchmark on macOS, $variant"; echo '```'; cat "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            cat "$out"
+          done
+      - name: Remote screen benchmark (release build, hidden window)
+        timeout-minutes: 5
+        run: |
+          out="$RUNNER_TEMP/bench-remote-screen.txt"
+          target/release/agenthub --bench-remote-screen > "$out"
+          { echo '### Remote screen benchmark on macOS'; echo '```'; cat "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          cat "$out"
 
   macos-desktop:
     name: Mac desktop (ScreenCaptureKit, CGEvent, event tap, Accessibility)
@@ -258,8 +355,8 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             client/target
-          key: macos-${{ hashFiles('client/Cargo.lock', 'client/rust-toolchain.toml') }}
-          restore-keys: macos-
+          key: macos-debug-${{ hashFiles('client/Cargo.lock', 'client/rust-toolchain.toml') }}
+          restore-keys: macos-debug-
       - name: What this machine has
         run: |
           sw_vers
@@ -267,9 +364,18 @@ jobs:
           # Read only: which programs the image already lets record the screen, control the computer or watch input.
           sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" \
             "SELECT client, service, auth_value FROM access WHERE service IN ('kTCCServiceScreenCapture', 'kTCCServiceAccessibility', 'kTCCServiceListenEvent', 'kTCCServicePostEvent')" || true
+          # The same for this user's own permission database, also read only: Input Monitoring may be granted here.
+          sqlite3 "$HOME/Library/Application Support/com.apple.TCC/TCC.db" \
+            "SELECT client, service, auth_value FROM access WHERE service IN ('kTCCServiceScreenCapture', 'kTCCServiceAccessibility', 'kTCCServiceListenEvent', 'kTCCServicePostEvent')" || true
       - name: Device tests on the real desktop (ScreenCaptureKit, CGEvent, event tap, Accessibility)
         env: { AGENTHUB_DEVICE_LIVE_TESTS: disposable-runner }
         run: cargo test -p agenthub-device --lib mac::live_tests -- --ignored --test-threads=1 --nocapture
+      # After the device tests, so the two never share the pointer. `--overlay-live-test` exists in debug builds only.
+      - name: Overlay windows on the real desktop (click-through, on top, keyboard, capture, assistant bar)
+        if: always()
+        timeout-minutes: 20
+        env: { AGENTHUB_DEVICE_LIVE_TESTS: disposable-runner }
+        run: cargo run -p agenthub -- --overlay-live-test
       - name: Screenshot
         if: always()
         run: mkdir -p "$RUNNER_TEMP/pictures" && screencapture -x "$RUNNER_TEMP/pictures/desktop.png"

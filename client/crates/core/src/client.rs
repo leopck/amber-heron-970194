@@ -2,18 +2,17 @@
 //! runtime, so it can be awaited from any executor (gpui's, Swift's, Kotlin's).
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use reqwest::Method;
 use serde_json::{Value, json};
 use url::Url;
 
 use crate::api::{
-    Account, Attachment, Conversation, Device, Image, Meta, NotificationFilter, NotificationList, Part, PixelFormat, Project,
+    Account, AccountChoice, Attachment, Download, Conversation, Device, Image, Meta, NotificationFilter, NotificationList, Part, PixelFormat, Project,
     SearchHit, Turn, TurnPage, TurnSummary, User,
 };
 use crate::config::{ClientConfig, PushRegistration};
-use crate::device::RemoteScreen;
+use crate::device::{AgentStopper, RemoteScreen};
 use crate::device::protocol::{device, notification};
 use crate::device::socket::DeviceSocket;
 use crate::error::{Error, Result};
@@ -26,14 +25,13 @@ use crate::net::http::{EventSink, Http};
 use crate::secret::{FileSecretStore, SecretStore};
 use crate::store::Store;
 use crate::turns::{self, LiveTurn, turns_from_json};
-use crate::upload;
+use crate::notifications::Poller;
+use crate::{download, notifications, upload};
 use crate::wire;
 
 /// Turns per page, as the web reads them.
 const PAGE: usize = 30;
 const WORKER_THREADS: usize = 2;
-/// How long signing out waits for the server to hear that this device wants no more pushes.
-const CLEAR_PUSH_WAIT: Duration = Duration::from_millis(300);
 
 /// Cheap to clone; every clone is the same client. Dropping the last one stops its threads.
 #[derive(Clone)]
@@ -58,6 +56,7 @@ struct Shared {
     live: Arc<LiveContext>,
     socket: DeviceSocket,
     images: Images,
+    poller: Arc<Poller>,
 }
 
 impl Shared {
@@ -90,6 +89,18 @@ fn offline_fallback<T>(answer: Result<T>, local: impl FnOnce() -> Result<T>) -> 
     }
 }
 
+/// `accounts`, `mode` and `options` of a new turn, as the web's AccountPicker sends them.
+fn account_fields(accounts: &[AccountChoice]) -> Value {
+    let ids: Vec<&str> = accounts.iter().map(|a| a.account.as_str()).collect();
+    let options: serde_json::Map<String, Value> = accounts
+        .iter()
+        .filter(|a| a.model.is_some() || a.effort.is_some())
+        .map(|a| (a.account.clone(), json!({"model": a.model, "effort": a.effort})))
+        .collect();
+    let mode = if accounts.len() > 1 { "compare" } else { "single" };
+    json!({"accounts": ids, "mode": mode, "options": options})
+}
+
 fn array(value: &Value, key: &str) -> Vec<Value> {
     value.get(key).and_then(Value::as_array).cloned().unwrap_or_default()
 }
@@ -101,7 +112,9 @@ impl Client {
         let secrets: Arc<dyn SecretStore> =
             config.secrets.clone().unwrap_or_else(|| Arc::new(FileSecretStore::new(config.data_dir.join("secrets"))));
         let credentials = Arc::new(Credentials::load(secrets)?);
-        let events: EventSink = Arc::new(events);
+        let app_events: EventSink = Arc::new(events);
+        let poller_slot = Arc::new(std::sync::OnceLock::new());
+        let events = notifications::filtered(app_events.clone(), poller_slot.clone());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(WORKER_THREADS)
             .thread_name("agenthub")
@@ -111,8 +124,11 @@ impl Client {
         let store = Store::open(&config.data_dir.join("store.sqlite"))?;
         let socket = DeviceSocket::start(config.server, config.device, credentials, events.clone(), runtime.handle().clone());
         let images = Images::new(http.clone(), config.data_dir.join("images"));
-        let live = Arc::new(LiveContext { http, store, events, following: Following::default() });
-        let shared = Arc::new(Shared { live, socket, images });
+        let poller = Poller::new(http.clone(), store.clone(), app_events.clone(), config.notification_poll);
+        let _ = poller_slot.set(poller.clone());
+        runtime.spawn(poller.clone().run());
+        let live = Arc::new(LiveContext { http, store, events: app_events, following: Following::default() });
+        let shared = Arc::new(Shared { live, socket, images, poller });
         Ok(Self { inner: Arc::new(Inner { runtime: Some(runtime), shared }) })
     }
 
@@ -160,7 +176,9 @@ impl Client {
             let answer: Value = shared.http().post("/api/auth/login", &body).await?;
             let user = wire::user(&answer)?;
             let id = user.id.clone();
-            shared.on_blocking(move |store| store.belongs_to(&id)).await?;
+            if shared.on_blocking(move |store| store.belongs_to(&id)).await? {
+                shared.images.clear().await?;
+            }
             Ok(user)
         })
         .await
@@ -173,16 +191,21 @@ impl Client {
         self.spawn(async move { wire::user(&shared.http().json(Method::PATCH, "/api/me", Some(&body)).await?) }).await
     }
 
-    /// Tells the server to send no more pushes here, signs out, and forgets the local copy.
+    /// Tells the server to send no more pushes here, signs out, and forgets everything of this login kept here:
+    /// conversations, turns and pictures.
     pub async fn logout(&self) -> Result<()> {
         let shared = self.shared();
         self.spawn(async move {
-            shared.socket.clear_push(CLEAR_PUSH_WAIT).await;
+            // The device connects once more with this login to say `push: null`, now or as soon as it can.
+            if let Some(session) = shared.http().credentials().session_value() {
+                shared.http().credentials().set_pending_push_clear(Some(&session))?;
+            }
             if let Err(e) = shared.http().post::<Value>("/api/auth/logout", &json!({})).await {
                 log::info!("the server did not hear the logout: {e}");
             }
             shared.http().sign_out_locally()?;
-            shared.on_blocking(|store| store.clear()).await
+            shared.on_blocking(|store| store.clear()).await?;
+            shared.images.clear().await
         })
         .await
     }
@@ -263,6 +286,49 @@ impl Client {
             wire::conversation(&answer)
         })
         .await
+    }
+
+    pub async fn rename_conversation(&self, id: &str, title: &str) -> Result<Conversation> {
+        let path = format!("/api/conversations/{id}");
+        let body = json!({"title": title});
+        let shared = self.shared();
+        self.spawn(async move {
+            let answer: Value = shared.http().json(Method::PATCH, &path, Some(&body)).await?;
+            let row = answer.clone();
+            shared.on_blocking(move |store| store.save_conversation(&row)).await?;
+            wire::conversation(&answer)
+        })
+        .await
+    }
+
+    /// Deletes the conversation on the server and here. The server refuses while a turn of it runs.
+    pub async fn delete_conversation(&self, id: &str) -> Result<()> {
+        let id = id.to_string();
+        let shared = self.shared();
+        self.spawn(async move {
+            shared.http().json::<Value>(Method::DELETE, &format!("/api/conversations/{id}"), None::<&()>).await?;
+            shared.on_blocking(move |store| store.delete_conversation(&id)).await
+        })
+        .await
+    }
+
+    /// Files uploaded for the next message and not sent yet.
+    pub async fn draft_attachments(&self, conversation: &str) -> Result<Vec<Attachment>> {
+        let path = format!("/api/conversations/{conversation}/attachments");
+        let shared = self.shared();
+        self.spawn(async move {
+            let answer: Value = shared.http().get(&path).await?;
+            let all = answer.as_array().map(|list| list.iter().map(turns::attachment).collect::<Vec<_>>()).unwrap_or_default();
+            Ok(all.into_iter().filter(|a| a.turn_id.is_none()).collect())
+        })
+        .await
+    }
+
+    /// Removes an attachment that was not sent yet.
+    pub async fn delete_attachment(&self, id: &str) -> Result<()> {
+        let path = format!("/api/attachments/{id}");
+        let shared = self.shared();
+        self.spawn(async move { shared.http().json::<Value>(Method::DELETE, &path, None::<&()>).await.map(drop) }).await
     }
 
     // ------------------------------------------------------------------------------------------ turns
@@ -352,18 +418,29 @@ impl Client {
         .await
     }
 
-    /// Sends a message on `accounts` (account ids; none: the person's first account) with uploaded `attachments`.
-    /// The new turn is followed live.
-    pub async fn send(&self, conversation: &str, prompt: &str, accounts: &[String], attachments: &[String]) -> Result<Arc<Turn>> {
-        let mode = if accounts.len() > 1 { "compare" } else { "single" };
-        let body = json!({"prompt": prompt, "mode": mode, "accounts": accounts, "attachmentIds": attachments});
-        let path = format!("/api/conversations/{conversation}/turns");
+    /// Sends a message on `accounts` (none: the person's first account) with uploaded `attachments`. The new turn
+    /// is followed live; while another turn runs it waits with [`crate::api::Status::Queued`].
+    pub async fn send(&self, conversation: &str, prompt: &str, accounts: &[AccountChoice], attachments: &[String]) -> Result<Arc<Turn>> {
+        let mut body = account_fields(accounts);
+        body["prompt"] = json!(prompt);
+        body["attachmentIds"] = json!(attachments);
+        self.start_turn(format!("/api/conversations/{conversation}/turns"), body).await
+    }
+
+    /// Finishes an interrupted turn in a new turn (as the web's "Continue"), on `accounts` or the original's.
+    pub async fn continue_turn(&self, turn: &str, accounts: &[AccountChoice]) -> Result<Arc<Turn>> {
+        self.start_turn(format!("/api/turns/{turn}/continue"), account_fields(accounts)).await
+    }
+
+    async fn start_turn(&self, path: String, body: Value) -> Result<Arc<Turn>> {
         let shared = self.shared();
         self.spawn(async move {
             let answer: Value = shared.http().post(&path, &body).await?;
             let turn = LiveTurn::from_json(&answer)?.turn().clone();
             shared.on_blocking(move |store| store.save_turns(&[answer])).await?;
             shared.follow_running(std::slice::from_ref(&turn));
+            // A message answers the conversation's open questions: the app hears they changed.
+            notifications::spawn_catch_up(shared.http().clone(), shared.store().clone(), shared.live.events.clone());
             Ok(turn)
         })
         .await
@@ -396,6 +473,18 @@ impl Client {
             Ok(NotificationList { items, unread: answer["unread"].as_u64().unwrap_or(0) as u32 })
         })
         .await
+    }
+
+    /// Sync. The app came to the front or the computer woke up: notifications are read now if the device link
+    /// cannot bring them (nothing happens while it is up).
+    pub fn refresh_notifications(&self) {
+        self.inner.shared.poller.poll_now();
+    }
+
+    /// Sync. Power is short (low-power mode, battery saver): notifications are read less often while the device
+    /// link is down.
+    pub fn set_power_saving(&self, saving: bool) {
+        self.inner.shared.poller.set_power_saving(saving);
     }
 
     pub async fn read_notification(&self, id: &str) -> Result<()> {
@@ -436,6 +525,22 @@ impl Client {
         self.spawn(async move { upload::upload(shared.http(), &conversation, &path, &progress).await }).await
     }
 
+    /// Saves a server path (a project file, a turn's files.zip, an attachment's `url`) to `dest` with the login,
+    /// streamed; `progress` gets the bytes written. Addresses elsewhere are refused. `dest` must not exist (nothing
+    /// is overwritten). `mark` must mark the finished file as coming from the internet (quarantine / Zone.Identifier)
+    /// before core gives it its final name; a failing mark fails the download and leaves nothing behind.
+    pub async fn download(
+        &self,
+        path: &str,
+        dest: &Path,
+        progress: impl Fn(u64) + Send + Sync + 'static,
+        mark: impl Fn(&Path, &Url) -> Result<()> + Send + Sync + 'static,
+    ) -> Result<Download> {
+        let (path, dest) = (path.to_string(), dest.to_path_buf());
+        let shared = self.shared();
+        self.spawn(async move { download::download(shared.http(), &path, &dest, &progress, &mark).await }).await
+    }
+
     /// A picture (an address on the server or elsewhere), decoded and scaled so its longest side is at most `max_px`.
     pub async fn image(&self, url: &str, max_px: u32, format: PixelFormat) -> Result<Arc<Image>> {
         let url = url.to_string();
@@ -452,6 +557,12 @@ impl Client {
             Ok(answer.as_array().map(|list| list.iter().filter_map(device).collect()).unwrap_or_default())
         })
         .await
+    }
+
+    /// Sync. Whether the server allows sessions and agent calls at all (its `DEVICE_CONTROL` switch), as its last
+    /// `welcome` said; false until the socket is [`crate::ConnectionState::Online`]. While false, offer no viewing.
+    pub fn server_allows_device_control(&self) -> bool {
+        self.inner.shared.socket.server_allows_device_control()
     }
 
     /// Sync. The person's devices as the device socket last heard of them (also sent as [`Event::Devices`]).
@@ -471,6 +582,23 @@ impl Client {
             device.allow_control = allow_control;
             device.allow_agents = allow_agents;
         });
+    }
+
+    /// Sync. This device's name as the person's other devices see it; says `hello` again.
+    pub fn set_device_name(&self, name: &str) {
+        self.inner.shared.socket.update_device(|device| device.name = name.to_string());
+    }
+
+    /// Sync. The person stopped the agents (Stop, Esc twice): calls under way end, every run approved or waiting
+    /// on this device is refused for good, and the live assistant on it stops. Allow agents stays on; later runs ask
+    /// again. Turning Allow agents off with [`Client::set_device`] does the same.
+    pub fn stop_agents(&self) {
+        self.inner.shared.socket.stop_agents();
+    }
+
+    /// Sync. A handle for a [`DeviceHost`] that notices the person taking over (it does not keep the client alive).
+    pub fn agent_stopper(&self) -> AgentStopper {
+        self.inner.shared.socket.agent_stopper()
     }
 
     /// Sync. Sends the push registration with the next `hello` (now, when connected).

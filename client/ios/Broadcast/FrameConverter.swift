@@ -1,6 +1,7 @@
 import AgentHubKit
 import CoreMedia
 import CoreVideo
+import ImageIO
 import VideoToolbox
 
 enum FrameConverterError: Error, LocalizedError {
@@ -30,7 +31,7 @@ final class FrameConverter {
         var rotation: VTPixelRotationSession?
         let made = VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &transfer)
         guard made == noErr, let transfer else { throw .session(made) }
-        let rotated = VTPixelRotationSessionCreate(allocator: nil, pixelRotationSessionOut: &rotation)
+        let rotated = VTPixelRotationSessionCreate(nil, &rotation)
         guard rotated == noErr, let rotation else { throw .session(rotated) }
         VTSessionSetProperty(transfer, key: kVTPixelTransferPropertyKey_ScalingMode, value: kVTScalingMode_Normal)
         self.transfer = transfer
@@ -47,7 +48,7 @@ final class FrameConverter {
         let turned = angle == kVTRotation_180 ? scaledSize : PixelSize(width: scaledSize.height, height: scaledSize.width)
         let upright = try buffer(size: turned, from: &uprightPool)
         VTSessionSetProperty(rotation, key: kVTPixelRotationPropertyKey_Rotation, value: angle)
-        let rotatedStatus = VTPixelRotationSessionRotateImage(rotation, from: scaled, to: upright)
+        let rotatedStatus = VTPixelRotationSessionRotateImage(rotation, scaled, upright)
         guard rotatedStatus == noErr else { throw .transfer(rotatedStatus) }
         return upright
     }

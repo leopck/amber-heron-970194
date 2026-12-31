@@ -67,21 +67,23 @@ data class ScreenElement(
 }
 
 object ElementFilter {
-    /** As on the desktops: enough for any screen, small enough for an agent to read every turn. */
+    /**
+     * How many elements an agent is given, as on the desktops: enough for any screen, small enough to read every
+     * turn. The phone's own checks always see all of them.
+     */
     const val MAX_ELEMENTS = 150
     const val MAX_LABEL_CHARS = 120
     const val MAX_VALUE_CHARS = 200
     /** Smaller than this (in display pixels, both sides) cannot be touched on purpose. */
     const val MIN_SIDE_PX = 4
 
-    /** Visible, enabled, interactable nodes on the display, in reading order, numbered from 1. */
-    fun select(nodes: List<NodeFacts>, display: PixelSize, limit: Int = MAX_ELEMENTS): List<ScreenElement> {
+    /** All visible, enabled, interactable nodes on the display, in reading order, numbered from 1. */
+    fun select(nodes: List<NodeFacts>, display: PixelSize): List<ScreenElement> {
         val screen = PixelRect(0, 0, display.width, display.height)
         val chosen = nodes.indices.filter { i -> isInteractable(nodes[i]) && onScreen(nodes[i], screen) }
         val labels = descendantText(nodes)
         return chosen
             .sortedWith(compareBy({ nodes[it].bounds.top }, { nodes[it].bounds.left }))
-            .take(limit)
             .mapIndexed { index, i ->
                 val node = nodes[i]
                 ScreenElement(
@@ -156,12 +158,7 @@ object ElementFilter {
         else -> null
     }
 
-    /**
-     * The label of a consequential button under `point`, the smallest pressable element there, or null. The phone
-     * asks its owner before an agent presses it, whatever the agent said.
-     */
-    fun consequentialLabelAt(elements: List<ScreenElement>, point: DisplayPoint): String? =
-        elements.filter { it.isPressable && point in it.bounds }
-            .minByOrNull { it.bounds.width.toLong() * it.bounds.height }
-            ?.label?.takeIf(Labels::isConsequential)
+    /** The element a touch at `point` reaches: the smallest one there, or null where the phone sees no control. */
+    fun elementAt(elements: List<ScreenElement>, point: DisplayPoint): ScreenElement? =
+        elements.filter { point in it.bounds }.minByOrNull { it.bounds.width.toLong() * it.bounds.height }
 }

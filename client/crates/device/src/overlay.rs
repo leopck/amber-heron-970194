@@ -2,6 +2,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 
 use agenthub_core::host::SessionInfo;
 
+use crate::error::StopReason;
 use crate::geometry::OsRect;
 
 /// What the person sees of agents and viewers on this device. crates/desktop implements it with click-through
@@ -19,11 +20,26 @@ pub trait Overlay: Send + Sync {
     /// Takes the open question away unanswered: the call was withdrawn or the person stopped the agent.
     fn withdraw_question(&self);
 
-    /// The person pressed Esc twice: end every agent and control session on this device.
-    fn stop_all_sessions(&self);
+    /// The person stopped the agents: they took over during an `act` (`PersonMoved`, `PersonTyped`) or pressed Esc
+    /// twice (`EscapeTwice`). Tell core, so the server withdraws the agents' permission to use this device until it
+    /// is given again; for `EscapeTwice` also end every control session. Called once per stop.
+    fn agents_stopped(&self, reason: StopReason);
 
     /// Who is watching or controlling this device now, for the visible indicator. Empty: nobody.
     fn sessions_changed(&self, sessions: &[SessionInfo]);
+
+    /// The overlay's own windows (CGWindowIDs), which macOS captures leave out; asked for whenever a capture starts.
+    /// ScreenCaptureKit ignores a window's sharing type since macOS 15. Windows does not ask: there the overlay keeps
+    /// itself out with `WDA_EXCLUDEFROMCAPTURE`.
+    fn excluded_windows(&self) -> Vec<u32>;
+
+    /// The overlay's click-through windows (CGWindowIDs), which clicks pass to the app below: the frames of `show`,
+    /// never the question. macOS only, like `excluded_windows`.
+    fn pass_through_windows(&self) -> Vec<u32>;
+
+    /// Whether one of AgentHub's own windows, panels included, has the keyboard now. Keys and text are then not
+    /// injected, so an agent cannot type into AgentHub (for example its assistant bar). Called before every key.
+    fn has_keyboard(&self) -> bool;
 }
 
 /// Something only the person at the device may decide. Headings and titles are in [`crate::prompts`].
@@ -31,11 +47,16 @@ pub trait Overlay: Send + Sync {
 pub enum Question {
     /// An agent's `act` is about to run: Allow runs every step, Refuse none. Title [`crate::prompts::ACT_TITLE`].
     Act {
-        /// What the device itself recognised in the steps, under [`crate::prompts::DEVICE_SEES_HEADING`]; may be empty.
+        /// What the device itself recognised in the steps, under [`crate::prompts::DEVICE_SEES_HEADING`]; may be
+        /// empty.
         device_sees: Vec<String>,
         /// The agent's own description, under [`crate::prompts::AGENT_SAYS_HEADING`].
         agent_says: Option<String>,
+        /// Some of the agent's steps already ran: the footnote is [`crate::prompts::ACT_FOOTNOTE_PARTWAY`] instead
+        /// of [`crate::prompts::ACT_FOOTNOTE`].
+        steps_ran: bool,
     },
+
     /// An agent in a chat asks once per run to use this device. Title [`crate::prompts::APPROVE_TITLE`].
     UseDevice { agent: String, task: String },
 }

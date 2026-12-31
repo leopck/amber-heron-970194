@@ -10,10 +10,10 @@ use crate::error::Result;
 use crate::sync::lock;
 
 /// Bumped when the tables change; the store is only a copy, so an older one is dropped and filled again.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const DROP_ALL: &str = "
 DROP TABLE IF EXISTS settings; DROP TABLE IF EXISTS projects; DROP TABLE IF EXISTS conversations;
-DROP TABLE IF EXISTS turns; DROP TABLE IF EXISTS histories;
+DROP TABLE IF EXISTS turns; DROP TABLE IF EXISTS histories; DROP TABLE IF EXISTS notifications;
 ";
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS turns (
 CREATE INDEX IF NOT EXISTS turns_by_conversation ON turns(conversation_id, created_at, id);
 -- Conversations whose whole history is stored (up to the newest turns seen then).
 CREATE TABLE IF NOT EXISTS histories (conversation_id TEXT PRIMARY KEY);
+-- Notifications the app was told about, with the status it was told.
+CREATE TABLE IF NOT EXISTS notifications (id TEXT PRIMARY KEY, status TEXT NOT NULL);
 ";
 const USER_KEY: &str = "user";
 
@@ -82,24 +84,27 @@ impl Store {
         Ok(Self { connection: Arc::new(Mutex::new(connection)) })
     }
 
-    /// Empties the store when `user` is not the person whose data it holds.
-    pub(crate) fn belongs_to(&self, user: &str) -> Result<()> {
+    /// Empties the store when `user` is not the person whose data it holds. Returns whether it did.
+    pub(crate) fn belongs_to(&self, user: &str) -> Result<bool> {
         let mut connection = lock(&self.connection);
         let owner: Option<String> =
             connection.query_row("SELECT value FROM settings WHERE key = ?1", [USER_KEY], |r| r.get(0)).optional()?;
         if owner.as_deref() == Some(user) {
-            return Ok(());
+            return Ok(false);
         }
         let transaction = connection.transaction()?;
-        transaction.execute_batch("DELETE FROM projects; DELETE FROM conversations; DELETE FROM turns; DELETE FROM histories;")?;
+        transaction.execute_batch(
+            "DELETE FROM projects; DELETE FROM conversations; DELETE FROM turns; DELETE FROM histories; DELETE FROM notifications;",
+        )?;
         transaction.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![USER_KEY, user])?;
         transaction.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn clear(&self) -> Result<()> {
         lock(&self.connection).execute_batch(
-            "DELETE FROM projects; DELETE FROM conversations; DELETE FROM turns; DELETE FROM histories; DELETE FROM settings;",
+            "DELETE FROM projects; DELETE FROM conversations; DELETE FROM turns; DELETE FROM histories; DELETE FROM notifications;
+             DELETE FROM settings;",
         )?;
         Ok(())
     }
@@ -219,6 +224,27 @@ impl Store {
         Ok(found)
     }
 
+    pub(crate) fn delete_conversation(&self, id: &str) -> Result<()> {
+        let mut connection = lock(&self.connection);
+        let transaction = connection.transaction()?;
+        transaction.execute("DELETE FROM turns WHERE conversation_id = ?1", [id])?;
+        transaction.execute("DELETE FROM conversations WHERE id = ?1", [id])?;
+        transaction.execute("DELETE FROM histories WHERE conversation_id = ?1", [id])?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Notes that the app was told about `id` in `status`. Returns false when it already was.
+    pub(crate) fn note_notification(&self, id: &str, status: &str) -> Result<bool> {
+        let connection = lock(&self.connection);
+        let changed = connection.execute(
+            "INSERT INTO notifications (id, status) VALUES (?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET status = excluded.status WHERE status != excluded.status",
+            params![id, status],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub(crate) fn has_turn(&self, id: &str) -> Result<bool> {
         let connection = lock(&self.connection);
         Ok(connection.query_row("SELECT 1 FROM turns WHERE id = ?1", [id], |_| Ok(())).optional()?.is_some())
@@ -272,6 +298,14 @@ mod tests {
     }
 
     #[test]
+    fn tells_each_notification_once_per_status() {
+        let store = Store::in_memory().unwrap();
+        assert!(store.note_notification("n1", "unread").unwrap());
+        assert!(!store.note_notification("n1", "unread").unwrap());
+        assert!(store.note_notification("n1", "answered").unwrap());
+    }
+
+    #[test]
     fn indexes_turns_with_their_weight() {
         let store = Store::in_memory().unwrap();
         let mut answered = turn("t2", 2);
@@ -288,11 +322,11 @@ mod tests {
     #[test]
     fn forgets_everything_when_another_person_signs_in() {
         let store = Store::in_memory().unwrap();
-        store.belongs_to("alice").unwrap();
+        assert!(store.belongs_to("alice").unwrap());
         store.save_turns(&[turn("t1", 1)]).unwrap();
-        store.belongs_to("alice").unwrap();
+        assert!(!store.belongs_to("alice").unwrap());
         assert_eq!(store.turns("c", None, 10).unwrap().turns.len(), 1);
-        store.belongs_to("bob").unwrap();
+        assert!(store.belongs_to("bob").unwrap());
         assert!(store.turns("c", None, 10).unwrap().turns.is_empty());
     }
 }

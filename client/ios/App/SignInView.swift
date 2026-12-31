@@ -47,6 +47,8 @@ struct SignInView: View {
                     .accessibilityIdentifier("sign-in")
                 }
             }
+            .frame(maxWidth: 560) // a readable form on iPad and in wide windows
+            .frame(maxWidth: .infinity)
             .navigationTitle("AgentHub")
             .onAppear { server = hub.server?.absoluteString ?? server }
         }
@@ -107,6 +109,7 @@ struct SettingsView: View {
         case .replaced: String(localized: "Screen sharing has the connection")
         case .refused(let reason): String(localized: "Refused: \(reason)")
         case .disabled: String(localized: "Paused")
+        case .unavailable: String(localized: "Chat only: this server has no device connection")
         }
     }
 }

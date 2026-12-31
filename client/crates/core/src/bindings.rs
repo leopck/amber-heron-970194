@@ -257,18 +257,62 @@ impl From<api::User> for HubUser {
 }
 
 #[derive(uniffi::Record)]
+pub struct HubEffort {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(uniffi::Record)]
+pub struct HubModel {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub is_default: bool,
+    pub efforts: Vec<HubEffort>,
+}
+
+#[derive(uniffi::Record)]
 pub struct HubAccount {
     pub id: String,
     pub provider: String,
     pub label: String,
     pub model: Option<String>,
-    pub models: Vec<String>,
+    pub models: Vec<HubModel>,
 }
 
 impl From<api::Account> for HubAccount {
     fn from(a: api::Account) -> Self {
-        HubAccount { id: a.id, provider: a.provider, label: a.label, model: a.model, models: a.models }
+        let models = a
+            .models
+            .into_iter()
+            .map(|m| HubModel {
+                id: m.id,
+                name: m.name,
+                description: m.description,
+                is_default: m.is_default,
+                efforts: m.efforts.into_iter().map(|e| HubEffort { id: e.id, name: e.name }).collect(),
+            })
+            .collect();
+        HubAccount { id: a.id, provider: a.provider, label: a.label, model: a.model, models }
     }
+}
+
+/// An account to answer, with its model and effort (`None`: the account's default).
+#[derive(uniffi::Record)]
+pub struct HubAccountChoice {
+    pub account: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+fn choices(accounts: Vec<HubAccountChoice>) -> Vec<api::AccountChoice> {
+    accounts.into_iter().map(|a| api::AccountChoice { account: a.account, model: a.model, effort: a.effort }).collect()
+}
+
+#[derive(uniffi::Record)]
+pub struct HubGeneratedFile {
+    pub path: String,
+    pub size: Option<u64>,
 }
 
 #[derive(uniffi::Record)]
@@ -402,6 +446,8 @@ pub struct HubPart {
     pub tool_status: Option<HubStatus>,
     /// The tool output is a preview: `HubClient.full_part` has all of it.
     pub truncated: bool,
+    /// Characters (UTF-16 units) of the full tool output.
+    pub output_length: u64,
     /// Rows of a Markdown part.
     pub block_count: u32,
 }
@@ -416,6 +462,7 @@ impl From<&api::Part> for HubPart {
             tool_input: String::new(),
             tool_status: None,
             truncated: false,
+            output_length: 0,
             block_count: 0,
         };
         match part {
@@ -427,6 +474,7 @@ impl From<&api::Part> for HubPart {
                 tool_input: tool.input.clone(),
                 tool_status: Some(tool.status.clone().into()),
                 truncated: tool.truncated,
+                output_length: tool.output_length,
                 ..base(HubPartKind::Tool, &tool.output)
             },
         }
@@ -456,7 +504,7 @@ pub struct HubTurn {
     pub status: HubStatus,
     pub created_at: i64,
     pub attachments: Vec<HubAttachment>,
-    pub files: Vec<String>,
+    pub files: Vec<HubGeneratedFile>,
     pub responses: Vec<HubResponse>,
 }
 
@@ -469,7 +517,7 @@ impl From<&Turn> for HubTurn {
             status: t.status.clone().into(),
             created_at: t.created_at,
             attachments: t.attachments.iter().cloned().map(Into::into).collect(),
-            files: t.files.clone(),
+            files: t.files.iter().map(|f| HubGeneratedFile { path: f.path.clone(), size: f.size }).collect(),
             responses: t
                 .responses
                 .iter()
@@ -515,8 +563,17 @@ pub struct HubNotification {
     pub project_id: Option<String>,
     pub conversation_id: Option<String>,
     pub turn_id: Option<String>,
-    pub read: bool,
+    pub status: HubNotificationStatus,
     pub created_at: i64,
+}
+
+#[derive(uniffi::Enum)]
+pub enum HubNotificationStatus {
+    Unread,
+    Read,
+    Answered,
+    Dismissed,
+    Other { name: String },
 }
 
 impl From<api::Notification> for HubNotification {
@@ -529,7 +586,13 @@ impl From<api::Notification> for HubNotification {
             project_id: n.project_id,
             conversation_id: n.conversation_id,
             turn_id: n.turn_id,
-            read: n.read,
+            status: match n.status {
+                api::NotificationStatus::Unread => HubNotificationStatus::Unread,
+                api::NotificationStatus::Read => HubNotificationStatus::Read,
+                api::NotificationStatus::Answered => HubNotificationStatus::Answered,
+                api::NotificationStatus::Dismissed => HubNotificationStatus::Dismissed,
+                api::NotificationStatus::Other(name) => HubNotificationStatus::Other { name },
+            },
             created_at: n.created_at,
         }
     }
@@ -582,6 +645,12 @@ impl From<api::Device> for HubDevice {
     }
 }
 
+#[derive(uniffi::Record)]
+pub struct HubDownload {
+    pub bytes: u64,
+    pub filename: Option<String>,
+}
+
 /// A decoded picture: premultiplied RGBA, rows packed.
 #[derive(uniffi::Record)]
 pub struct HubImage {
@@ -602,10 +671,13 @@ pub struct HubWebCookie {
 
 // ------------------------------------------------------------------------------------------------ Markdown
 
+/// Offsets are given twice: in UTF-8 bytes (Rust, Swift's `utf8` view) and in UTF-16 units (Kotlin, `NSString`).
 #[derive(uniffi::Record)]
 pub struct MdSpan {
     pub start: u32,
     pub end: u32,
+    pub start_utf16: u32,
+    pub end_utf16: u32,
     pub bold: bool,
     pub italic: bool,
     pub strike: bool,
@@ -620,15 +692,48 @@ pub struct MdInline {
     pub links: Vec<String>,
 }
 
+/// Converts UTF-8 byte offsets of `text` into UTF-16 offsets, in one pass over the text.
+struct Utf16Offsets {
+    bytes: Vec<u32>,
+    units: Vec<u32>,
+}
+
+impl Utf16Offsets {
+    fn new(text: &str, offsets: impl Iterator<Item = u32>) -> Self {
+        let mut bytes: Vec<u32> = offsets.collect();
+        bytes.sort_unstable();
+        bytes.dedup();
+        let mut units = Vec::with_capacity(bytes.len());
+        let (mut byte, mut unit) = (0u32, 0u32);
+        let mut chars = text.chars();
+        for &wanted in &bytes {
+            while byte < wanted {
+                let Some(c) = chars.next() else { break };
+                byte += c.len_utf8() as u32;
+                unit += c.len_utf16() as u32;
+            }
+            units.push(unit);
+        }
+        Self { bytes, units }
+    }
+
+    fn get(&self, byte: u32) -> u32 {
+        self.bytes.binary_search(&byte).map_or(0, |i| self.units[i])
+    }
+}
+
 impl From<&markdown::Inline> for MdInline {
     fn from(inline: &markdown::Inline) -> Self {
         use markdown::Style;
+        let utf16 = Utf16Offsets::new(&inline.text, inline.spans.iter().flat_map(|s| [s.start, s.end]));
         let spans = inline
             .spans
             .iter()
             .map(|s| MdSpan {
                 start: s.start,
                 end: s.end,
+                start_utf16: utf16.get(s.start),
+                end_utf16: utf16.get(s.end),
                 bold: s.style.contains(Style::BOLD),
                 italic: s.style.contains(Style::ITALIC),
                 strike: s.style.contains(Style::STRIKE),
@@ -658,6 +763,8 @@ pub enum MdTokenKind {
 pub struct MdToken {
     pub start: u32,
     pub end: u32,
+    pub start_utf16: u32,
+    pub end_utf16: u32,
     pub kind: MdTokenKind,
 }
 
@@ -717,12 +824,21 @@ impl From<&Block> for MdBlock {
         match block {
             Block::Paragraph(text) => MdBlock::Paragraph { text: text.into() },
             Block::Heading { level, text } => MdBlock::Heading { level: *level, text: text.into() },
-            Block::Code(code) => MdBlock::Code {
-                lang: code.lang.clone(),
-                text: code.text.to_string(),
-                tokens: code.spans.iter().map(|t| MdToken { start: t.start, end: t.end, kind: token_kind(t.kind) }).collect(),
-                first_line: code.first_line,
-            },
+            Block::Code(code) => {
+                let utf16 = Utf16Offsets::new(&code.text, code.spans.iter().flat_map(|t| [t.start, t.end]));
+                let tokens = code
+                    .spans
+                    .iter()
+                    .map(|t| MdToken {
+                        start: t.start,
+                        end: t.end,
+                        start_utf16: utf16.get(t.start),
+                        end_utf16: utf16.get(t.end),
+                        kind: token_kind(t.kind),
+                    })
+                    .collect();
+                MdBlock::Code { lang: code.lang.clone(), text: code.text.to_string(), tokens, first_line: code.first_line }
+            }
             Block::List(list) => MdBlock::ListBlock {
                 start: list.start,
                 items: list
@@ -1057,6 +1173,8 @@ pub enum HubConnectionState {
     Connecting,
     Online,
     Offline { reason: String },
+    /// The server refused the device link itself (e.g. an older server): chat works, devices do not.
+    Unavailable { reason: String },
     NeedsAccessLogin { url: String },
     Replaced,
     Refused { reason: String },
@@ -1069,6 +1187,7 @@ impl From<ConnectionState> for HubConnectionState {
             ConnectionState::Connecting => HubConnectionState::Connecting,
             ConnectionState::Online => HubConnectionState::Online,
             ConnectionState::Offline { reason } => HubConnectionState::Offline { reason },
+            ConnectionState::Unavailable { reason } => HubConnectionState::Unavailable { reason },
             ConnectionState::NeedsAccessLogin { url } => HubConnectionState::NeedsAccessLogin { url: url.to_string() },
             ConnectionState::Replaced => HubConnectionState::Replaced,
             ConnectionState::Refused { reason } => HubConnectionState::Refused { reason },
@@ -1332,10 +1451,34 @@ impl HubClient {
         Ok(self.cache.page(page).turns)
     }
 
-    pub async fn send(&self, conversation: String, prompt: String, accounts: Vec<String>, attachments: Vec<String>) -> FfiResult<HubTurn> {
-        let turn = self.client.send(&conversation, &prompt, &accounts, &attachments).await?;
+    pub async fn send(&self, conversation: String, prompt: String, accounts: Vec<HubAccountChoice>, attachments: Vec<String>) -> FfiResult<HubTurn> {
+        let turn = self.client.send(&conversation, &prompt, &choices(accounts), &attachments).await?;
         lock(&self.cache.turns).insert(turn.id.clone(), turn.clone());
         Ok(HubTurn::from(&*turn))
+    }
+
+    /// Finishes an interrupted turn in a new one.
+    pub async fn continue_turn(&self, turn: String, accounts: Vec<HubAccountChoice>) -> FfiResult<HubTurn> {
+        let turn = self.client.continue_turn(&turn, &choices(accounts)).await?;
+        lock(&self.cache.turns).insert(turn.id.clone(), turn.clone());
+        Ok(HubTurn::from(&*turn))
+    }
+
+    pub async fn rename_conversation(&self, id: String, title: String) -> FfiResult<HubConversation> {
+        Ok(self.client.rename_conversation(&id, &title).await?.into())
+    }
+
+    pub async fn delete_conversation(&self, id: String) -> FfiResult<()> {
+        Ok(self.client.delete_conversation(&id).await?)
+    }
+
+    /// Files uploaded for the next message and not sent yet.
+    pub async fn draft_attachments(&self, conversation: String) -> FfiResult<Vec<HubAttachment>> {
+        Ok(self.client.draft_attachments(&conversation).await?.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn delete_attachment(&self, id: String) -> FfiResult<()> {
+        Ok(self.client.delete_attachment(&id).await?)
     }
 
     pub async fn cancel(&self, turn: String) -> FfiResult<()> {
@@ -1366,6 +1509,16 @@ impl HubClient {
         let filter = if all { api::NotificationFilter::All } else { api::NotificationFilter::Unread };
         let list = self.client.notifications(filter).await?;
         Ok(HubNotificationList { items: list.items.into_iter().map(Into::into).collect(), unread: list.unread })
+    }
+
+    /// The app came to the front or woke up: reads notifications now if the device link cannot bring them.
+    pub fn refresh_notifications(&self) {
+        self.client.refresh_notifications();
+    }
+
+    /// Low-power mode: notifications are read less often while the device link is down.
+    pub fn set_power_saving(&self, saving: bool) {
+        self.client.set_power_saving(saving);
     }
 
     pub async fn read_notification(&self, id: String) -> FfiResult<()> {
@@ -1406,6 +1559,18 @@ impl HubClient {
         Ok(self.client.upload(&conversation, std::path::Path::new(&path), report).await?.into())
     }
 
+    /// Saves a server path to `dest` (which must not exist) with the login; returns the bytes written and the
+    /// suggested name. Phones keep downloads inside the app, so no "from the internet" mark is set.
+    pub async fn download(&self, path: String, dest: String, progress: Option<Arc<dyn HubProgress>>) -> FfiResult<HubDownload> {
+        let report = move |written: u64| {
+            if let Some(progress) = &progress {
+                progress.on_progress(written);
+            }
+        };
+        let saved = self.client.download(&path, std::path::Path::new(&dest), report, |_, _| Ok(())).await?;
+        Ok(HubDownload { bytes: saved.bytes, filename: saved.filename })
+    }
+
     /// Premultiplied RGBA, scaled so the longest side is at most `max_px`.
     pub async fn image(&self, url: String, max_px: u32) -> FfiResult<HubImage> {
         let image = self.client.image(&url, max_px, PixelFormat::Rgba).await?;
@@ -1414,6 +1579,11 @@ impl HubClient {
 
     pub async fn devices(&self) -> FfiResult<Vec<HubDevice>> {
         Ok(self.client.devices().await?.into_iter().map(Into::into).collect())
+    }
+
+    /// Whether the server allows sessions and agent calls at all (`DEVICE_CONTROL`); known once online.
+    pub fn server_allows_device_control(&self) -> bool {
+        self.client.server_allows_device_control()
     }
 
     pub fn known_devices(&self) -> Vec<HubDevice> {
@@ -1426,6 +1596,15 @@ impl HubClient {
 
     pub fn set_device(&self, allow_control: bool, allow_agents: bool) {
         self.client.set_device(allow_control, allow_agents);
+    }
+
+    pub fn set_device_name(&self, name: String) {
+        self.client.set_device_name(&name);
+    }
+
+    /// Stop, Esc twice: ends agent calls, refuses the runs approved here, stops the live assistant on this device.
+    pub fn stop_agents(&self) {
+        self.client.stop_agents();
     }
 
     pub fn set_push(&self, push: HubPush) {
@@ -1492,6 +1671,11 @@ impl HubDeviceLink {
             move |event| listener.on_event(hub_event(event, &cache)),
         )?;
         Ok(Arc::new(Self { link }))
+    }
+
+    /// Stops the agents on this device, as `HubClient.stop_agents`.
+    pub fn stop_agents(&self) {
+        self.link.stop_agents();
     }
 
     /// Ends every session and the connection.

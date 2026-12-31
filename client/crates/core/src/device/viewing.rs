@@ -123,15 +123,20 @@ impl RemoteScreen {
 }
 
 impl RemoteInner {
-    fn resize(&self, screen: ScreenSize) {
-        *lock(&self.image) = ScreenImage::new(screen.width, screen.height);
+    fn resize(&self, screen: ScreenSize) -> Result<()> {
+        *lock(&self.image) = ScreenImage::new(screen.width, screen.height)?;
         lock(&self.changes).whole = true;
+        Ok(())
     }
 
     /// Decodes one picture frame and draws it. Runs on a blocking thread, one frame at a time per session.
     fn apply(&self, data: &[u8]) -> Result<()> {
         let frame = read_picture_frame(data)?;
-        let decoded = crate::screen::decode::decode_all(&frame.rects)?;
+        let (width, height) = {
+            let image = lock(&self.image);
+            (image.width(), image.height())
+        };
+        let decoded = crate::screen::decode::decode_all(&frame.rects, width, height)?;
         let drawn = lock(&self.image).draw_all(&decoded)?;
         let mut changes = lock(&self.changes);
         if !changes.whole {
@@ -157,13 +162,15 @@ impl Viewing {
         Self { screens: Arc::default(), outbox, events, runtime }
     }
 
-    pub(crate) fn open(&self, device: String, session: u32, control: bool, screen: ScreenSize) -> RemoteScreen {
+    /// Fails for a screen size no viewer should hold (see [`crate::screen::MAX_SCREEN_SIDE`]).
+    pub(crate) fn open(&self, device: String, session: u32, control: bool, screen: ScreenSize) -> Result<RemoteScreen> {
+        let image = ScreenImage::new(screen.width, screen.height)?;
         let (pictures, mut queue) = mpsc::unbounded_channel::<Vec<u8>>();
         let inner = Arc::new(RemoteInner {
             session,
             device,
             control,
-            image: Mutex::new(ScreenImage::new(screen.width, screen.height)),
+            image: Mutex::new(image),
             changes: Mutex::new(Changes { whole: true, rects: Vec::new() }),
             decoded_seq: AtomicU32::new(0),
             acked_seq: AtomicU32::new(0),
@@ -185,7 +192,7 @@ impl Viewing {
                 }
             }
         });
-        RemoteScreen { inner }
+        Ok(RemoteScreen { inner })
     }
 
     pub(crate) fn on_picture(&self, session: u32, data: Vec<u8>) {
@@ -196,7 +203,11 @@ impl Viewing {
 
     pub(crate) fn on_resized(&self, session: u32, screen: ScreenSize) {
         let Some(remote) = lock(&self.screens).get(&session).cloned() else { return };
-        remote.resize(screen);
+        if let Err(e) = remote.resize(screen) {
+            RemoteScreen { inner: remote }.close();
+            self.on_closed(session, e.to_string());
+            return;
+        }
         self.events.as_ref()(Event::Session(SessionEvent::Resized { session, screen }));
     }
 

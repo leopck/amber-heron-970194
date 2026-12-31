@@ -13,7 +13,9 @@ struct DevicesView: View {
             Section {
                 Toggle("Allow viewing", isOn: $viewing)
                 Toggle("Allow agents to look", isOn: $agents)
-                ScreenShareRow(isBroadcasting: model.isBroadcasting, allowed: viewing)
+                ScreenShareRow(isBroadcasting: model.isBroadcasting, allowed: viewing && hub.deviceControlAllowed)
+                Button("Stop agents now", systemImage: "hand.raised", role: .destructive) { model.stopAgents() }
+                    .disabled(!agents)
             } header: {
                 Text("This \(UIDevice.current.model)")
             } footer: {
@@ -25,6 +27,20 @@ struct DevicesView: View {
                 }
                 ForEach(model.otherDevices, id: \.id) { device in
                     DeviceRow(device: device, open: { open(device) }, assist: { assisting = device })
+                        .disabled(!hub.deviceControlAllowed)
+                }
+            }
+            if case .unavailable = hub.connection {
+                Section {
+                    Label("Your AgentHub does not offer devices or live notifications yet. Chats work as usual.",
+                          systemImage: "info.circle")
+                        .foregroundStyle(.secondary)
+                }
+            } else if !hub.deviceControlAllowed {
+                Section {
+                    Label("Your AgentHub has device control turned off (DEVICE_CONTROL). Viewing, agents and the assistant are unavailable.",
+                          systemImage: "lock")
+                        .foregroundStyle(.secondary)
                 }
             }
             if let problem = model.problem {

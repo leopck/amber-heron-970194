@@ -1,7 +1,7 @@
 //! The server's JSON for people, accounts, projects, conversations and search, as [`crate::api`] types.
 use serde_json::Value;
 
-use crate::api::{Account, Conversation, Meta, Project, Role, SearchHit, User};
+use crate::api::{Account, Conversation, Effort, Meta, Model, Project, Role, SearchHit, User};
 use crate::error::{Error, Result};
 use crate::turns::str_field;
 
@@ -37,13 +37,31 @@ pub(crate) fn user(value: &Value) -> Result<User> {
     })
 }
 
-/// A model entry: a name, or an object with an id.
-fn model_name(value: &Value) -> Option<String> {
-    value.as_str().map(str::to_string).or_else(|| ["value", "id", "name"].iter().find_map(|key| str_field(value, key)))
+/// A model entry: an object as `accountModels` makes it (server/src/accounts.js), or a bare name.
+fn model(value: &Value) -> Option<Model> {
+    if let Some(name) = value.as_str() {
+        return Some(Model { id: name.into(), name: name.into(), description: String::new(), is_default: false, efforts: Vec::new() });
+    }
+    let id = str_field(value, "id")?;
+    let efforts = value.get("efforts").and_then(Value::as_array).map(|list| {
+        list.iter()
+            .filter_map(|e| {
+                let id = str_field(e, "id")?;
+                Some(Effort { name: str_field(e, "name").unwrap_or_else(|| id.clone()), id })
+            })
+            .collect()
+    });
+    Some(Model {
+        name: str_field(value, "name").or_else(|| str_field(value, "label")).unwrap_or_else(|| id.clone()),
+        description: string(value, "description"),
+        is_default: value.get("isDefault").and_then(Value::as_bool).unwrap_or(false),
+        efforts: efforts.unwrap_or_default(),
+        id,
+    })
 }
 
 pub(crate) fn account(value: &Value) -> Result<Account> {
-    let models = value.get("models").and_then(Value::as_array).map(|m| m.iter().filter_map(model_name).collect()).unwrap_or_default();
+    let models = value.get("models").and_then(Value::as_array).map(|m| m.iter().filter_map(model).collect()).unwrap_or_default();
     Ok(Account {
         id: required(value, "id", "an account")?,
         provider: string(value, "provider"),

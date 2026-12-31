@@ -2,6 +2,7 @@
 //! devices' screens here.
 mod hosting;
 mod outbox;
+mod stop;
 pub(crate) mod protocol;
 pub(crate) mod socket;
 mod viewing;
@@ -12,6 +13,7 @@ use std::thread::JoinHandle;
 use tokio::sync::oneshot;
 use url::Url;
 
+pub use socket::AgentStopper;
 pub use viewing::RemoteScreen;
 
 use crate::config::DeviceInfo;
@@ -59,6 +61,11 @@ impl DeviceLink {
             runtime.shutdown_background();
         })?;
         Ok(Self { socket, stop: std::sync::Mutex::new(Some(stop)), thread: std::sync::Mutex::new(Some(thread)) })
+    }
+
+    /// Stops the agents on this device (`agents.stop`), as [`crate::Client::stop_agents`].
+    pub fn stop_agents(&self) {
+        self.socket.stop_agents();
     }
 
     /// Ends every session and the connection, and waits for the thread to finish.

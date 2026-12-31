@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agenthub_core::screen::{Frame, Rect};
 use block2::RcBlock;
@@ -24,22 +24,63 @@ use objc2_core_video::{
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol, NSString};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCDisplay, SCFrameStatus, SCShareableContent, SCStream, SCStreamConfiguration,
-    SCStreamFrameInfoDirtyRects, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
+    SCStreamFrameInfoDirtyRects, SCStreamFrameInfoDisplayTime, SCStreamFrameInfoStatus,
+    SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 
 use crate::error::{DeviceError, Result};
 use crate::geometry::Display;
-use crate::platform::{CaptureStream, CapturedFrame, FrameReceiver};
+use crate::platform::{CaptureMethod, CaptureStream, CapturedFrame, FrameReceiver};
 
-const FRAMES_PER_SECOND: i32 = 60;
 /// Frames ScreenCaptureKit may have out at once: the newest one kept by the shared part, one with core's encoder,
 /// and room to keep capturing meanwhile.
 const QUEUE_DEPTH: isize = 5;
+/// No minimum interval: a frame comes with every display refresh that changed something. A limit of 1/60 s made a
+/// change also wait for ScreenCaptureKit's own timer: 21.5 instead of 12.3 ms from change to frame (medians on a 60 Hz
+/// CI Mac).
+const NO_MINIMUM_INTERVAL: CMTime = CMTime {
+    value: 0,
+    timescale: 1,
+    flags: CMTimeFlags::Valid,
+    epoch: 0,
+};
 /// How long starting or stopping may take before it counts as failed.
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How a stream is set up: [`StreamSettings::STANDARD`] in the product; the live tests compare others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct StreamSettings {
+    /// Frames ScreenCaptureKit may have out at once, 3 to 8.
+    pub queue_depth: isize,
+    /// At most this many frames per second; `None` for a frame with every display refresh that changed something.
+    pub frame_limit: Option<i32>,
+    pub shows_cursor: bool,
+}
+
+impl StreamSettings {
+    pub const STANDARD: StreamSettings = StreamSettings {
+        queue_depth: QUEUE_DEPTH,
+        frame_limit: None,
+        shows_cursor: true,
+    };
+
+    fn minimum_interval(&self) -> CMTime {
+        match self.frame_limit {
+            None => NO_MINIMUM_INTERVAL,
+            Some(per_second) => CMTime {
+                value: 1,
+                timescale: per_second,
+                flags: CMTimeFlags::Valid,
+                epoch: 0,
+            },
+        }
+    }
+}
+
 pub(super) struct MacCapture {
     stream: Retained<SCStream>,
+    #[cfg(test)]
+    filter: Retained<SCContentFilter>,
     _output: Retained<FrameOutput>,
 }
 
@@ -47,19 +88,39 @@ pub(super) struct MacCapture {
 // own queue after it was added.
 unsafe impl Send for MacCapture {}
 
-impl CaptureStream for MacCapture {}
+impl CaptureStream for MacCapture {
+    fn method(&self) -> CaptureMethod {
+        CaptureMethod::ScreenCaptureKit
+    }
+}
 
 impl MacCapture {
-    pub fn start(display: &Display, frames: Arc<dyn FrameReceiver>) -> Result<Self> {
-        let sc_display = main_sc_display()?;
+    /// Captures the main display without the windows `excluded` (CGWindowIDs, such as the overlay's: ScreenCaptureKit
+    /// ignores a window's sharing type since macOS 15).
+    pub fn start(
+        display: &Display,
+        excluded: &[u32],
+        frames: Arc<dyn FrameReceiver>,
+    ) -> Result<Self> {
+        Self::start_with(display, excluded, frames, StreamSettings::STANDARD)
+    }
+
+    /// As [`MacCapture::start`], set up as `settings` say.
+    pub fn start_with(
+        display: &Display,
+        excluded: &[u32],
+        frames: Arc<dyn FrameReceiver>,
+        settings: StreamSettings,
+    ) -> Result<Self> {
+        let Handed(content) = shareable_content(excluded)?;
         // SAFETY: plain ScreenCaptureKit object construction with valid arguments.
-        let (stream, output) = unsafe {
+        let (stream, filter, output) = unsafe {
             let filter = SCContentFilter::initWithDisplay_excludingWindows(
                 SCContentFilter::alloc(),
-                &sc_display.0,
-                &NSArray::new(),
+                &content.display,
+                &content.excluded,
             );
-            let config = configuration(display);
+            let config = configuration(display, settings);
             let stream = SCStream::initWithFilter_configuration_delegate(
                 SCStream::alloc(),
                 &filter,
@@ -77,16 +138,66 @@ impl MacCapture {
                 .map_err(|e| {
                     DeviceError::os("SCStream.addStreamOutput", e.localizedDescription())
                 })?;
-            (stream, output)
+            (stream, filter, output)
         };
         // SAFETY: the block lives until the completion handler was called or the wait gave up.
         wait_for_completion("SCStream.startCapture", |done| unsafe {
             stream.startCaptureWithCompletionHandler(Some(done))
         })?;
+        #[cfg(not(test))]
+        drop(filter);
         Ok(Self {
             stream,
+            #[cfg(test)]
+            filter,
             _output: output,
         })
+    }
+}
+
+#[cfg(test)]
+impl MacCapture {
+    pub fn counts(&self) -> &FrameCounts {
+        &self._output.ivars().counts
+    }
+
+    /// Hands the stream its own content filter again, which may make ScreenCaptureKit send a new complete frame.
+    pub fn refresh(&self) -> Result<()> {
+        // SAFETY: the block lives until the completion handler was called or the wait gave up.
+        wait_for_completion("SCStream.updateContentFilter", |done| unsafe {
+            self.stream
+                .updateContentFilter_completionHandler(&self.filter, Some(done))
+        })
+    }
+
+    /// A picture of what the stream shows, taken apart from the stream by SCScreenshotManager (macOS 14).
+    pub fn screenshot(&self, display: &Display) -> Result<impl CapturedFrame> {
+        const CALL: &str = "SCScreenshotManager.captureSampleBuffer";
+        let (send, receive) = mpsc::channel();
+        let block = RcBlock::new(move |sample: *mut CMSampleBuffer, error: *mut NSError| {
+            // SAFETY: ScreenCaptureKit passes either valid objects or null.
+            let found = match unsafe { (sample.as_ref(), error.as_ref()) } {
+                (Some(sample), _) => unsafe { sample.image_buffer() }
+                    .ok_or_else(|| DeviceError::os(CALL, "no image")),
+                (None, Some(error)) => Err(DeviceError::os(CALL, error.localizedDescription())),
+                (None, None) => Err(DeviceError::os(CALL, "no picture")),
+            };
+            send.send(Handed(found)).ok();
+        });
+        // SAFETY: a fresh configuration and a valid filter; ScreenCaptureKit copies the block.
+        unsafe {
+            let config = configuration(display, StreamSettings::STANDARD);
+            objc2_screen_capture_kit::SCScreenshotManager::captureSampleBufferWithFilter_configuration_completionHandler(
+                &self.filter,
+                &config,
+                Some(&block),
+            );
+        }
+        let Handed(found) = receive
+            .recv_timeout(COMPLETION_TIMEOUT)
+            .map_err(|e| DeviceError::os(CALL, e))?;
+        MacFrame::lock(found?, None, None)
+            .ok_or_else(|| DeviceError::os(CALL, "unreadable picture"))
     }
 }
 
@@ -100,22 +211,20 @@ impl Drop for MacCapture {
     }
 }
 
-/// Frames in the display's own pixels, BGRA, with the cursor.
-unsafe fn configuration(display: &Display) -> Retained<SCStreamConfiguration> {
+/// Frames in the display's own pixels, BGRA.
+unsafe fn configuration(
+    display: &Display,
+    settings: StreamSettings,
+) -> Retained<SCStreamConfiguration> {
     // SAFETY: setters of a fresh configuration object.
     unsafe {
         let config = SCStreamConfiguration::new();
         config.setWidth(display.size.width as usize);
         config.setHeight(display.size.height as usize);
         config.setPixelFormat(kCVPixelFormatType_32BGRA);
-        config.setMinimumFrameInterval(CMTime {
-            value: 1,
-            timescale: FRAMES_PER_SECOND,
-            flags: CMTimeFlags::Valid,
-            epoch: 0,
-        });
-        config.setShowsCursor(true);
-        config.setQueueDepth(QUEUE_DEPTH);
+        config.setMinimumFrameInterval(settings.minimum_interval());
+        config.setShowsCursor(settings.shows_cursor);
+        config.setQueueDepth(settings.queue_depth);
         config
     }
 }
@@ -126,19 +235,22 @@ struct Handed<T>(T);
 // SAFETY: only used for ScreenCaptureKit's immutable content descriptions, handed over once.
 unsafe impl<T> Send for Handed<T> {}
 
-fn main_sc_display() -> Result<Handed<Retained<SCDisplay>>> {
+/// What a capture shows: the main display, minus the windows to leave out.
+struct CaptureContent {
+    display: Retained<SCDisplay>,
+    excluded: Retained<NSArray<SCWindow>>,
+}
+
+/// The main display, and those of the `excluded` windows that exist, on screen or not.
+fn shareable_content(excluded: &[u32]) -> Result<Handed<CaptureContent>> {
     let (send, receive) = mpsc::channel();
     let main = CGMainDisplayID();
+    let excluded = excluded.to_vec();
     let block = RcBlock::new(
         move |content: *mut SCShareableContent, error: *mut NSError| {
             // SAFETY: ScreenCaptureKit passes either valid objects or null.
             let found = match unsafe { (content.as_ref(), error.as_ref()) } {
-                (Some(content), _) => unsafe { content.displays() }
-                    .iter()
-                    .find(|display| unsafe { display.displayID() } == main)
-                    .ok_or_else(|| {
-                        DeviceError::os("SCShareableContent", "the main display is not shareable")
-                    }),
+                (Some(content), _) => main_and_excluded(content, main, &excluded),
                 (None, Some(error)) => Err(DeviceError::os(
                     "SCShareableContent",
                     error.localizedDescription(),
@@ -149,11 +261,39 @@ fn main_sc_display() -> Result<Handed<Retained<SCDisplay>>> {
         },
     );
     // SAFETY: the block is valid for the call; ScreenCaptureKit copies it.
-    unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&block) };
+    unsafe {
+        SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(false, false, &block)
+    };
     let Handed(found) = receive
         .recv_timeout(COMPLETION_TIMEOUT)
         .map_err(|e| DeviceError::os("SCShareableContent", e))?;
     found.map(Handed)
+}
+
+fn main_and_excluded(
+    content: &SCShareableContent,
+    main: u32,
+    excluded: &[u32],
+) -> Result<CaptureContent> {
+    // SAFETY: reading the properties of a valid content description.
+    unsafe {
+        let display = content
+            .displays()
+            .iter()
+            .find(|display| display.displayID() == main)
+            .ok_or_else(|| {
+                DeviceError::os("SCShareableContent", "the main display is not shareable")
+            })?;
+        let windows: Vec<Retained<SCWindow>> = content
+            .windows()
+            .iter()
+            .filter(|window| excluded.contains(&window.windowID()))
+            .collect();
+        Ok(CaptureContent {
+            display,
+            excluded: NSArray::from_retained_slice(&windows),
+        })
+    }
 }
 
 fn wait_for_completion(
@@ -178,6 +318,19 @@ struct OutputState {
     frames: Arc<dyn FrameReceiver>,
     /// The first frame is the whole screen; only later ones are changes.
     had_first: AtomicBool,
+    /// What ScreenCaptureKit delivered, for the live tests to report.
+    #[cfg(test)]
+    counts: FrameCounts,
+}
+
+/// Sample buffers by SCFrameStatus (0 complete … 5 stopped), complete frames whose pixels could not be read, and
+/// complete frames that came with an empty list of changed rectangles.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(super) struct FrameCounts {
+    pub by_status: [std::sync::atomic::AtomicU32; 6],
+    pub unreadable: std::sync::atomic::AtomicU32,
+    pub no_rectangles: std::sync::atomic::AtomicU32,
 }
 
 define_class!(
@@ -209,6 +362,8 @@ impl FrameOutput {
         let this = Self::alloc().set_ivars(OutputState {
             frames,
             had_first: AtomicBool::new(false),
+            #[cfg(test)]
+            counts: FrameCounts::default(),
         });
         // SAFETY: NSObject's init on a freshly allocated object.
         unsafe { msg_send![super(this), init] }
@@ -219,6 +374,8 @@ impl FrameOutput {
         let Some(info) = (unsafe { frame_info(sample) }) else {
             return;
         };
+        #[cfg(test)]
+        self.count(&info);
         if info.status != SCFrameStatus::Complete.0 as i64 {
             return;
         }
@@ -231,8 +388,31 @@ impl FrameOutput {
         } else {
             None
         };
-        if let Some(frame) = MacFrame::lock(buffer, dirty) {
-            state.frames.receive(Arc::new(frame));
+        let displayed_at = info.display_time.map(super::instant_at_host_time);
+        match MacFrame::lock(buffer, dirty, displayed_at) {
+            Some(frame) => state.frames.receive(Arc::new(frame)),
+            #[cfg(test)]
+            None => {
+                state.counts.unreadable.fetch_add(1, Ordering::Relaxed);
+            }
+            #[cfg(not(test))]
+            None => {}
+        }
+    }
+
+    #[cfg(test)]
+    fn count(&self, info: &FrameInfo) {
+        let counts = &self.ivars().counts;
+        if let Some(slot) = usize::try_from(info.status)
+            .ok()
+            .and_then(|s| counts.by_status.get(s))
+        {
+            slot.fetch_add(1, Ordering::Relaxed);
+        }
+        if info.status == SCFrameStatus::Complete.0 as i64
+            && info.dirty.as_ref().is_some_and(Vec::is_empty)
+        {
+            counts.no_rectangles.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -241,6 +421,8 @@ struct FrameInfo {
     status: i64,
     /// In pixels of the frame.
     dirty: Option<Vec<CGRect>>,
+    /// When the frame was put on the display, in host time units (mach_absolute_time).
+    display_time: Option<u64>,
 }
 
 /// Reads the status and the changed rectangles that ScreenCaptureKit attaches to each frame.
@@ -276,7 +458,14 @@ unsafe fn frame_info(sample: &CMSampleBuffer) -> Option<FrameInfo> {
                     })
                     .collect()
             });
-        Some(FrameInfo { status, dirty })
+        let display_time = lookup(SCStreamFrameInfoDisplayTime)
+            .and_then(|time| time.downcast_ref::<CFNumber>()?.as_i64())
+            .and_then(|time| u64::try_from(time).ok());
+        Some(FrameInfo {
+            status,
+            dirty,
+            display_time,
+        })
     }
 }
 
@@ -288,6 +477,7 @@ struct MacFrame {
     height: u32,
     stride: usize,
     dirty: Option<Vec<Rect>>,
+    displayed_at: Option<Instant>,
 }
 
 // SAFETY: the pixel buffer is a thread-safe CF object, locked read-only for the frame's whole life, and nothing
@@ -296,7 +486,11 @@ unsafe impl Send for MacFrame {}
 unsafe impl Sync for MacFrame {}
 
 impl MacFrame {
-    fn lock(buffer: CFRetained<CVPixelBuffer>, dirty: Option<Vec<CGRect>>) -> Option<Self> {
+    fn lock(
+        buffer: CFRetained<CVPixelBuffer>,
+        dirty: Option<Vec<CGRect>>,
+        displayed_at: Option<Instant>,
+    ) -> Option<Self> {
         if CVPixelBufferGetPixelFormatType(&buffer) != kCVPixelFormatType_32BGRA {
             return None;
         }
@@ -318,6 +512,7 @@ impl MacFrame {
                 height,
                 stride: CVPixelBufferGetBytesPerRow(&buffer),
                 dirty,
+                displayed_at,
                 base,
                 buffer: buffer.clone(),
             }
@@ -348,6 +543,10 @@ impl CapturedFrame for MacFrame {
             bgra,
             dirty: self.dirty.as_deref(),
         }
+    }
+
+    fn displayed_at(&self) -> Option<Instant> {
+        self.displayed_at
     }
 }
 

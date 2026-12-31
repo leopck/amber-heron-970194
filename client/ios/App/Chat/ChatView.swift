@@ -35,7 +35,6 @@ struct ChatView: View {
     private func open() async {
         guard let client = hub.client, let server = hub.server else { return }
         let model = ConversationModel(conversationID: conversation.id, projectID: conversation.projectId, client: client)
-        model.accountID = hub.meta?.accounts.first?.id
         hub.register(model)
         renderer = BlockRenderer(linkBase: server)
         images = ImageLoader(client: client)
@@ -91,7 +90,7 @@ struct ComposerView: View {
                         .accessibilityIdentifier("send")
                 }
             }
-            if accounts.count > 1 { accountPicker }
+            if !accounts.isEmpty { agentMenu }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -115,12 +114,45 @@ struct ComposerView: View {
         .accessibilityLabel("Attach")
     }
 
-    private var accountPicker: some View {
-        Picker("Agent", selection: $model.accountID) {
-            ForEach(accounts, id: \.id) { account in Text(account.label).tag(Optional(account.id)) }
+    /// Agent, model and effort for the next message, as on the website; nothing chosen: the server decides.
+    private var agentMenu: some View {
+        Menu {
+            Button("Automatic") { model.choice = nil }
+            ForEach(accounts, id: \.id) { account in
+                if account.models.isEmpty {
+                    Button(account.label) { model.choice = HubAccountChoice(account: account.id, model: nil, effort: nil) }
+                } else {
+                    Menu(account.label) {
+                        ForEach(account.models, id: \.id) { choice in modelItem(choice, of: account) }
+                    }
+                }
+            }
+        } label: {
+            Label(choiceTitle, systemImage: "sparkles").font(.footnote)
         }
-        .pickerStyle(.menu)
-        .font(.footnote)
+    }
+
+    @ViewBuilder
+    private func modelItem(_ choice: HubModel, of account: HubAccount) -> some View {
+        if choice.efforts.isEmpty {
+            Button(choice.name) { model.choice = HubAccountChoice(account: account.id, model: choice.id, effort: nil) }
+        } else {
+            Menu(choice.name) {
+                ForEach(choice.efforts, id: \.id) { effort in
+                    Button(effort.name) {
+                        model.choice = HubAccountChoice(account: account.id, model: choice.id, effort: effort.id)
+                    }
+                }
+            }
+        }
+    }
+
+    private var choiceTitle: String {
+        guard let choice = model.choice, let account = accounts.first(where: { $0.id == choice.account }) else {
+            return String(localized: "Automatic")
+        }
+        let modelName = choice.model.flatMap { id in account.models.first { $0.id == id }?.name }
+        return [account.label, modelName, choice.effort].compactMap { $0 }.joined(separator: " · ")
     }
 
     private func send() {

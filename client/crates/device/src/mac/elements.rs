@@ -5,6 +5,7 @@ use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 use std::time::{Duration, Instant};
 
+use objc2_app_kit::NSWorkspace;
 use objc2_application_services::{
     AXCopyMultipleAttributeOptions, AXError, AXUIElement, AXValue, AXValueType,
 };
@@ -13,8 +14,8 @@ use objc2_core_foundation::{
 };
 
 use crate::elements::{RawElement, Role};
-use crate::error::Result;
-use crate::geometry::{Display, OsRect};
+use crate::error::{DeviceError, Result};
+use crate::geometry::{Display, OsPoint, OsRect};
 use crate::platform::{Focus, Foreground};
 
 const MAX_VISITED: usize = 4000;
@@ -24,11 +25,8 @@ const TIME_LIMIT: Duration = Duration::from_millis(400);
 const MESSAGING_TIMEOUT_S: f32 = 0.25;
 
 pub(super) fn foreground(display: &Display, limit: usize) -> Result<Foreground> {
-    // SAFETY: creating the system-wide element and setting this process's timeout have no preconditions.
-    let system = unsafe { AXUIElement::new_system_wide() };
-    unsafe { system.set_messaging_timeout(MESSAGING_TIMEOUT_S) };
     let names = Names::new();
-    let Some(app) = attribute(&system, &names.focused_application).and_then(as_element) else {
+    let Some(app) = focused_app(&names)? else {
         return Ok(Foreground::default());
     };
     let window = attribute(&app, &names.focused_window).and_then(as_element);
@@ -62,27 +60,27 @@ pub(super) fn foreground(display: &Display, limit: usize) -> Result<Foreground> 
 }
 
 pub(super) fn focus() -> Result<Focus> {
-    // SAFETY: as in `foreground`.
-    let system = unsafe { AXUIElement::new_system_wide() };
-    unsafe { system.set_messaging_timeout(MESSAGING_TIMEOUT_S) };
     let names = Names::new();
-    let Some(app) = attribute(&system, &names.focused_application).and_then(as_element) else {
+    let Some(app) = focused_app(&names)? else {
         return Ok(Focus::default());
     };
-    let default_button = attribute(&app, &names.focused_window)
-        .and_then(as_element)
-        .and_then(|window| attribute(&window, &names.default_button))
-        .and_then(as_element)
-        .and_then(|button| label_of(&button, &names));
-    let focused_button = attribute(&app, &names.focused_element)
-        .and_then(as_element)
-        .filter(|element| {
-            let role = attribute(element, &names.role)
-                .and_then(|v| as_string(&v))
-                .unwrap_or_default();
-            role_of(&role, "").is_some_and(Role::is_pressable)
-        })
-        .and_then(|element| label_of(&element, &names));
+    let window = read(&app, &names.focused_window)?.and_then(as_element);
+    let default_button = match window
+        .map(|w| read(&w, &names.default_button))
+        .transpose()?
+        .flatten()
+    {
+        Some(button) => as_element(button)
+            .map(|b| checked_label(&b, &names))
+            .transpose()?
+            .flatten(),
+        None => None,
+    };
+    let focused = read(&app, &names.focused_element)?.and_then(as_element);
+    let focused_button = match focused {
+        Some(element) if pressable(&element, &names)? => checked_label(&element, &names)?,
+        _ => None,
+    };
     Ok(Focus {
         app: attribute(&app, &names.title).and_then(|v| as_string(&v)),
         executable: executable_of(&app),
@@ -91,11 +89,154 @@ pub(super) fn focus() -> Result<Focus> {
     })
 }
 
-fn label_of(element: &AXUIElement, names: &Names) -> Option<String> {
-    [&names.title, &names.description]
-        .into_iter()
-        .filter_map(|name| attribute(element, name).and_then(|v| as_string(&v)))
-        .find(|label| !label.trim().is_empty())
+fn pressable(element: &AXUIElement, names: &Names) -> Result<bool> {
+    let role = read(element, &names.role)?
+        .and_then(|v| as_string(&v))
+        .unwrap_or_default();
+    Ok(role_of(&role, "").is_some_and(Role::is_pressable))
+}
+
+/// The app with the keyboard focus. The system-wide element's AXFocusedApplication can come back empty while an app
+/// is active and answers fine itself (it did on GitHub's virtual Macs), so then the frontmost app according to
+/// NSWorkspace is asked directly.
+fn focused_app(names: &Names) -> Result<Option<CFRetained<AXUIElement>>> {
+    // SAFETY: creating the system-wide element and setting this process's timeout have no preconditions.
+    let system = unsafe { AXUIElement::new_system_wide() };
+    unsafe { system.set_messaging_timeout(MESSAGING_TIMEOUT_S) };
+    let error = match attribute_or_error(&system, &names.focused_application) {
+        Ok(value) => return Ok(as_element(value)),
+        Err(error) => error,
+    };
+    let Some(pid) = NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .map(|app| app.processIdentifier())
+    else {
+        return match error {
+            AXError::NoValue => Ok(None),
+            error => Err(DeviceError::os(
+                "AXFocusedApplication",
+                format!("AXError {}", error.0),
+            )),
+        };
+    };
+    // SAFETY: creating an element for a process id has no preconditions.
+    let app = unsafe { AXUIElement::new_application(pid) };
+    unsafe { app.set_messaging_timeout(MESSAGING_TIMEOUT_S) };
+    Ok(Some(app))
+}
+
+/// The system-wide AXFocusedApplication read as it is, for the live tests to report.
+#[cfg(test)]
+pub(super) fn system_wide_focus() -> std::result::Result<(), i32> {
+    // SAFETY: as in `focused_app`.
+    let system = unsafe { AXUIElement::new_system_wide() };
+    attribute_or_error(&system, &CFString::from_static_str("AXFocusedApplication"))
+        .map(drop)
+        .map_err(|e| e.0)
+}
+
+/// How many parents of the element under a point are looked at for the button it belongs to.
+const MAX_CLIMB: usize = 4;
+
+pub(super) fn element_at(at: OsPoint) -> Result<Option<RawElement>> {
+    // SAFETY: as in `focused_app`.
+    let system = unsafe { AXUIElement::new_system_wide() };
+    unsafe { system.set_messaging_timeout(MESSAGING_TIMEOUT_S) };
+    let mut hit: *const AXUIElement = ptr::null();
+    // SAFETY: `hit` is a valid out pointer; on success it holds a +1 reference that `from_raw` takes over.
+    let error = unsafe {
+        system.copy_element_at_position(at.x as f32, at.y as f32, NonNull::from(&mut hit))
+    };
+    // Nothing there is an answer; an app that does not answer (CannotComplete after the messaging timeout) is not.
+    match error {
+        AXError::Success => {}
+        AXError::NoValue => return Ok(None),
+        error => {
+            return Err(DeviceError::os(
+                "AXUIElementCopyElementAtPosition",
+                format!("AXError {}", error.0),
+            ));
+        }
+    }
+    let Some(mut element) =
+        NonNull::new(hit.cast_mut()).map(|e| unsafe { CFRetained::from_raw(e) })
+    else {
+        return Ok(None);
+    };
+    let names = Names::new();
+    let mut first = None;
+    for _ in 0..=MAX_CLIMB {
+        let text = |name: &CFString| -> Result<String> {
+            Ok(read(&element, name)?
+                .and_then(|v| as_string(&v))
+                .unwrap_or_default())
+        };
+        if let Some(role) = role_of(&text(&names.role)?, &text(&names.subrole)?) {
+            let found = reported_at(&element, role, &names)?;
+            if role.is_pressable() {
+                return Ok(Some(found));
+            }
+            first.get_or_insert(found);
+        }
+        match read(&element, &names.parent)?.and_then(as_element) {
+            Some(parent) => element = parent,
+            None => break,
+        }
+    }
+    Ok(first)
+}
+
+/// An element found under a point, described like the walk's elements but without its value, which nothing needs.
+fn reported_at(element: &AXUIElement, role: Role, names: &Names) -> Result<RawElement> {
+    let point = attribute(element, &names.position).and_then(|v| as_point(&v));
+    let size = attribute(element, &names.size).and_then(|v| as_size(&v));
+    let frame = point.zip(size).map_or(
+        OsRect {
+            x: 0.0,
+            y: 0.0,
+            w: 0.0,
+            h: 0.0,
+        },
+        |(p, s)| frame_of(p, s),
+    );
+    Ok(RawElement {
+        role,
+        label: checked_label(element, names)?.unwrap_or_default(),
+        value: None,
+        focused: false,
+        frame,
+    })
+}
+
+/// The element's label; an app that does not answer is an error, because a missing label must not pass as harmless.
+fn checked_label(element: &AXUIElement, names: &Names) -> Result<Option<String>> {
+    for name in [&names.title, &names.description] {
+        if let Some(label) = read(element, name)?
+            .and_then(|v| as_string(&v))
+            .filter(|l| !l.trim().is_empty())
+        {
+            return Ok(Some(label));
+        }
+    }
+    Ok(None)
+}
+
+/// An attribute's value, `None` when the element has no such value, and an error when the app does not answer
+/// (CannotComplete after the messaging timeout) or the element is gone.
+fn read(element: &AXUIElement, name: &CFString) -> Result<Option<CFRetained<CFType>>> {
+    match attribute_or_error(element, name) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if is_absent(error) => Ok(None),
+        Err(error) => Err(DeviceError::os(
+            "AXUIElementCopyAttributeValue",
+            format!("AXError {}", error.0),
+        )),
+    }
+}
+
+/// Errors that mean "there is no such value", as opposed to "the app could not be asked".
+fn is_absent(error: AXError) -> bool {
+    matches!(error, AXError::NoValue | AXError::AttributeUnsupported)
 }
 
 /// The file name of the app's executable, e.g. `Terminal`.
@@ -120,6 +261,10 @@ struct Names {
     default_button: CFRetained<CFString>,
     windows: CFRetained<CFString>,
     role: CFRetained<CFString>,
+    subrole: CFRetained<CFString>,
+    parent: CFRetained<CFString>,
+    position: CFRetained<CFString>,
+    size: CFRetained<CFString>,
     title: CFRetained<CFString>,
     description: CFRetained<CFString>,
     value: CFRetained<CFString>,
@@ -146,6 +291,10 @@ impl Names {
             default_button: CFString::from_static_str("AXDefaultButton"),
             windows: CFString::from_static_str("AXWindows"),
             role: CFString::from_static_str("AXRole"),
+            subrole: CFString::from_static_str("AXSubrole"),
+            parent: CFString::from_static_str("AXParent"),
+            position: CFString::from_static_str("AXPosition"),
+            size: CFString::from_static_str("AXSize"),
             title: CFString::from_static_str("AXTitle"),
             description: CFString::from_static_str("AXDescription"),
             value: CFString::from_static_str("AXValue"),
@@ -326,14 +475,24 @@ fn intersect(a: OsRect, b: OsRect) -> Option<OsRect> {
     })
 }
 
+/// An attribute's value; `None` when the element has none or does not answer.
 fn attribute(element: &AXUIElement, name: &CFString) -> Option<CFRetained<CFType>> {
+    attribute_or_error(element, name).ok()
+}
+
+fn attribute_or_error(
+    element: &AXUIElement,
+    name: &CFString,
+) -> std::result::Result<CFRetained<CFType>, AXError> {
     let mut value: *const CFType = ptr::null();
     // SAFETY: `value` is a valid out pointer; on success it holds a +1 reference that `from_raw` takes over.
     let error = unsafe { element.copy_attribute_value(name, NonNull::from(&mut value)) };
     if error != AXError::Success {
-        return None;
+        return Err(error);
     }
-    NonNull::new(value.cast_mut()).map(|v| unsafe { CFRetained::from_raw(v) })
+    NonNull::new(value.cast_mut())
+        .map(|v| unsafe { CFRetained::from_raw(v) })
+        .ok_or(AXError::NoValue)
 }
 
 /// Several attributes in one message; a missing one is `None`.
@@ -433,6 +592,15 @@ fn ax_value<T>(value: &CFType, kind: AXValueType, mut out: T) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_app_that_does_not_answer_is_not_an_absent_value() {
+        assert!(is_absent(AXError::NoValue));
+        assert!(is_absent(AXError::AttributeUnsupported));
+        assert!(!is_absent(AXError::CannotComplete));
+        assert!(!is_absent(AXError::APIDisabled));
+        assert!(!is_absent(AXError::InvalidUIElement));
+    }
 
     #[test]
     fn secure_fields_are_password_fields_whatever_their_role() {

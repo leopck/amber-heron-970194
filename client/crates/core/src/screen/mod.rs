@@ -4,7 +4,7 @@ pub(crate) mod decode;
 mod encode;
 pub(crate) mod wire;
 
-pub use decode::{ScreenImage, ScreenPatch};
+pub use decode::{MAX_SCREEN_SIDE, ScreenImage, ScreenPatch, check_screen_size};
 pub use encode::{DEFAULT_QUALITY, ScreenEncoder, TILE, encode_picture};
 pub(crate) use encode::{fit_within, resize_bgra};
 pub use wire::{PictureFrame, read_picture_frame, write_picture_frame};

@@ -6,9 +6,11 @@
 //! for the person; each operating system implements the `Platform` trait in `mac` or `windows`.
 
 mod calls;
+mod clock;
 mod elements;
 mod error;
 mod feed;
+mod gate;
 mod geometry;
 mod host;
 mod interrupt;
@@ -32,5 +34,6 @@ mod tests;
 pub use error::{DeviceError, StopReason};
 pub use geometry::OsRect;
 pub use host::DesktopHost;
+pub use keys::{KeyCode, KeyCombo};
 pub use overlay::{ConfirmReply, Overlay, Question};
-pub use platform::{Permission, Permissions};
+pub use platform::{CaptureMethod, Permission, Permissions};

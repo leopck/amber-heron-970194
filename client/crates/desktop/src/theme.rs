@@ -20,10 +20,8 @@ impl Mode {
 /// The CSS custom properties of the website (`--bg`, `--panel`, …) as gpui colours.
 #[derive(Clone, Debug)]
 pub struct Theme {
-    pub mode: Mode,
     pub bg: Hsla,
     pub bg_2: Hsla,
-    pub panel: Hsla,
     pub panel_2: Hsla,
     pub panel_3: Hsla,
     pub border: Hsla,
@@ -67,10 +65,8 @@ impl Theme {
 
     fn dark() -> Self {
         Self {
-            mode: Mode::Dark,
             bg: c(0x0b0c10),
             bg_2: c(0x0f1116),
-            panel: c(0x14161d),
             panel_2: c(0x191c24),
             panel_3: c(0x1f232d),
             border: c(0x252933),
@@ -96,10 +92,8 @@ impl Theme {
 
     fn light() -> Self {
         Self {
-            mode: Mode::Light,
             bg: c(0xf6f7fb),
             bg_2: c(0xeef0f6),
-            panel: c(0xffffff),
             panel_2: c(0xf7f8fb),
             panel_3: c(0xeef0f5),
             border: c(0xe3e6ee),
@@ -145,6 +139,40 @@ fn mono_font() -> SharedString {
 
 pub fn theme(cx: &App) -> &Theme {
     cx.global::<Theme>()
+}
+
+/// Switches the app to `mode`: our colours and gpui-component's (inputs, menus), then redraws every window.
+/// `gpui_component::init` must have run.
+pub fn set_mode(mode: Mode, cx: &mut App) {
+    let ours = Theme::new(mode);
+    let component_mode = match mode {
+        Mode::Light => gpui_component::ThemeMode::Light,
+        Mode::Dark => gpui_component::ThemeMode::Dark,
+    };
+    gpui_component::Theme::change(component_mode, None, cx);
+    gpui_component::Theme::update(cx, |c| {
+        c.background = ours.bg;
+        c.foreground = ours.text;
+        c.border = ours.border_2;
+        c.input = ours.border_2;
+        c.ring = ours.accent;
+        c.caret = ours.accent;
+        c.selection = ours.selection;
+        c.primary = ours.accent;
+        c.primary_foreground = gpui::white();
+        c.button_primary = ours.accent;
+        c.button_primary_hover = ours.accent.opacity(0.9);
+        c.button_primary_active = ours.accent.opacity(0.8);
+        c.button_primary_foreground = gpui::white();
+        c.muted_foreground = ours.muted;
+        c.popover = ours.panel_2;
+        c.popover_foreground = ours.text;
+        c.font_family = ours.font.clone();
+        c.font_size = gpui::px(size::BODY);
+        c.mono_font_family = ours.mono.clone();
+    });
+    cx.set_global(ours);
+    cx.refresh_windows();
 }
 
 /// Text sizes in pixels, from `.md` and friends in styles.css.

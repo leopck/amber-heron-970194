@@ -16,6 +16,9 @@ final class ChatListController: UIViewController, UICollectionViewDelegate, UITe
     private var dataSource: UICollectionViewDiffableDataSource<Int, ChatRowID>!
     private var shownRows: [ChatRow] = []
     private var didScrollToEnd = false
+    #if DEBUG
+    private var frameRecorder: FrameRecorder?
+    #endif
 
     init(model: ConversationModel, renderer: BlockRenderer, images: ImageLoader, openURL: @escaping (URL) -> Void) {
         self.model = model
@@ -40,16 +43,24 @@ final class ChatListController: UIViewController, UICollectionViewDelegate, UITe
         view.addSubview(collectionView)
         dataSource = makeDataSource()
         observeRows()
+        #if DEBUG
+        if UserDefaults.standard.bool(forKey: "AgentHubFrameLog") { frameRecorder = FrameRecorder(reportingIn: view) }
+        #endif
     }
 
+    /// Lines stay readable on an iPad or a wide window: the chat column is at most this wide, centred.
+    private static let maxColumnWidth: CGFloat = 820
+
     private static func layout() -> UICollectionViewLayout {
-        let size = NSCollectionLayoutSize(widthDimension: .fractionalWidth(1), heightDimension: .estimated(44))
-        let item = NSCollectionLayoutItem(layoutSize: size)
-        let group = NSCollectionLayoutGroup.vertical(layoutSize: size, subitems: [item])
-        let section = NSCollectionLayoutSection(group: group)
-        section.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 0, bottom: 12, trailing: 0)
-        let configuration = UICollectionViewCompositionalLayoutConfiguration()
-        return UICollectionViewCompositionalLayout(section: section, configuration: configuration)
+        UICollectionViewCompositionalLayout { _, environment in
+            let size = NSCollectionLayoutSize(widthDimension: .fractionalWidth(1), heightDimension: .estimated(44))
+            let item = NSCollectionLayoutItem(layoutSize: size)
+            let group = NSCollectionLayoutGroup.vertical(layoutSize: size, subitems: [item])
+            let section = NSCollectionLayoutSection(group: group)
+            let side = max(0, (environment.container.effectiveContentSize.width - maxColumnWidth) / 2)
+            section.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: side, bottom: 12, trailing: side)
+            return section
+        }
     }
 
     // MARK: Rows
@@ -60,8 +71,7 @@ final class ChatListController: UIViewController, UICollectionViewDelegate, UITe
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
-                show(self.model.rows)
-                observeRows()
+                self.observeRows()
             }
         }
         show(model.rows)
@@ -139,7 +149,7 @@ final class ChatListController: UIViewController, UICollectionViewDelegate, UITe
         }
         let image = UICollectionView.CellRegistration<ImageBlockCell, ChatRowID> { [unowned self] cell, _, id in
             if case .block(let block, _)? = model.content(of: id), case .image(let url, let alt) = renderer.render(block) {
-                let width = collectionView.bounds.width - 2 * ChatLayout.margin
+                let width = min(ImageBlockCell.maxWidth, min(collectionView.bounds.width, Self.maxColumnWidth) - 2 * ChatLayout.margin)
                 cell.show(url: url, alt: alt, images: images, width: width) { [weak self] in self?.reload(id) }
             }
         }
@@ -162,7 +172,11 @@ final class ChatListController: UIViewController, UICollectionViewDelegate, UITe
         let note = UICollectionView.CellRegistration<NoteCell, ChatRowID> { [unowned self] cell, _, id in
             switch model.content(of: id) {
             case .footer(let text)?: cell.show(text, color: .systemRed)
-            case .files(let paths)?: cell.show(paths.map { "📄 \($0)" }.joined(separator: "\n"), color: .secondaryLabel)
+            case .files(let files)?:
+                let lines = files.map { file in
+                    "📄 \(file.path)" + (file.size.map { " · " + ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) } ?? "")
+                }
+                cell.show(lines.joined(separator: "\n"), color: .secondaryLabel)
             default: break
             }
         }
@@ -220,10 +234,36 @@ final class ChatListController: UIViewController, UICollectionViewDelegate, UITe
     }
 
     func collectionView(_ collectionView: UICollectionView, shouldSelectItemAt indexPath: IndexPath) -> Bool {
-        guard let id = dataSource.itemIdentifier(for: indexPath), case .detail = id else { return false }
-        Task { await model.toggle(id) }
+        switch dataSource.itemIdentifier(for: indexPath) {
+        case let id? where { if case .detail = id { true } else { false } }():
+            Task { await model.toggle(id) }
+        case .footer(let turn, let response)? where model.isInterrupted(turn: turn, response: response):
+            Task { await model.continueTurn(turn) }
+        default:
+            break
+        }
         return false
     }
+
+    func collectionView(_ collectionView: UICollectionView, contextMenuConfigurationForItemsAt indexPaths: [IndexPath], point: CGPoint) -> UIContextMenuConfiguration? {
+        guard let indexPath = indexPaths.first, let id = dataSource.itemIdentifier(for: indexPath),
+              let text = model.text(of: id) else { return nil }
+        return UIContextMenuConfiguration(actionProvider: { _ in
+            UIMenu(children: [UIAction(title: String(localized: "Copy answer"), image: UIImage(systemName: "doc.on.doc")) { _ in
+                UIPasteboard.general.string = text
+            }])
+        })
+    }
+
+    #if DEBUG
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        frameRecorder?.start()
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        frameRecorder?.pause()
+    }
+    #endif
 
     func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem, defaultAction: UIAction) -> UIAction? {
         guard case .link(let url) = textItem.content else { return defaultAction }

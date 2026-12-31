@@ -1,0 +1,130 @@
+//! Notification Center through UNUserNotificationCenter, which only works inside an app bundle with an identifier
+//! (AgentHub.app); a bare binary gets an error instead of a crash. The Dock badge through NSDockTile.
+
+use std::cell::OnceCell;
+
+use block2::RcBlock;
+use objc2::{
+    AllocAnyThread, DefinedClass, MainThreadMarker, define_class, msg_send,
+    rc::Retained,
+    runtime::{AnyObject, Bool, ProtocolObject},
+};
+use objc2_app_kit::NSApplication;
+use objc2_foundation::{NSArray, NSBundle, NSDictionary, NSError, NSObject, NSObjectProtocol, NSString, ns_string};
+use objc2_user_notifications::{
+    UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest, UNNotificationResponse,
+    UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+};
+
+use super::{Alert, NotifyError, Target};
+
+/// The `userInfo` key that carries the encoded [`Target`].
+const TARGET_KEY: &str = "target";
+
+struct DelegateIvars {
+    clicks: async_channel::Sender<Target>,
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements and the class does not implement Drop.
+    #[unsafe(super(NSObject))]
+    #[name = "AgentHubNotificationDelegate"]
+    #[ivars = DelegateIvars]
+    struct Delegate;
+
+    unsafe impl NSObjectProtocol for Delegate {}
+
+    unsafe impl UNUserNotificationCenterDelegate for Delegate {
+        #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
+        fn did_receive(
+            &self,
+            _center: &UNUserNotificationCenter,
+            response: &UNNotificationResponse,
+            completion: &block2::DynBlock<dyn Fn()>,
+        ) {
+            if let Some(target) = target_of(response) {
+                let _ = self.ivars().clicks.try_send(target);
+            }
+            completion.call(());
+        }
+    }
+);
+
+impl Delegate {
+    fn new(clicks: async_channel::Sender<Target>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(DelegateIvars { clicks });
+        // SAFETY: NSObject's designated initialiser.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+thread_local! {
+    /// The center holds its delegate weakly; this keeps it for the life of the app.
+    static DELEGATE: OnceCell<Retained<Delegate>> = const { OnceCell::new() };
+}
+
+fn target_of(response: &UNNotificationResponse) -> Option<Target> {
+    let info = response.notification().request().content().userInfo();
+    let key: &AnyObject = ns_string!(TARGET_KEY);
+    let value = info.objectForKey(key)?.downcast::<NSString>().ok()?;
+    Target::decode(&value.to_string())
+}
+
+fn center() -> Result<Retained<UNUserNotificationCenter>, NotifyError> {
+    if NSBundle::mainBundle().bundleIdentifier().is_none() {
+        return Err(NotifyError("only available when AgentHub runs as AgentHub.app".into()));
+    }
+    Ok(UNUserNotificationCenter::currentNotificationCenter())
+}
+
+pub fn install(clicks: async_channel::Sender<Target>) -> Result<(), NotifyError> {
+    let center = center()?;
+    let delegate = Delegate::new(clicks);
+    center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    DELEGATE.with(|cell| cell.set(delegate)).map_err(|_| NotifyError("installed twice".into()))
+}
+
+/// Asks for permission (macOS asks the person only the first time) and shows the alert once allowed.
+pub fn show(alert: &Alert) -> Result<(), NotifyError> {
+    let center = center()?;
+    let alert = alert.clone();
+    let on_answer = RcBlock::new(move |granted: Bool, _error: *mut NSError| {
+        if granted.as_bool() {
+            add(&UNUserNotificationCenter::currentNotificationCenter(), &alert);
+        }
+    });
+    center.requestAuthorizationWithOptions_completionHandler(
+        UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound | UNAuthorizationOptions::Badge,
+        &on_answer,
+    );
+    Ok(())
+}
+
+fn add(center: &UNUserNotificationCenter, alert: &Alert) {
+    let content = UNMutableNotificationContent::new();
+    content.setTitle(&NSString::from_str(&alert.title));
+    content.setBody(&NSString::from_str(&alert.body));
+    if let Some(thread) = &alert.thread {
+        content.setThreadIdentifier(&NSString::from_str(thread));
+    }
+    let target = NSString::from_str(&alert.target.encode());
+    let info = NSDictionary::from_slices(&[ns_string!(TARGET_KEY)], &[&*target]);
+    // SAFETY: a dictionary of strings is a dictionary of objects, which is what `userInfo` holds.
+    let info: Retained<NSDictionary> = unsafe { Retained::cast_unchecked(info) };
+    // SAFETY: the dictionary holds only property-list objects (strings), as `userInfo` requires.
+    unsafe { content.setUserInfo(&info) };
+    let request = UNNotificationRequest::requestWithIdentifier_content_trigger(&NSString::from_str(&alert.id), &content, None);
+    center.addNotificationRequest_withCompletionHandler(&request, None);
+}
+
+pub fn withdraw(id: &str) -> Result<(), NotifyError> {
+    let ids = NSArray::from_retained_slice(&[NSString::from_str(id)]);
+    center()?.removeDeliveredNotificationsWithIdentifiers(&ids);
+    Ok(())
+}
+
+pub fn set_badge(unread: u32) {
+    let Some(main_thread) = MainThreadMarker::new() else { return };
+    let label = crate::shell::tray::unread_label(unread).map(|l| NSString::from_str(&l));
+    NSApplication::sharedApplication(main_thread).dockTile().setBadgeLabel(label.as_deref());
+}

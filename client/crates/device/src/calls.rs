@@ -1,7 +1,7 @@
 //! The agent calls: `look`, `act`, `show` and `approve`.
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use agenthub_core::host::{
     Action, Call, CallAnswer, CancelToken, Mark, MouseButton, ScreenAnswer, ScreenSize,
@@ -11,14 +11,18 @@ use agenthub_core::screen::{DEFAULT_QUALITY, encode_picture};
 use crate::elements::{ElementTable, MAX_ELEMENTS};
 use crate::error::{DeviceError, Result};
 use crate::feed::{ScreenFeed, SettleRule, Settled};
+use crate::gate::InputGate;
 use crate::geometry::{Display, OsPoint, PxRect};
 use crate::interrupt::Interrupt;
 use crate::keys::KeyCode;
 use crate::overlay::{ConfirmReply, Overlay, Question};
+use crate::person::Guard;
 use crate::person::PersonMonitor;
-use crate::plan::{Context, Pauses, Plan, Step};
+use crate::plan::{
+    Checkpoint, Context, Pauses, Plan, Step, act_question, agent_confirmed, key_risks, press_risk,
+};
 use crate::platform::{Foreground, OsInput, Permission, Platform};
-use crate::prompts::{AGENT_NAME_MAX_CHARS, TASK_MAX_CHARS, one_line};
+use crate::prompts::{self, AGENT_NAME_MAX_CHARS, TASK_MAX_CHARS, one_line};
 
 /// How often a wait for the person's answer looks whether the call was stopped meanwhile.
 const ANSWER_CHECK: Duration = Duration::from_millis(20);
@@ -47,6 +51,7 @@ pub(crate) struct Calls {
     /// The elements of the last answer, which ids in the next call refer to.
     elements: Mutex<ElementTable>,
     one_at_a_time: Mutex<()>,
+    gate: Arc<InputGate>,
     timing: Timing,
 }
 
@@ -56,6 +61,7 @@ impl Calls {
         feed: Arc<ScreenFeed>,
         overlay: Arc<dyn Overlay>,
         person: Arc<PersonMonitor>,
+        gate: Arc<InputGate>,
         timing: Timing,
     ) -> Self {
         Self {
@@ -65,6 +71,7 @@ impl Calls {
             person,
             elements: Mutex::default(),
             one_at_a_time: Mutex::new(()),
+            gate,
             timing,
         }
     }
@@ -106,7 +113,9 @@ impl Calls {
         self.require(Permission::ScreenCapture)?;
         self.require(Permission::Control)?;
         let feed = self.feed.begin_call()?;
-        let focus = self.platform.focus()?;
+        // Without the focus the plan recognises less in advance; every press, Enter and Space still has a checkpoint,
+        // which asks when it cannot see either.
+        let focus = self.platform.focus().unwrap_or_default();
         let plan = {
             let elements = self.elements.lock().unwrap_or_else(PoisonError::into_inner);
             Plan::new(
@@ -115,19 +124,21 @@ impl Calls {
                     elements: &elements,
                     focus: &focus,
                     display: &feed.display,
+                    agent_confirmed: agent_confirmed(confirm),
                 },
                 self.timing.pauses,
             )?
         };
+        let mut allowed = Vec::new();
         if let Some(question) = plan.question(confirm) {
             self.ask(question, interrupt)?;
+            allowed.clone_from(&plan.recognised);
         }
-        let settled = {
-            let _guard = self.person.guard(Arc::clone(interrupt))?;
-            self.run_steps(&plan.steps, interrupt)?;
-            self.feed
-                .wait_settled(Instant::now(), self.timing.settle, interrupt)?
-        };
+        // One watch for the person from the first step until the screen settled.
+        let mut guard = Some(self.person.guard(Arc::clone(interrupt))?);
+        self.run_steps(&plan.steps, confirm, &mut allowed, &mut guard, interrupt)?;
+        let settled = self.feed.wait_settled(self.timing.settle, interrupt)?;
+        drop(guard);
         let note = (settled == Settled::StillChanging).then(|| {
             format!(
                 "The screen was still changing {} ms after the last action",
@@ -168,6 +179,8 @@ impl Calls {
     /// Waits for the person to allow `question`.
     fn ask(&self, question: Question, interrupt: &Interrupt) -> Result<()> {
         let (reply, answer) = ConfirmReply::new();
+        // Nothing injected may answer: all input waits until the question is gone.
+        let _asking = self.gate.asking();
         self.overlay.ask(question, reply);
         loop {
             if let Err(reason) = interrupt.check() {
@@ -184,11 +197,38 @@ impl Calls {
         }
     }
 
-    fn run_steps(&self, steps: &[Step], interrupt: &Interrupt) -> Result<()> {
+    /// Runs `steps` while `guard` watches the person for takeover; a checkpoint lifts it while the person answers.
+    /// `allowed` holds what the person already allowed in this call.
+    fn run_steps<'a>(
+        &'a self,
+        steps: &[Step],
+        confirm: Option<&str>,
+        allowed: &mut Vec<String>,
+        guard: &mut Option<Guard<'a>>,
+        interrupt: &Arc<Interrupt>,
+    ) -> Result<()> {
         let mut held = Held::default();
+        // Whether a step that changes something already ran, for the wording of a question.
+        let mut ran = false;
         let result = steps.iter().try_for_each(|step| {
             interrupt.check()?;
-            self.run_step(step, &mut held, interrupt)
+            match step {
+                Step::Check(checkpoint) => {
+                    self.check(checkpoint, confirm, ran, allowed, guard, interrupt)
+                }
+                Step::Inject(input) => {
+                    self.gate.admit(input, &held.keys)?;
+                    self.platform.inject(std::slice::from_ref(input))?;
+                    held.note(input);
+                    ran |= !matches!(input, OsInput::Move(_));
+                    Ok(())
+                }
+                Step::Pause(duration) => Ok(interrupt.sleep(*duration)?),
+                Step::Open(target) => {
+                    ran = true;
+                    self.platform.open(target)
+                }
+            }
         });
         if result.is_err() && !held.is_empty() {
             // Nothing may stay pressed after a stop. The stop itself is what the agent must hear about, so a failing
@@ -198,15 +238,60 @@ impl Calls {
         result
     }
 
-    fn run_step(&self, step: &Step, held: &mut Held, interrupt: &Interrupt) -> Result<()> {
-        match step {
-            Step::Inject(input) => {
-                self.platform.inject(std::slice::from_ref(input))?;
-                held.note(input);
-                Ok(())
-            }
-            Step::Pause(duration) => Ok(interrupt.sleep(*duration)?),
-            Step::Open(target) => self.platform.open(target),
+    /// Looks at what the next press or key would do now, and asks the person about anything consequential they have
+    /// not allowed yet in this call.
+    fn check<'a>(
+        &'a self,
+        checkpoint: &Checkpoint,
+        confirm: Option<&str>,
+        steps_ran: bool,
+        allowed: &mut Vec<String>,
+        guard: &mut Option<Guard<'a>>,
+        interrupt: &Arc<Interrupt>,
+    ) -> Result<()> {
+        let new: Vec<String> = self
+            .risks_now(checkpoint)
+            .into_iter()
+            .filter(|risk| !allowed.contains(risk))
+            .collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        let Some(question) = act_question(new.clone(), confirm, steps_ran) else {
+            return Ok(());
+        };
+        // The person answers with the mouse and keyboard, which must not count as taking over.
+        *guard = None;
+        self.ask(question, interrupt).map_err(|error| match error {
+            DeviceError::Refused => DeviceError::RefusedPartway,
+            other => other,
+        })?;
+        allowed.extend(new);
+        *guard = Some(self.person.guard(Arc::clone(interrupt))?);
+        Ok(())
+    }
+
+    /// What the checkpoint's press or key would do now. When the device cannot look, that is itself the risk: the
+    /// step must not run unasked.
+    fn risks_now(&self, checkpoint: &Checkpoint) -> Vec<String> {
+        let cannot_see = |error: DeviceError| vec![prompts::cannot_see(&error.to_string())];
+        let focus = match self.platform.focus() {
+            Ok(focus) => focus,
+            Err(error) => return cannot_see(error),
+        };
+        match checkpoint {
+            Checkpoint::Press { at, signals } => match self.platform.element_at(*at) {
+                Ok(element) => {
+                    let target = element.as_ref().map(|e| (e.role, e.label.as_str()));
+                    press_risk(target, &focus, *signals).into_iter().collect()
+                }
+                Err(error) => cannot_see(error),
+            },
+            Checkpoint::Key {
+                key,
+                typed,
+                signals,
+            } => key_risks(*key, typed, &focus, *signals),
         }
     }
 

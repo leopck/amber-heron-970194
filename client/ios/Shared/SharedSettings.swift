@@ -77,10 +77,11 @@ struct SharedSettings: Sendable {
         nonmutating set { defaults.set(newValue, forKey: Key.allowAgents) }
     }
 
-    /// This iPhone as its `hello` describes it. iOS lets no app tap elsewhere, so it offers its screen only.
-    func deviceInfo(name fallbackName: String, push: HubPush) -> HubDeviceInfo {
+    /// This iPhone as its `hello` describes it. iOS lets no app tap elsewhere, so it offers its screen only. The app
+    /// stores the device's name; the extension cannot ask UIKit for it.
+    func deviceInfo(push: HubPush) -> HubDeviceInfo {
         HubDeviceInfo(
-            id: deviceID(), name: deviceName ?? fallbackName, platform: .ios, screen: true, input: false, elements: false,
+            id: deviceID(), name: deviceName ?? "iPhone", platform: .ios, screen: true, input: false, elements: false,
             allowControl: allowViewing, allowAgents: allowAgents, push: push)
     }
 

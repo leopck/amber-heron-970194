@@ -34,10 +34,15 @@ final class NotificationsModel {
         }
     }
 
+    /// A new notification, or a new status of a known one (read elsewhere, answered, dismissed). The centre lists
+    /// unread ones only.
     func received(_ notification: HubNotification) {
+        let wasUnread = items.first { $0.id == notification.id }.map { $0.status == .unread } ?? false
         items.removeAll { $0.id == notification.id }
-        items.insert(notification, at: 0)
-        if !notification.read { unread += 1 }
+        let isUnread = notification.status == .unread
+        if isUnread { items.insert(notification, at: 0) }
+        if isUnread && !wasUnread { unread += 1 }
+        if !isUnread && wasUnread && unread > 0 { unread -= 1 }
     }
 
     func markRead(_ notification: HubNotification) async {
@@ -53,7 +58,7 @@ final class NotificationsModel {
     func announceUnread() async -> Bool {
         await reload()
         guard problem == nil else { return false }
-        for notification in items where !notification.read { LocalNotifier.announce(notification) }
+        for notification in items where notification.status == .unread { LocalNotifier.announce(notification) }
         return true
     }
 
@@ -62,7 +67,7 @@ final class NotificationsModel {
         do {
             try await request(client)
             items.removeAll { $0.id == notification.id }
-            if !notification.read, unread > 0 { unread -= 1 }
+            if notification.status == .unread, unread > 0 { unread -= 1 }
             problem = nil
         } catch {
             problem = error.userMessage

@@ -2,7 +2,6 @@
 use agenthub_core::host::Element as WireElement;
 
 use crate::geometry::{Display, OsRect, PxPoint, PxRect};
-use crate::labels;
 
 /// At most this many elements are reported.
 pub const MAX_ELEMENTS: usize = 150;
@@ -106,11 +105,6 @@ impl Element {
             focused: raw.focused,
             rect,
         })
-    }
-
-    /// Whether pressing this element sends, buys, publishes or deletes something, judged by its label.
-    pub fn is_consequential(&self) -> bool {
-        self.role.is_pressable() && labels::is_consequential(&self.label)
     }
 }
 
@@ -293,23 +287,6 @@ mod tests {
         assert_eq!(table.at(PxPoint { x: 850, y: 40 }).unwrap().label, "Delete");
         assert_eq!(table.at(PxPoint { x: 100, y: 40 }).unwrap().label, "Row");
         assert_eq!(table.at(PxPoint { x: 100, y: 900 }), None);
-    }
-
-    #[test]
-    fn only_pressable_elements_with_such_labels_are_consequential() {
-        let table = ElementTable::new(
-            vec![
-                raw(Role::Button, "Send", None, (0.0, 0.0, 10.0, 10.0)),
-                raw(Role::TextField, "Send to", None, (0.0, 20.0, 10.0, 10.0)),
-                raw(Role::Link, "Buy now", None, (0.0, 40.0, 10.0, 10.0)),
-                raw(Role::Button, "Cancel", None, (0.0, 60.0, 10.0, 10.0)),
-            ],
-            &RETINA,
-        );
-        let consequential: Vec<bool> = (1..=4)
-            .map(|id| table.get(id).unwrap().is_consequential())
-            .collect();
-        assert_eq!(consequential, vec![true, false, true, false]);
     }
 
     #[test]

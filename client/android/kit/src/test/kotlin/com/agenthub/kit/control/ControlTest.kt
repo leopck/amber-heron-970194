@@ -145,22 +145,42 @@ class ControlTest {
     }
 
     @Test
-    fun `at most 150 elements are listed`() {
+    fun `every element of a crowded screen is selected, numbered in reading order`() {
         val nodes = listOf(node(-1, bounds = PixelRect(0, 0, 1080, 2400))) +
             List(400) { i -> node(0, "android.widget.Button", text = "B$i", clickable = true, bounds = PixelRect(0, i * 5, 50, i * 5 + 5)) }
-        assertEquals(ElementFilter.MAX_ELEMENTS, ElementFilter.select(nodes, PixelSize(1080, 2400)).size)
+        val elements = ElementFilter.select(nodes, PixelSize(1080, 2400))
+        assertEquals(400, elements.size)
+        assertEquals((1..400).toList(), elements.map { it.id })
     }
 
     @Test
-    fun `the smallest pressable element under a touch decides whether the phone asks first`() {
+    fun `a touch reaches the smallest element under it`() {
         val elements = listOf(
             ScreenElement(1, 0, "button", "Compose and send", null, false, PixelRect(0, 0, 1000, 1000)),
             ScreenElement(2, 1, "button", "Attach", null, false, PixelRect(100, 100, 200, 200)),
-            ScreenElement(3, 2, "button", "Pay $12.00", null, false, PixelRect(500, 500, 600, 600)),
         )
-        assertNull(ElementFilter.consequentialLabelAt(elements, DisplayPoint(150f, 150f)))
-        assertEquals("Pay $12.00", ElementFilter.consequentialLabelAt(elements, DisplayPoint(550f, 550f)))
-        assertEquals("Compose and send", ElementFilter.consequentialLabelAt(elements, DisplayPoint(900f, 900f)))
+        assertEquals(2, ElementFilter.elementAt(elements, DisplayPoint(150f, 150f))?.id)
+        assertEquals(1, ElementFilter.elementAt(elements, DisplayPoint(900f, 900f))?.id)
+        assertNull(ElementFilter.elementAt(elements, DisplayPoint(1500f, 1500f)))
+    }
+
+    @Test
+    fun `Allow takes a tap only 0,8 s after the question was first drawn`() {
+        val delay = AllowDelay()
+        assertFalse(delay.isArmed(10_000), "not drawn yet")
+        delay.drawn(1_000)
+        delay.drawn(1_500)
+        assertFalse(delay.isArmed(1_000))
+        assertFalse(delay.isArmed(1_799))
+        assertTrue(delay.isArmed(1_800), "counted from the first drawing")
+    }
+
+    @Test
+    fun `typed line breaks press the keyboard's Enter`() {
+        assertEquals(
+            listOf(DeviceStep.TypeText("hi"), DeviceStep.ImeEnter, DeviceStep.TypeText("there"), DeviceStep.ImeEnter),
+            planner.plan(AgentAction.Type("hi\r\nthere\n")),
+        )
     }
 
     @Test

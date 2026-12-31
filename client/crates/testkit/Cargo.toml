@@ -1,0 +1,12 @@
+[package]
+name = "agenthub-testkit"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "A real local AgentHub server for the clients' tests (dev-dependency only)."
+
+[dependencies]
+agenthub-core.workspace = true
+sha2 = "0.10"
+tokio = { version = "1", features = ["net", "io-util", "rt", "macros"] }
+url = "2"

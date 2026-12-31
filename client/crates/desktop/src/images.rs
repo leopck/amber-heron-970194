@@ -6,11 +6,11 @@ use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
 use gpui::{App, AppContext, Context, RenderImage, SharedString, Task};
 use image::{Frame, RgbaImage};
 
-/// Pixels of one picture, RGBA, row by row without padding.
+/// Pixels of one picture, BGRA as gpui draws them, row by row without padding.
 pub struct Decoded {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub bgra: Vec<u8>,
 }
 
 #[derive(Clone, Debug, thiserror::Error)]
@@ -25,6 +25,23 @@ pub type LoadFuture = Pin<Box<dyn Future<Output = Result<Decoded, LoadError>> + 
 /// Fetches and decodes a picture to fit in `max_px` × `max_px`. Runs on a background thread.
 pub trait ImageLoader: Send + Sync + 'static {
     fn load(&self, url: SharedString, max_px: u32) -> LoadFuture;
+}
+
+/// Pictures fetched and decoded by the signed-in client (addresses on the server or on the web).
+pub struct ClientImages(pub agenthub_core::Client);
+
+impl ImageLoader for ClientImages {
+    fn load(&self, url: SharedString, max_px: u32) -> LoadFuture {
+        let client = self.0.clone();
+        Box::pin(async move {
+            let image = client
+                .image(&url, max_px, agenthub_core::api::PixelFormat::Bgra)
+                .await
+                .map_err(|e| LoadError(e.to_string()))?;
+            let image = Arc::unwrap_or_clone(image);
+            Ok(Decoded { width: image.width, height: image.height, bgra: image.pixels })
+        })
+    }
 }
 
 /// What a row shows for a picture.
@@ -131,13 +148,10 @@ impl ImageStore {
     }
 }
 
-/// gpui draws BGRA; the conversion happens here, on the background thread, not while drawing.
-fn to_render_image(mut decoded: Decoded) -> Result<(Arc<RenderImage>, usize), LoadError> {
-    for px in decoded.rgba.chunks_exact_mut(4) {
-        px.swap(0, 2);
-    }
-    let bytes = decoded.rgba.len();
-    let buffer = RgbaImage::from_raw(decoded.width, decoded.height, decoded.rgba)
+/// Wraps decoded pixels for gpui, on the background thread. gpui keeps BGRA in an `RgbaImage` buffer.
+fn to_render_image(decoded: Decoded) -> Result<(Arc<RenderImage>, usize), LoadError> {
+    let bytes = decoded.bgra.len();
+    let buffer = RgbaImage::from_raw(decoded.width, decoded.height, decoded.bgra)
         .ok_or_else(|| LoadError(format!("picture data does not match {}×{}", decoded.width, decoded.height)))?;
     Ok((Arc::new(RenderImage::new([Frame::new(buffer)])), bytes))
 }
@@ -147,8 +161,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn conversion_swaps_red_and_blue() {
-        let decoded = Decoded { width: 1, height: 1, rgba: vec![10, 20, 30, 255] };
+    fn pixels_reach_gpui_unchanged() {
+        let decoded = Decoded { width: 1, height: 1, bgra: vec![30, 20, 10, 255] };
         let (image, bytes) = to_render_image(decoded).expect("valid picture");
         assert_eq!(bytes, 4);
         assert_eq!(image.as_bytes(0), Some(&[30u8, 20, 10, 255][..]));
@@ -156,7 +170,7 @@ mod tests {
 
     #[test]
     fn conversion_rejects_short_data() {
-        let decoded = Decoded { width: 2, height: 2, rgba: vec![0; 4] };
+        let decoded = Decoded { width: 2, height: 2, bgra: vec![0; 4] };
         assert!(to_render_image(decoded).is_err());
     }
 }

@@ -4,7 +4,8 @@ import SwiftUI
 /// and in narrow windows they collapse into one stack.
 struct ChatsView: View {
     @Bindable var browse: BrowseModel
-    @State private var columns = NavigationSplitViewVisibility.automatic
+    /// All columns while nothing is open, so an iPad in portrait starts at the projects rather than an empty page.
+    @State private var columns = NavigationSplitViewVisibility.all
 
     var body: some View {
         NavigationSplitView(columnVisibility: $columns) {
@@ -22,6 +23,9 @@ struct ChatsView: View {
             }
         }
         .task { await browse.loadProjects() }
+        .onChange(of: browse.conversationID) { _, open in
+            columns = open == nil ? .all : .automatic
+        }
     }
 }
 
@@ -38,6 +42,8 @@ private struct ProjectsList: View {
                         Circle().fill(Color(hex: project.color)).frame(width: 10, height: 10)
                     }
                     .tag(project.id)
+                    // One element for the whole row; otherwise the identifier also lands on the colour dot.
+                    .accessibilityElement(children: .combine)
                     .accessibilityAddTraits(.isButton)
                     .accessibilityIdentifier(project.name)
                 }
@@ -70,6 +76,7 @@ private struct ProjectsList: View {
 }
 
 private struct ConversationsList: View {
+    @Environment(Hub.self) private var hub
     @Bindable var browse: BrowseModel
 
     var body: some View {
@@ -82,6 +89,7 @@ private struct ConversationsList: View {
                     }
                 }
                 .tag(conversation.id)
+                .accessibilityElement(children: .combine)
                 .accessibilityAddTraits(.isButton)
                 .accessibilityIdentifier(conversation.title)
             }
@@ -96,7 +104,7 @@ private struct ConversationsList: View {
         .toolbar {
             Button("New conversation", systemImage: "square.and.pencil") { Task { await browse.newConversation() } }
                 .keyboardShortcut("n", modifiers: .command)
-                .disabled(browse.projectID == nil)
+                .disabled(browse.projectID == nil || hub.devices.remote != nil)
         }
     }
 }

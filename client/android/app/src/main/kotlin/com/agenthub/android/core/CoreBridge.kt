@@ -3,6 +3,7 @@ package com.agenthub.android.core
 import android.content.Context
 import com.agenthub.core.CoreException as HubError
 import com.agenthub.core.HubAccount
+import com.agenthub.core.HubAccountChoice
 import com.agenthub.core.HubAssistEvent
 import com.agenthub.core.HubAttachment
 import com.agenthub.core.HubClient
@@ -14,6 +15,7 @@ import com.agenthub.core.HubDeviceInfo
 import com.agenthub.core.HubEvent
 import com.agenthub.core.HubEventListener
 import com.agenthub.core.HubNotification
+import com.agenthub.core.HubNotificationStatus
 import com.agenthub.core.HubPart
 import com.agenthub.core.HubPartKind
 import com.agenthub.core.HubPlatform
@@ -83,6 +85,7 @@ class CoreBridge private constructor(
     /** Blocks of each text part seen, by "turn/response/part". */
     private val blocks = ConcurrentHashMap<String, List<Block>>()
 
+    override fun isSignedIn(): Boolean = client.isSignedIn()
     override suspend fun login(username: String, password: String): User = call { client.login(username, password).toKit() }
     override suspend fun logout() = call { client.logout() }
     override suspend fun meta(): Meta = call {
@@ -98,7 +101,10 @@ class CoreBridge private constructor(
     override suspend fun earlierTurns(conversationId: String, beforeTurnId: String): TurnPage =
         call { client.earlierTurns(conversationId, beforeTurnId).toKit() }
     override suspend fun send(conversationId: String, prompt: String, accounts: List<Account>, attachmentIds: List<String>): Turn =
-        call { client.send(conversationId, prompt, accounts.map { it.id }, attachmentIds).toKit(TurnChange.Replaced) }
+        call {
+            val choices = accounts.map { HubAccountChoice(account = it.id, model = null, effort = null) }
+            client.send(conversationId, prompt, choices, attachmentIds).toKit(TurnChange.Replaced)
+        }
     override suspend fun cancel(turnId: String) = call { client.cancel(turnId) }
     override suspend fun fullPart(turnId: String, partId: String): Part = call { client.fullPart(turnId, partId).toKit(turnId, "", blocksFrom = null) }
     override suspend fun upload(conversationId: String, path: String, progress: (sentBytes: Long) -> Unit): Attachment = call {
@@ -110,12 +116,16 @@ class CoreBridge private constructor(
         call { client.image(url, maxPx.toUInt()).let { DecodedImage(it.width.toInt(), it.height.toInt(), it.rgba) } }
     override suspend fun notifications(all: Boolean): List<Notification> = call { client.notifications(all).items.map { it.toKit() } }
     override suspend fun markRead(notificationId: String) = call { client.readNotification(notificationId) }
+    override fun refreshNotifications() = sync { client.refreshNotifications() }
+    override fun setPowerSaving(saving: Boolean) = sync { client.setPowerSaving(saving) }
     override suspend fun search(query: String): List<SearchHit> = call {
         client.search(query).map { SearchHit(it.conversationId, it.title, it.projectId, it.projectName, it.color, it.updatedAt) }
     }
     override suspend fun devices(): List<Device> = call { client.devices().map { it.toKit() } }
     override fun setDevice(allowControl: Boolean, allowAgents: Boolean) = client.setDevice(allowControl, allowAgents)
     override fun endHostedSession(session: Long) = client.endHostedSession(session.toUInt())
+    override fun stopAgents() = client.stopAgents()
+    override fun serverAllowsDeviceControl(): Boolean = client.serverAllowsDeviceControl()
     override fun hostedSessions(): List<SessionInfo> = client.hostedSessions().map { it.toKit() }
     override suspend fun openDevice(deviceId: String, control: Boolean): RemoteScreen = call { RemoteScreenBridge(client.openDevice(deviceId, control)) }
     override suspend fun assistStart(deviceId: String, text: String): String = call { client.assistStart(deviceId, null, null, text) }
@@ -149,7 +159,7 @@ class CoreBridge private constructor(
     // ------------------------------------------------------------ events
 
     private fun deliver(event: HubEvent) {
-        val kit = when (event) {
+        val kit: CoreEvent = when (event) {
             is HubEvent.Connection -> CoreEvent.Connection(event.state.toKit())
             is HubEvent.Conversation -> CoreEvent.ConversationNewest(event.id, event.page.toKit())
             is HubEvent.Turn -> {
@@ -164,6 +174,8 @@ class CoreBridge private constructor(
             is HubEvent.Hosting -> CoreEvent.Hosting(event.sessions.map { it.toKit() })
             is HubEvent.Assist -> CoreEvent.Assist(event.assist, event.event.toKit())
             HubEvent.SignedOut -> CoreEvent.SignedOut
+            // More history was stored; the chat pages through earlierTurns, which reads it, so nothing to tell.
+            is HubEvent.IndexGrew -> return
         }
         onEvent(kit)
     }
@@ -182,7 +194,7 @@ class CoreBridge private constructor(
             status = status.toKit(),
             createdAtMs = createdAt,
             attachments = attachments.map { it.toKit() },
-            files = files,
+            files = files.map { it.path },
             responses = responses.map { r ->
                 Response(
                     r.id, r.kind, r.accountId, r.provider, r.label, r.model, r.status.toKit(),
@@ -275,17 +287,21 @@ private class RemoteScreenBridge(private val remote: HubRemoteScreen) : RemoteSc
 
     override fun presented() = remote.presented()
     override fun input(events: List<RemoteInput>) = remote.input(events.map { HostBridge.toHub(it) })
-    override fun close() = remote.close()
+    override fun close() {
+        remote.end()
+        remote.close()
+    }
 }
 
 // ------------------------------------------------------------ plain conversions
 
 private fun HubUser.toKit() = User(id, username, displayName, if (admin) Role.Admin else Role.Member, timezone, mustChangePassword)
-private fun HubAccount.toKit() = Account(id, provider, label, model, models)
+private fun HubAccount.toKit() = Account(id, provider, label, model, models.map { it.id })
 private fun HubProject.toKit() = Project(id, name, description, color, updatedAt, conversationCount.toInt())
 private fun HubConversation.toKit() = Conversation(id, projectId, title, createdAt, updatedAt, turnCount?.toInt(), lastPrompt)
 private fun HubAttachment.toKit() = Attachment(id, name, size.toLong(), url, previewUrl)
-private fun HubNotification.toKit() = Notification(id, kind, title, body, projectId, conversationId, turnId, read, createdAt)
+private fun HubNotification.toKit() =
+    Notification(id, kind, title, body, projectId, conversationId, turnId, read = status != HubNotificationStatus.Unread, createdAt)
 private fun HubSessionInfo.toKit() = SessionInfo(id.toLong(), from, when (kind) {
     HubSessionKind.VIEW -> SessionKind.View
     HubSessionKind.CONTROL -> SessionKind.Control
@@ -322,6 +338,7 @@ private fun HubConnectionState.toKit(): ConnectionState = when (this) {
     is HubConnectionState.NeedsAccessLogin -> ConnectionState.NeedsAccessLogin(url)
     HubConnectionState.Replaced -> ConnectionState.Replaced
     is HubConnectionState.Refused -> ConnectionState.Refused(reason)
+    is HubConnectionState.Unavailable -> ConnectionState.Unavailable(reason)
     HubConnectionState.Disabled -> ConnectionState.Disabled
 }
 

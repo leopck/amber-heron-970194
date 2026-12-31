@@ -1,0 +1,271 @@
+package com.agenthub.android.device
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.content.Intent
+import android.graphics.Path
+import android.graphics.Rect
+import android.os.Build
+import android.os.Bundle
+import android.os.SystemClock
+import android.view.KeyEvent
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
+import androidx.core.content.ContextCompat
+import com.agenthub.kit.control.DeviceStep
+import com.agenthub.kit.control.DisplayPoint
+import com.agenthub.kit.control.GlobalAction
+import com.agenthub.kit.control.HumanTouchGuard
+import com.agenthub.kit.control.NodeFacts
+import com.agenthub.kit.control.PixelRect
+import com.agenthub.kit.control.ScreenWindow
+import com.agenthub.kit.control.Stroke
+import com.agenthub.kit.control.StrokeSegment
+import com.agenthub.kit.control.WindowKind
+import com.agenthub.kit.control.WindowKinds
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+class ControlUnavailableException(message: String) : Exception(message)
+
+/**
+ * The accessibility service through which the owner's other devices and agents use this phone: gestures, system
+ * actions, text for the focused field, and the window content (never a password field's text). It acts only on
+ * behalf of a session the owner allowed, shows the indicator overlay the whole time, and a person's touch or key
+ * press stops it at once.
+ */
+class ControlService : AccessibilityService() {
+    val touchGuard = HumanTouchGuard()
+    private lateinit var overlay: ControlOverlay
+    private var heldStroke: GestureDescription.StrokeDescription? = null
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        // A touch while the phone asks a question is the person answering it, not taking over.
+        overlay = ControlOverlay(this) { atMs -> if (!Gates.injection.isAsking && touchGuard.isPerson(atMs)) PersonTookOver.signal() }
+        instance = this
+        overlay.show(app().connection.hosting.value)
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        instance = null
+        overlay.hide()
+        return super.onUnbind(intent)
+    }
+
+    /** When the screen's content last changed, for waiting until it has settled after an action. */
+    @Volatile
+    var lastChangeMs = 0L
+        private set
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        lastChangeMs = SystemClock.uptimeMillis()
+    }
+
+    override fun onInterrupt() = Unit
+
+    /**
+     * A key press (volume, a keyboard) means a person is here: the agent stops. Text this service types goes through
+     * the input connection and never arrives here. The key still does what it does.
+     */
+    override fun onKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN) PersonTookOver.signal()
+        return false
+    }
+
+    private fun app() = (application as com.agenthub.android.AgentHubApp)
+
+    private val main by lazy { ContextCompat.getMainExecutor(this) }
+
+    fun updateOverlay() = main.execute { overlay.show(app().connection.hosting.value) }
+
+    // ------------------------------------------------------------ doing things (on a worker thread)
+
+    /**
+     * Carries out one step and returns when it is done. Refused while the phone asks the person something, and for
+     * anything aimed at AgentHub's own windows, a permission dialog or AgentHub's settings pages (InjectionGate).
+     */
+    fun perform(step: DeviceStep) {
+        val touches = when (step) {
+            is DeviceStep.Gesture -> step.strokes.flatMap { it.path }
+            is DeviceStep.Segment -> listOf(step.segment.from, step.segment.to)
+            else -> emptyList()
+        }
+        val typing = step is DeviceStep.TypeText || step is DeviceStep.EditorKey || step == DeviceStep.ImeEnter
+        val focus = if (typing) findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.window?.let(::kindOf) else null
+        Gates.injection.check(touches, if (touches.isEmpty()) emptyList() else screenWindows(), focus ?: WindowKind.Ordinary)
+        when (step) {
+            is DeviceStep.Gesture -> dispatch(gestureOf(step.strokes))
+            is DeviceStep.Segment -> dispatch(segment(step.segment))
+            is DeviceStep.Global -> if (!performGlobalAction(globalActionOf(step.action))) throw ControlUnavailableException("Android refused ${step.action}")
+            is DeviceStep.TypeText -> TextInput.type(this, step.text)
+            is DeviceStep.EditorKey -> TextInput.key(this, step.keyCode, step.meta)
+            DeviceStep.ImeEnter -> TextInput.enter(this)
+            is DeviceStep.Open -> Launcher.open(this, step.target)
+            is DeviceStep.Pause -> SystemClock.sleep(step.ms)
+        }
+    }
+
+    /** Starts an activity; an accessibility service may do so from the background. */
+    fun launch(intent: Intent) = startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+
+    private fun dispatch(gesture: GestureDescription) {
+        val done = CountDownLatch(1)
+        var completed = false
+        touchGuard.injectionStarted()
+        val callback = object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                completed = true
+                done.countDown()
+            }
+
+            override fun onCancelled(gestureDescription: GestureDescription?) = done.countDown()
+        }
+        val sent = dispatchGesture(gesture, callback, null)
+        val finished = sent && done.await(GESTURE_TIMEOUT_S, TimeUnit.SECONDS)
+        touchGuard.injectionEnded(SystemClock.uptimeMillis())
+        if (!sent || !finished || !completed) throw ControlUnavailableException("The touch was interrupted")
+    }
+
+    private fun gestureOf(strokes: List<Stroke>): GestureDescription {
+        val builder = GestureDescription.Builder()
+        for (stroke in strokes) builder.addStroke(GestureDescription.StrokeDescription(pathOf(stroke.path), stroke.startMs, stroke.durationMs))
+        return builder.build()
+    }
+
+    /** A finger that stays down across a viewer's input frames. */
+    private fun segment(segment: StrokeSegment): GestureDescription {
+        val path = pathOf(listOf(segment.from, segment.to))
+        val previous = heldStroke
+        val stroke = if (segment.isFirst || previous == null) {
+            GestureDescription.StrokeDescription(path, 0, segment.durationMs, segment.willContinue)
+        } else {
+            previous.continueStroke(path, 0, segment.durationMs, segment.willContinue)
+        }
+        heldStroke = stroke.takeIf { segment.willContinue }
+        return GestureDescription.Builder().addStroke(stroke).build()
+    }
+
+    private fun pathOf(points: List<DisplayPoint>): Path = Path().apply {
+        moveTo(points.first().x, points.first().y)
+        for (p in points.drop(1)) lineTo(p.x, p.y)
+    }
+
+    private fun globalActionOf(action: GlobalAction): Int = when (action) {
+        GlobalAction.Back -> GLOBAL_ACTION_BACK
+        GlobalAction.Home -> GLOBAL_ACTION_HOME
+        GlobalAction.Recents -> GLOBAL_ACTION_RECENTS
+        GlobalAction.Notifications -> GLOBAL_ACTION_NOTIFICATIONS
+        GlobalAction.QuickSettings -> GLOBAL_ACTION_QUICK_SETTINGS
+        GlobalAction.LockScreen -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) GLOBAL_ACTION_LOCK_SCREEN
+            else throw ControlUnavailableException("Locking the screen needs Android 9")
+    }
+
+    // ------------------------------------------------------------ reading the screen
+
+    /** Every node of the interactive windows, parents before children, with the live nodes for acting on them. */
+    fun readNodes(): Pair<List<NodeFacts>, List<AccessibilityNodeInfo>> {
+        val facts = ArrayList<NodeFacts>()
+        val nodes = ArrayList<AccessibilityNodeInfo>()
+        val roots = windows.filter { it.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY }.mapNotNull { it.root }
+            .ifEmpty { listOfNotNull(rootInActiveWindow) }
+        for (root in roots) collect(root, -1, facts, nodes)
+        return facts to nodes
+    }
+
+    private fun collect(node: AccessibilityNodeInfo, parent: Int, facts: MutableList<NodeFacts>, nodes: MutableList<AccessibilityNodeInfo>) {
+        if (facts.size >= MAX_NODES) return
+        val bounds = Rect().also(node::getBoundsInScreen)
+        val index = facts.size
+        facts += NodeFacts(
+            parent = parent,
+            className = node.className?.toString().orEmpty(),
+            // A password field's text is never read, not even into memory here.
+            text = if (node.isPassword) null else node.text?.toString(),
+            contentDescription = node.contentDescription?.toString(),
+            hint = node.hintText?.toString(),
+            bounds = PixelRect(bounds.left, bounds.top, bounds.right, bounds.bottom),
+            isVisible = node.isVisibleToUser,
+            isEnabled = node.isEnabled,
+            isClickable = node.isClickable,
+            isLongClickable = node.isLongClickable,
+            isCheckable = node.isCheckable,
+            isChecked = node.isChecked,
+            isEditable = node.isEditable,
+            isScrollable = node.isScrollable,
+            isFocused = node.isFocused,
+            isPassword = node.isPassword,
+        )
+        nodes += node
+        for (i in 0 until node.childCount) node.getChild(i)?.let { collect(it, index, facts, nodes) }
+    }
+
+    /** The windows on the screen and whose they are. */
+    private fun screenWindows(): List<ScreenWindow> = windows.map { window ->
+        val bounds = Rect().also(window::getBoundsInScreen)
+        ScreenWindow(PixelRect(bounds.left, bounds.top, bounds.right, bounds.bottom), kindOf(window))
+    }
+
+    private fun kindOf(window: AccessibilityWindowInfo): WindowKind {
+        val root = window.root
+        return WindowKinds.of(root?.packageName?.toString(), window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY, packageName) {
+            root != null && namesThisApp(root)
+        }
+    }
+
+    /** Whether a window's text names AgentHub, as its own pages in the system settings do. */
+    private fun namesThisApp(root: AccessibilityNodeInfo): Boolean {
+        val label = applicationInfo.loadLabel(packageManager).toString()
+        val pending = ArrayDeque(listOf(root))
+        var visited = 0
+        while (pending.isNotEmpty() && visited++ < MAX_NODES) {
+            val node = pending.removeFirst()
+            val words = listOfNotNull(node.text, node.contentDescription).map { it.toString().trim() }
+            if (words.any { it == label || it.contains(packageName) }) return true
+            for (i in 0 until node.childCount) node.getChild(i)?.let(pending::addLast)
+        }
+        return false
+    }
+
+    /** The app in front, for the agent and for confirmations. */
+    fun foregroundApp(): String? {
+        val pkg = rootInActiveWindow?.packageName?.toString() ?: return null
+        return try {
+            packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
+        } catch (_: android.content.pm.PackageManager.NameNotFoundException) {
+            pkg
+        }
+    }
+
+    fun focusedEditable(): AccessibilityNodeInfo? = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
+
+    fun setText(node: AccessibilityNodeInfo, text: String): Boolean = node.performAction(
+        AccessibilityNodeInfo.ACTION_SET_TEXT,
+        Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) },
+    )
+
+    fun showMarks(text: String, marks: List<PixelRect>) = main.execute { overlay.showMarks(text, marks) }
+
+    /** `onAnswer` gets true (Allow), false (Refuse) or null (closed without an answer). */
+    fun askOverlay(prompt: PromptContent, onAnswer: (Boolean?) -> Unit) = main.execute { overlay.ask(prompt, onAnswer) }
+
+    fun closePrompt() = main.execute { overlay.closePrompt() }
+
+    companion object {
+        private const val GESTURE_TIMEOUT_S = 70L
+        /** Enough for any real screen; a runaway tree is cut off. */
+        private const val MAX_NODES = 4000
+
+        @Volatile
+        var instance: ControlService? = null
+            private set
+
+        fun require(): ControlService = instance ?: throw ControlUnavailableException(
+            "AgentHub control is off on this phone. Turn it on in AgentHub's settings (Accessibility).",
+        )
+
+        /** Starts an activity through the service when it runs; false otherwise. */
+        fun startActivity(intent: Intent): Boolean = instance?.let { it.launch(intent); true } ?: false
+    }
+}

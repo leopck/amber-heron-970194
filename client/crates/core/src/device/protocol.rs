@@ -1,7 +1,7 @@
 //! The frames of docs/DEVICES.md as Rust values.
 use serde_json::{Map, Value, json};
 
-use crate::api::{Device, Notification};
+use crate::api::{Device, Notification, NotificationStatus};
 use crate::config::{Capability, DeviceInfo, Platform, PushRegistration};
 use crate::event::AssistEvent;
 use crate::host::{Action, Call, CallAnswer, InputEvent, Mark, MouseButton, ScreenSize, Target};
@@ -33,7 +33,8 @@ pub(crate) fn hello(info: &DeviceInfo) -> Value {
 /// A text frame from the server.
 #[derive(Debug)]
 pub(crate) enum Incoming {
-    Welcome { devices: Vec<Device> },
+    /// `device_control`: the server's master switch (`DEVICE_CONTROL`); absent means on (older servers).
+    Welcome { devices: Vec<Device>, device_control: bool },
     Devices(Vec<Device>),
     Notification(Notification),
     SessionRequest { session: u32, from: String, control: bool },
@@ -72,7 +73,10 @@ fn parse_frame(kind: &str, frame: &Value) -> Option<Incoming> {
     let session = || number(frame, "session");
     let reason = || str_field(frame, "reason").unwrap_or_default();
     Some(match kind {
-        "welcome" => Incoming::Welcome { devices: devices(frame.get("devices")?) },
+        "welcome" => Incoming::Welcome {
+            devices: devices(frame.get("devices")?),
+            device_control: frame.get("deviceControl").and_then(Value::as_bool).unwrap_or(true),
+        },
         "devices" => Incoming::Devices(devices(frame.get("devices")?)),
         "notification" => Incoming::Notification(notification(frame.get("notification")?)),
         "session.request" => {
@@ -133,7 +137,7 @@ pub(crate) fn notification(value: &Value) -> Notification {
         project_id: str_field(value, "projectId"),
         conversation_id: str_field(value, "conversationId"),
         turn_id: str_field(value, "turnId"),
-        read: value.get("status").and_then(Value::as_str).is_some_and(|s| s != "unread"),
+        status: NotificationStatus::parse(value.get("status").and_then(Value::as_str).unwrap_or("unread")),
         created_at: value.get("createdAt").and_then(Value::as_i64).unwrap_or(0),
     }
 }

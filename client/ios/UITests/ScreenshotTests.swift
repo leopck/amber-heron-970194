@@ -14,24 +14,40 @@ final class ScreenshotTests: XCTestCase {
             throw XCTSkip("Set TEST_RUNNER_AGENTHUB_SERVER, TEST_RUNNER_AGENTHUB_USERNAME and TEST_RUNNER_AGENTHUB_PASSWORD")
         }
         app = XCUIApplication()
-        app.launchArguments = ["-AgentHubResetLogin", "YES"]
+        app.launchArguments = ["-AgentHubResetLogin", "YES", "-AgentHubFrameLog", "YES"]
+        // After signing in, iOS offers to save the password and asks to allow notifications, at any moment and over
+        // the app: decline the first, allow the second.
+        addUIInterruptionMonitor(withDescription: "system alerts after signing in") { alert in
+            for answer in ["Not Now", "Allow"] where alert.buttons[answer].exists {
+                alert.buttons[answer].tap()
+                return true
+            }
+            return false
+        }
         app.launch()
         signIn(server: server, username: username, password: password)
     }
 
     func testScreens() throws {
-        let projects = app.descendants(matching: .any)["projects"]
+        let projects = element("projects")
         XCTAssertTrue(projects.waitForExistence(timeout: 20), "the projects list appears after signing in")
         snapshot("1-projects")
 
-        app.buttons["Demo"].firstMatch.tap()
-        app.buttons["Welcome"].firstMatch.tap()
-        XCTAssertTrue(app.descendants(matching: .any)["question-card"].waitForExistence(timeout: 15),
+        element("Demo").tap()
+        element("Welcome").tap()
+        XCTAssertTrue(element("question-card").waitForExistence(timeout: 30),
                       "the conversation with a question shows the question card")
         snapshot("2-question")
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            XCUIDevice.shared.orientation = .landscapeLeft
+            sleep(1)
+            snapshot("2-question-landscape")
+            XCUIDevice.shared.orientation = .portrait
+            sleep(1)
+        }
 
         goBackToConversations()
-        app.buttons["Long conversation"].firstMatch.tap()
+        element("Long conversation").tap()
         let chat = app.collectionViews["chat"]
         XCTAssertTrue(chat.waitForExistence(timeout: 15))
         chat.swipeDown(velocity: .fast)
@@ -43,10 +59,32 @@ final class ScreenshotTests: XCTestCase {
         snapshot("4-devices")
 
         app.staticTexts["Stand-in desktop"].tap()
-        XCTAssertTrue(app.otherElements["Remote screen"].waitForExistence(timeout: 15), "the remote screen opens")
+        XCTAssertTrue(element("Remote screen").waitForExistence(timeout: 15), "the remote screen opens")
         sleep(1)
-        app.otherElements["Remote screen"].tap()
+        element("Remote screen").tap()
         snapshot("5-remote-screen")
+    }
+
+    /// Flicks through the long conversation and records frame times and hitches (Xcode's scrolling metric). On a
+    /// simulator the numbers show the app's own work per frame, not what a real iPhone's display would show.
+    func testScrollingALongConversation() throws {
+        XCTAssertTrue(element("projects").waitForExistence(timeout: 20))
+        element("Demo").tap()
+        element("Long conversation").tap()
+        let chat = app.collectionViews["chat"]
+        XCTAssertTrue(chat.waitForExistence(timeout: 15))
+        let options = XCTMeasureOptions()
+        options.iterationCount = 3
+        measure(metrics: [XCTOSSignpostMetric.scrollingAndDecelerationMetric], options: options) {
+            chat.swipeDown(velocity: .fast)
+            chat.swipeDown(velocity: .fast)
+            chat.swipeUp(velocity: .fast)
+        }
+        let frames = XCTAttachment(string: element("frame-stats").value as? String ?? "no frame report")
+        frames.name = "frame-times"
+        frames.lifetime = .keepAlways
+        add(frames)
+        snapshot("6-long-conversation-after-flicks")
     }
 
     private func signIn(server: String, username: String, password: String) {
@@ -69,14 +107,27 @@ final class ScreenshotTests: XCTestCase {
         if allow.waitForExistence(timeout: 10) { allow.tap() }
     }
 
+    /// iPhone: back to the list. iPad in portrait: the conversation fills the screen, the sidebar button brings
+    /// the lists back.
     private func goBackToConversations() {
-        let back = app.navigationBars.buttons.element(boundBy: 0)
-        if UIDevice.current.userInterfaceIdiom == .phone, back.exists { back.tap() }
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            let sidebar = app.buttons["Show Sidebar"]
+            if sidebar.exists { sidebar.tap() }
+        } else {
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+        }
+        XCTAssertTrue(element("Long conversation").waitForExistence(timeout: 10), "the conversations list is back")
+    }
+
+    private func element(_ identifier: String) -> XCUIElement {
+        app.descendants(matching: .any)[identifier].firstMatch
     }
 
     private func snapshot(_ name: String) {
         let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        attachment.name = "\(UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone")-\(name)"
+        let idiom = UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
+        let appearance = ProcessInfo.processInfo.environment["AGENTHUB_APPEARANCE"] ?? "light"
+        attachment.name = "\(idiom)-\(appearance)-\(name)"
         attachment.lifetime = .keepAlways
         add(attachment)
     }

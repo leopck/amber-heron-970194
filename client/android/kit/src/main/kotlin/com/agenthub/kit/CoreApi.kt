@@ -62,6 +62,8 @@ interface RemoteScreen {
 class ScreenPatch(val x: Int, val y: Int, val width: Int, val height: Int, val bgra: ByteArray)
 
 interface CoreApi {
+    /** A saved login was restored or the person signed in. */
+    fun isSignedIn(): Boolean
     suspend fun login(username: String, password: String): User
     suspend fun logout()
     suspend fun meta(): Meta
@@ -78,13 +80,24 @@ interface CoreApi {
     suspend fun createProject(name: String): Project
     suspend fun image(url: String, maxPx: Int): DecodedImage
     suspend fun notifications(all: Boolean): List<Notification>
+    /** Reads notifications from the server now (the app came to the front). */
+    fun refreshNotifications()
+    /** Battery saver: without the device link the core reads notifications every 5 minutes instead of every minute. */
+    fun setPowerSaving(saving: Boolean)
     suspend fun markRead(notificationId: String)
     suspend fun search(query: String): List<SearchHit>
     suspend fun devices(): List<Device>
     fun setDevice(allowControl: Boolean, allowAgents: Boolean)
     /** Ends one session in which another device or an agent uses this phone. */
     fun endHostedSession(session: Long)
+    /**
+     * A person stopped the agents: calls under way here end, and the server cancels its calls and refuses every run
+     * approved on this phone for good (`agents.stop`).
+     */
+    fun stopAgents()
     fun hostedSessions(): List<SessionInfo>
+    /** The server allows viewing, agents' calls and the assistant (DEVICE_CONTROL); false until it said so. */
+    fun serverAllowsDeviceControl(): Boolean
     suspend fun openDevice(deviceId: String, control: Boolean): RemoteScreen
     suspend fun assistStart(deviceId: String, text: String): String
     fun assistSay(assistId: String, text: String)

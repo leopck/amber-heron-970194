@@ -22,6 +22,7 @@ use url::Url;
 use super::hosting::Hosting;
 use super::outbox::Outbox;
 use super::protocol::{self, Incoming};
+use super::stop::{AGENTS_STOP, PendingStop};
 use super::viewing::{RemoteScreen, Viewing};
 use crate::api::Device;
 use crate::config::{DeviceInfo, PushRegistration};
@@ -42,12 +43,21 @@ const MAX_RETRY: Duration = Duration::from_secs(30);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const ASSIST_START_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_FRAME_BYTES: usize = 16 << 20;
+/// After the server refused the upgrade itself (not the network): the next try, unless something changes first.
+const UNAVAILABLE_RETRY: Duration = Duration::from_secs(5 * 60);
 
 /// Why a connection ended.
 #[derive(Debug)]
 enum Ended {
     /// Try again after a pause.
     Lost(String),
+    /// Cloudflare Access wants a login: try again with the next Access cookie.
+    NeedsAccess,
+    /// The server closed the connection instead of answering the upgrade.
+    HungUp(String),
+    /// The server answered the upgrade with plain HTTP (an older server without the device link, a page, a
+    /// refusal): try again only rarely.
+    Unavailable(String),
     /// A close code after which the client waits for a change (docs/DEVICES.md "Connection").
     Closed { code: u16, reason: String },
 }
@@ -67,11 +77,15 @@ struct Shared {
     device: Arc<Mutex<DeviceInfo>>,
     enabled: watch::Sender<bool>,
     outbox: Outbox,
+    /// A Stop of the agents the server has not heard yet.
+    stop: Arc<PendingStop>,
     hosting: Hosting,
     viewing: Viewing,
     opens: Mutex<HashMap<u32, PendingOpen>>,
     assists: Mutex<HashMap<u32, oneshot::Sender<Result<String>>>>,
     devices: Mutex<Vec<Device>>,
+    /// The server's master switch, from the last `welcome`.
+    device_control: std::sync::atomic::AtomicBool,
     next_req: AtomicU32,
 }
 
@@ -80,8 +94,10 @@ impl DeviceSocket {
     pub(crate) fn start(server: Url, device: DeviceInfo, credentials: Arc<Credentials>, events: EventSink, runtime: Handle) -> Self {
         let outbox = Outbox::default();
         let device = Arc::new(Mutex::new(device));
+        let stop = Arc::new(PendingStop::load(credentials.clone()));
         let shared = Arc::new(Shared {
-            hosting: Hosting::new(outbox.clone(), events.clone(), runtime.clone(), device.clone()),
+            hosting: Hosting::new(outbox.clone(), events.clone(), runtime.clone(), device.clone(), stop.clone()),
+            stop,
             viewing: Viewing::new(outbox.clone(), events.clone(), runtime.clone()),
             server,
             credentials,
@@ -92,6 +108,7 @@ impl DeviceSocket {
             opens: Mutex::default(),
             assists: Mutex::default(),
             devices: Mutex::default(),
+            device_control: std::sync::atomic::AtomicBool::new(false),
             next_req: AtomicU32::new(1),
         });
         runtime.spawn(run(shared.clone()));
@@ -108,6 +125,9 @@ impl DeviceSocket {
             let mut device = lock(&self.shared.device);
             change(&mut device);
             let allow_control = device.allow_control;
+            if !device.allow_agents {
+                self.shared.hosting.end_agent_calls();
+            }
             let hello = protocol::hello(&device);
             // The registration was said; later hellos keep it.
             device.push = PushRegistration::Keep;
@@ -121,13 +141,23 @@ impl DeviceSocket {
     }
 
     fn end_hosted_sessions(&self) {
-        for session in self.shared.hosting.sessions().iter().filter(|s| s.kind != crate::host::SessionKind::Agent) {
-            let _ = self.shared.hosting.end_session(session.id);
-        }
+        self.shared.end_viewer_sessions();
     }
 
     pub(crate) fn hosted_sessions(&self) -> Vec<crate::host::SessionInfo> {
         self.shared.hosting.sessions()
+    }
+
+    /// The person stopped the agents: calls under way end here, and the server refuses every run approved or
+    /// waiting here and stops the live assistant (`agents.stop`). Later runs ask anew.
+    pub(crate) fn stop_agents(&self) {
+        self.shared.stop_agents();
+    }
+
+    /// A handle a [`crate::DeviceHost`] can keep to stop the agents itself (Esc twice, real input), without keeping
+    /// the client alive.
+    pub(crate) fn agent_stopper(&self) -> AgentStopper {
+        AgentStopper { shared: Arc::downgrade(&self.shared) }
     }
 
     /// Ends a session on this device (the indicator's "Stop").
@@ -138,6 +168,10 @@ impl DeviceSocket {
     /// `false`: disconnect and stay away until `true` (another process owns this device id).
     pub(crate) fn set_enabled(&self, enabled: bool) {
         self.shared.enabled.send_replace(enabled);
+    }
+
+    pub(crate) fn server_allows_device_control(&self) -> bool {
+        self.shared.device_control.load(Ordering::SeqCst)
     }
 
     pub(crate) fn devices(&self) -> Vec<Device> {
@@ -182,19 +216,57 @@ impl DeviceSocket {
         self.shared.outbox.send_json(&json!({"t": "assist.stop", "assist": assist}))
     }
 
-    /// Asks the server to forget this device's push registration; best effort, before signing out.
-    pub(crate) async fn clear_push(&self, wait: Duration) {
-        let hello = {
-            let mut device = lock(&self.shared.device);
-            device.push = PushRegistration::Clear;
-            let hello = protocol::hello(&device);
-            device.push = PushRegistration::Keep;
-            hello
-        };
-        if self.shared.outbox.send_json(&hello).is_ok() {
-            // The frame is queued; give the writer a moment to put it on the wire.
-            tokio::time::sleep(wait).await;
+}
+
+impl Shared {
+    fn end_viewer_sessions(&self) {
+        for session in self.hosting.sessions().iter().filter(|s| s.kind != crate::host::SessionKind::Agent) {
+            if let Err(e) = self.hosting.end_session(session.id) {
+                log::info!("session {} ended here only ({e})", session.id);
+            }
         }
+    }
+
+    fn stop_agents(&self) {
+        self.stop.remember();
+        self.hosting.end_agent_calls();
+        if let Err(e) = self.outbox.send_text(AGENTS_STOP) {
+            log::info!("agents.stop waits for the connection ({e})");
+        }
+    }
+}
+
+/// Stops the agents on this device, as [`crate::Client::stop_agents`] does. Cheap to clone; does nothing once the
+/// client is gone.
+#[derive(Clone)]
+pub struct AgentStopper {
+    shared: std::sync::Weak<Shared>,
+}
+
+impl AgentStopper {
+    pub fn stop(&self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.stop_agents();
+        }
+    }
+
+    /// Ends every viewer's session on this device (watching and control), as [`crate::Client::end_hosted_session`].
+    pub fn end_viewer_sessions(&self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.end_viewer_sessions();
+        }
+    }
+
+    /// Esc twice: the agents stop and every viewer's session ends, from any thread.
+    pub fn stop_everything(&self) {
+        self.stop();
+        self.end_viewer_sessions();
+    }
+}
+
+impl std::fmt::Debug for AgentStopper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AgentStopper")
     }
 }
 
@@ -211,8 +283,18 @@ async fn wait_answer<T>(answer: oneshot::Receiver<Result<T>>, limit: Duration) -
 async fn run(shared: Arc<Shared>) {
     let mut signed_in = shared.credentials.watch_signed_in();
     let mut enabled = shared.enabled.subscribe();
+    let mut access = shared.credentials.watch_access();
     let mut failures = 0u32;
+    let mut hang_ups = 0u32;
     loop {
+        if *enabled.borrow() && !forget_old_push(&shared).await {
+            tokio::select! {
+                _ = tokio::time::sleep(backoff(failures)) => {}
+                _ = enabled.changed() => {}
+            }
+            failures = failures.saturating_add(1);
+            continue;
+        }
         if !*enabled.borrow_and_update() || !*signed_in.borrow_and_update() {
             emit(&shared, ConnectionState::Disabled);
             tokio::select! {
@@ -223,19 +305,45 @@ async fn run(shared: Arc<Shared>) {
             continue;
         }
         emit(&shared, ConnectionState::Connecting);
+        access.mark_unchanged();
         let ended = tokio::select! {
             ended = connect_and_serve(&shared, &mut failures) => ended,
             _ = enabled.changed() => Ended::Lost("disabled".into()),
             _ = signed_in.changed() => Ended::Lost("signed out".into()),
         };
         disconnected(&shared);
+        hang_ups = if matches!(ended, Ended::HungUp(_)) { hang_ups + 1 } else { 0 };
+        let ended = match ended {
+            Ended::HungUp(reason) if hang_ups >= HANG_UPS_TO_GIVE_UP => Ended::Unavailable(reason),
+            other => other,
+        };
         match ended {
             Ended::Closed { code, reason } => {
                 if stay_away(&shared, code, reason) {
                     continue;
                 }
             }
-            Ended::Lost(reason) => {
+            // A cookie handed over since the attempt started counts: `changed` then returns at once.
+            Ended::NeedsAccess => {
+                tokio::select! {
+                    _ = access.changed() => {}
+                    _ = enabled.changed() => {}
+                    _ = signed_in.changed() => {}
+                }
+                continue;
+            }
+            Ended::Unavailable(reason) => {
+                emit(&shared, ConnectionState::Unavailable { reason });
+                tokio::select! {
+                    _ = tokio::time::sleep(UNAVAILABLE_RETRY) => {}
+                    _ = access.changed() => {}
+                    _ = enabled.changed() => {}
+                    _ = signed_in.changed() => {}
+                }
+                continue;
+            }
+            // A single hang-up can be a restart: tried again like a lost connection.
+            Ended::Lost(reason) | Ended::HungUp(reason) => {
                 if !*enabled.borrow() || !*signed_in.borrow() {
                     continue;
                 }
@@ -250,6 +358,60 @@ async fn run(shared: Arc<Shared>) {
             _ = signed_in.changed() => {}
         }
     }
+}
+
+/// A login signed out here may still have this device's push registration on the server (the logout happened
+/// offline, or the app quit first): connects once with that login and says `hello` with `push: null`. Returns false
+/// when it has to be tried again later.
+async fn forget_old_push(shared: &Shared) -> bool {
+    let cookie = match shared.credentials.pending_push_clear() {
+        Ok(Some(cookie)) => cookie,
+        Ok(None) => return true,
+        Err(e) => {
+            log::warn!("whether a push registration must be forgotten could not be read: {e}");
+            return true;
+        }
+    };
+    let forgotten = tokio::time::timeout(CONNECT_TIMEOUT, say_push_null(shared, cookie)).await;
+    let done = match forgotten {
+        Ok(Ok(())) => true,
+        // That login ended on the server: it cannot speak for the device any more. The server forgets its
+        // registration when the person's password changes; nothing more can be done from here.
+        // The same for a server that refuses the device link itself: it keeps no push registration to forget.
+        Ok(Err(Error::SignedOut)) => true,
+        Ok(Err(Error::Server { status, .. })) if !is_temporary(status) => true,
+        Ok(Err(e)) => {
+            log::info!("the old push registration is still to be forgotten: {e}");
+            false
+        }
+        Err(_) => false,
+    };
+    if done && let Err(e) = shared.credentials.set_pending_push_clear(None) {
+        log::warn!("the forgotten push registration could not be noted: {e}");
+    }
+    done
+}
+
+/// `hello` with `push: null` on a connection of its own, done once the server answered with `welcome`.
+async fn say_push_null(shared: &Shared, cookie: String) -> Result<()> {
+    let mut socket = handshake(shared, Some(cookie)).await?;
+    let hello = {
+        let mut device = lock(&shared.device).clone();
+        device.push = PushRegistration::Clear;
+        protocol::hello(&device)
+    };
+    socket.send(Message::text(hello.to_string())).await.map_err(|e| Error::Network(e.to_string()))?;
+    while let Some(message) = socket.next().await {
+        match message.map_err(|e| Error::Network(e.to_string()))? {
+            Message::Text(text) if matches!(protocol::parse_incoming(&text), Incoming::Welcome { .. }) => {
+                let _ = socket.close(None).await;
+                return Ok(());
+            }
+            Message::Close(frame) => return Err(Error::Refused(format!("closed: {frame:?}"))),
+            _ => {}
+        }
+    }
+    Err(Error::Network("the connection closed before welcome".into()))
 }
 
 /// Handles a close code after which the client does not reconnect by itself. Returns whether it was one.
@@ -317,18 +479,49 @@ fn socket_url(server: &Url) -> Result<Url> {
     Ok(url)
 }
 
-async fn handshake(shared: &Shared) -> Result<tokio_tungstenite::WebSocketStream<Box<dyn Io>>> {
+async fn handshake(shared: &Shared, cookie: Option<String>) -> Result<tokio_tungstenite::WebSocketStream<Box<dyn Io>>> {
     let url = socket_url(&shared.server)?;
     let stream = open_stream(&url).await?;
     let mut request = url.as_str().into_client_request().map_err(|e| Error::Protocol(e.to_string()))?;
-    if let Some(cookie) = shared.credentials.header() {
+    if let Some(cookie) = cookie {
         request.headers_mut().insert(COOKIE, cookie.parse().map_err(|_| Error::Protocol("bad cookie".into()))?);
     }
     let config = tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(MAX_FRAME_BYTES));
     match tokio_tungstenite::client_async_with_config(request, stream, Some(config)).await {
         Ok((socket, _)) => Ok(socket),
         Err(tungstenite::Error::Http(response)) => Err(refused_upgrade(shared, &url, &response)),
+        Err(e) if is_hang_up(&e) => Err(Error::Refused(HUNG_UP.into())),
         Err(e) => Err(Error::Network(e.to_string())),
+    }
+}
+
+/// The server took the connection and closed it instead of answering the upgrade (an older AgentHub does that
+/// for every WebSocket path it does not know).
+fn is_hang_up(error: &tungstenite::Error) -> bool {
+    use std::io::ErrorKind;
+    match error {
+        tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed => true,
+        tungstenite::Error::Protocol(tungstenite::error::ProtocolError::HandshakeIncomplete) => true,
+        tungstenite::Error::Io(e) => matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe),
+        _ => false,
+    }
+}
+
+const HUNG_UP: &str = "This server has no device link (it closes the connection)";
+/// Hang-ups in a row before the server counts as one without the device link (one can be a restart).
+const HANG_UPS_TO_GIVE_UP: u32 = 2;
+
+/// A proxy or a restarting server answers with 5xx for a moment; anything else is the server's answer.
+fn is_temporary(status: u16) -> bool {
+    (500..600).contains(&status)
+}
+
+fn unavailable_reason(status: u16, message: &str) -> String {
+    let message = message.trim();
+    match status {
+        404 | 200 => format!("This server has no device link (it answered {status})"),
+        _ if message.is_empty() || message.starts_with('<') => format!("The server refused the device link ({status})"),
+        _ => format!("The server refused the device link ({status}): {message}"),
     }
 }
 
@@ -339,15 +532,23 @@ fn refused_upgrade(shared: &Shared, url: &Url, response: &tungstenite::http::Res
         emit(shared, ConnectionState::NeedsAccessLogin { url: target.clone() });
         return Error::NeedsAccessLogin(target);
     }
-    // A 401 here is not proof the login ended: a person still on a temporary password is refused too. The REST
-    // API (and close code 4401 on an open socket) tells for certain; until then this is a retry.
+    if status.as_u16() == 401 {
+        // Not proof the login ended: a person still on a temporary password is refused too. The REST API (and
+        // close code 4401 on an open socket) tells for certain; until then the main connection retries.
+        return Error::SignedOut;
+    }
     let body = response.body().as_deref().map(String::from_utf8_lossy).unwrap_or_default();
     Error::Server { status: status.as_u16(), message: body.chars().take(200).collect() }
 }
 
 async fn connect_and_serve(shared: &Arc<Shared>, failures: &mut u32) -> Ended {
-    let socket = match tokio::time::timeout(CONNECT_TIMEOUT, handshake(shared)).await {
+    let socket = match tokio::time::timeout(CONNECT_TIMEOUT, handshake(shared, shared.credentials.header())).await {
         Err(_) => return Ended::Lost("the server did not answer".into()),
+        Ok(Err(Error::NeedsAccessLogin(_))) => return Ended::NeedsAccess,
+        Ok(Err(Error::Refused(reason))) => return Ended::HungUp(reason),
+        Ok(Err(Error::Server { status, message })) if !is_temporary(status) => {
+            return Ended::Unavailable(unavailable_reason(status, &message));
+        }
         Ok(Err(e)) => return Ended::Lost(e.to_string()),
         Ok(Ok(socket)) => socket,
     };
@@ -358,11 +559,19 @@ async fn connect_and_serve(shared: &Arc<Shared>, failures: &mut u32) -> Ended {
     if sender.send(Message::text(hello.to_string())).is_err() {
         return Ended::Lost("closed".into());
     }
+    // A Stop from while the device was offline goes out right after hello, before any call can be answered.
+    if shared.stop.is_pending() && sender.send(Message::text(AGENTS_STOP)).is_err() {
+        return Ended::Lost("closed".into());
+    }
     shared.outbox.connect(sender);
     let writer = async {
         while let Some(message) = outgoing.recv().await {
+            let is_stop = matches!(&message, Message::Text(text) if text.as_str() == AGENTS_STOP);
             if sink.send(message).await.is_err() {
                 break;
+            }
+            if is_stop {
+                shared.stop.sent();
             }
         }
     };
@@ -406,7 +615,8 @@ fn closed(frame: Option<CloseFrame>) -> Ended {
 fn on_text(shared: &Shared, text: &str) -> bool {
     let events = &shared.events;
     match protocol::parse_incoming(text) {
-        Incoming::Welcome { devices } => {
+        Incoming::Welcome { devices, device_control } => {
+            shared.device_control.store(device_control, Ordering::SeqCst);
             emit(shared, ConnectionState::Online);
             set_devices(shared, devices);
             return true;
@@ -447,8 +657,11 @@ fn on_opened(shared: &Shared, req: u32, session: u32, control: bool, screen: Scr
         let _ = shared.outbox.send_json(&json!({"t": "session.close", "session": session}));
         return;
     };
-    let remote = shared.viewing.open(device, session, control, screen);
-    if let Err(Ok(remote)) = sender.send(Ok(remote)) {
+    let opened = shared.viewing.open(device, session, control, screen);
+    if opened.is_err() {
+        let _ = shared.outbox.send_json(&json!({"t": "session.close", "session": session}));
+    }
+    if let Err(Ok(remote)) = sender.send(opened) {
         remote.close();
     }
 }

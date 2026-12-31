@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 use agenthub_core::host::FrameSink;
 use agenthub_core::screen::Frame;
 
+use crate::clock::{Clock, SystemClock};
 use crate::error::{DeviceError, Result, StopReason};
 use crate::geometry::Display;
 use crate::interrupt::Interrupt;
-use crate::platform::{CaptureStream, CapturedFrame, FrameReceiver, Platform};
+use crate::platform::{CaptureMethod, CaptureStream, CapturedFrame, FrameReceiver, Platform};
 
 /// The capture keeps running this long after the last call, so an agent's next step does not wait for it to start
 /// again; then it stops, and with it the system's recording indicator.
@@ -40,11 +41,11 @@ impl Capture {
 }
 
 /// Where the platform delivers frames.
-#[derive(Default)]
 struct Frames {
     newest: Mutex<Newest>,
     arrived: Condvar,
     viewer: Mutex<Option<FrameSink>>,
+    clock: Arc<dyn Clock>,
 }
 
 #[derive(Default)]
@@ -59,21 +60,29 @@ impl FrameReceiver for Frames {
             sink.push(&frame.frame());
         }
         let mut newest = self.newest.lock().unwrap_or_else(PoisonError::into_inner);
+        // When the change was on the display, if the system says, rather than when it arrived here.
+        newest.changed_at = Some(frame.displayed_at().unwrap_or_else(|| self.clock.now()));
         newest.frame = Some(frame);
-        newest.changed_at = Some(Instant::now());
         self.arrived.notify_all();
     }
 }
 
 impl ScreenFeed {
     pub fn new(platform: Arc<dyn Platform>) -> Arc<Self> {
-        Self::with_linger(platform, LINGER)
+        Self::with(platform, LINGER, Arc::new(SystemClock))
     }
 
-    pub fn with_linger(platform: Arc<dyn Platform>, linger: Duration) -> Arc<Self> {
+    /// A feed that keeps capturing `linger` after the last call and times settling with `clock`.
+    pub fn with(platform: Arc<dyn Platform>, linger: Duration, clock: Arc<dyn Clock>) -> Arc<Self> {
+        let frames = Frames {
+            newest: Mutex::default(),
+            arrived: Condvar::new(),
+            viewer: Mutex::default(),
+            clock,
+        };
         Arc::new(Self {
             platform,
-            frames: Arc::default(),
+            frames: Arc::new(frames),
             capture: Mutex::default(),
             linger,
         })
@@ -157,13 +166,14 @@ impl ScreenFeed {
         }
     }
 
-    /// Waits until no frame arrived for `rule.quiet`, counting from `since`, but not longer than `rule.longest`.
+    /// Waits until no frame arrived for `rule.quiet`, counting from now, but not longer than `rule.longest`.
     pub fn wait_settled(
         &self,
-        since: Instant,
         rule: SettleRule,
         interrupt: &Interrupt,
     ) -> Result<Settled, StopReason> {
+        let clock = &self.frames.clock;
+        let since = clock.now();
         let deadline = since + rule.longest;
         loop {
             interrupt.check()?;
@@ -174,15 +184,23 @@ impl ScreenFeed {
                 .unwrap_or_else(PoisonError::into_inner)
                 .changed_at;
             let quiet_until = changed_at.map_or(since, |changed| changed.max(since)) + rule.quiet;
-            let now = Instant::now();
+            let now = clock.now();
             if now >= quiet_until {
                 return Ok(Settled::Quiet);
             }
             if now >= deadline {
                 return Ok(Settled::StillChanging);
             }
-            interrupt.sleep(quiet_until.min(deadline) - now)?;
+            clock.sleep(quiet_until.min(deadline) - now, interrupt)?;
         }
+    }
+
+    /// How the running capture works; `None` when nothing is captured.
+    pub fn capture_method(&self) -> Option<CaptureMethod> {
+        self.lock()
+            .stream
+            .as_ref()
+            .map(|(stream, _)| stream.method())
     }
 
     fn newest_frame(&self) -> Option<Arc<dyn CapturedFrame>> {
