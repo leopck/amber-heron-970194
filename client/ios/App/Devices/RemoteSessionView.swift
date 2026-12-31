@@ -5,7 +5,7 @@ import SwiftUI
 struct RemoteSessionView: View {
     let session: RemoteSessionModel
     let assistant: AssistantModel?
-    let accounts: [Account]
+    let accounts: [HubAccount]
     @Environment(\.dismiss) private var dismiss
     @State private var showsAssistant = false
     @State private var keyboardToggles = 0
@@ -103,7 +103,7 @@ private struct RemoteScreenHost: UIViewRepresentable {
 
 struct AssistantPanel: View {
     @Bindable var model: AssistantModel
-    let accounts: [Account]
+    let accounts: [HubAccount]
 
     var body: some View {
         VStack(spacing: 0) {
@@ -126,7 +126,7 @@ struct AssistantPanel: View {
                     .lineLimit(1...4)
                     .onSubmit { Task { await model.say() } }
                 if model.isWorking {
-                    Button("Stop", systemImage: "stop.circle.fill") { Task { await model.stop() } }.labelStyle(.iconOnly)
+                    Button("Stop", systemImage: "stop.circle.fill") { model.stop() }.labelStyle(.iconOnly)
                 }
                 Button("Send", systemImage: "arrow.up.circle.fill") { Task { await model.say() } }
                     .labelStyle(.iconOnly)

@@ -42,6 +42,8 @@ pub enum ConnectionState {
 pub enum ConversationChange {
     /// The server's newest turns, replacing what `open_conversation` returned from the local store.
     Newest(TurnPage),
+    /// More of the conversation's history is stored: [`crate::Client::turn_index`] has more turns.
+    IndexGrew,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -9,7 +9,7 @@ struct ChatView: View {
     @State private var model: ConversationModel?
     @State private var renderer: BlockRenderer?
     @State private var images: ImageLoader?
-    let conversation: Conversation
+    let conversation: HubConversation
 
     var body: some View {
         Group {
@@ -61,7 +61,7 @@ struct ProblemBanner: View {
 
 struct ComposerView: View {
     @Bindable var model: ConversationModel
-    let accounts: [Account]
+    let accounts: [HubAccount]
     @State private var photos: [PhotosPickerItem] = []
     @State private var choosingFiles = false
     @State private var choosingPhotos = false

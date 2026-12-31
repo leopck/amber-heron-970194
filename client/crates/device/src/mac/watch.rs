@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopDefaultMode};
 use objc2_core_graphics::{
-    CGEvent, CGEventField, CGEventMask, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
+    CGEvent, CGEventField, CGEventMask, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
+    CGEventTapProxy, CGEventType,
 };
 
 use super::input::INJECTED_MARK;
@@ -57,8 +58,14 @@ impl EventTapWatch {
             .name("agenthub-person-watch".into())
             .spawn(move || run_tap(report, &thread_stop, &started))
             .map_err(|e| DeviceError::os("spawn", e))?;
-        let run_loop = result.recv().map_err(|e| DeviceError::os("CGEventTapCreate", e))??;
-        Ok(Self { stop, run_loop, thread: Some(thread) })
+        let run_loop = result
+            .recv()
+            .map_err(|e| DeviceError::os("CGEventTapCreate", e))??;
+        Ok(Self {
+            stop,
+            run_loop,
+            thread: Some(thread),
+        })
     }
 }
 
@@ -79,7 +86,11 @@ struct TapContext {
     tap: Option<CFRetained<CFMachPort>>,
 }
 
-fn run_tap(report: Arc<dyn Fn(PersonInput) + Send + Sync>, stop: &AtomicBool, started: &mpsc::Sender<Result<SendRunLoop>>) {
+fn run_tap(
+    report: Arc<dyn Fn(PersonInput) + Send + Sync>,
+    stop: &AtomicBool,
+    started: &mpsc::Sender<Result<SendRunLoop>>,
+) {
     let mut context = TapContext { report, tap: None };
     let context_ptr = &raw mut context;
     let mask: CGEventMask = WATCHED.iter().fold(0, |mask, kind| mask | (1 << kind.0));
@@ -97,15 +108,27 @@ fn run_tap(report: Arc<dyn Fn(PersonInput) + Send + Sync>, stop: &AtomicBool, st
     };
     let Some(tap) = tap else {
         // Only fails without the Accessibility permission, which callers check first.
-        started.send(Err(DeviceError::os("CGEventTapCreate", "macOS refused the event tap"))).ok();
+        started
+            .send(Err(DeviceError::os(
+                "CGEventTapCreate",
+                "macOS refused the event tap",
+            )))
+            .ok();
         return;
     };
     let Some(source) = CFMachPort::new_run_loop_source(None, Some(&tap), 0) else {
-        started.send(Err(DeviceError::os("CFMachPortCreateRunLoopSource", "no run loop source"))).ok();
+        started
+            .send(Err(DeviceError::os(
+                "CFMachPortCreateRunLoopSource",
+                "no run loop source",
+            )))
+            .ok();
         return;
     };
     let Some(run_loop) = CFRunLoop::current() else {
-        started.send(Err(DeviceError::os("CFRunLoopGetCurrent", "no run loop"))).ok();
+        started
+            .send(Err(DeviceError::os("CFRunLoopGetCurrent", "no run loop")))
+            .ok();
         return;
     };
     // SAFETY: kCFRunLoopDefaultMode is a constant CFString provided by CoreFoundation.
@@ -125,7 +148,12 @@ fn run_tap(report: Arc<dyn Fn(PersonInput) + Send + Sync>, stop: &AtomicBool, st
     CFMachPort::invalidate(&tap);
 }
 
-unsafe extern "C-unwind" fn on_event(_proxy: CGEventTapProxy, kind: CGEventType, event: NonNull<CGEvent>, user_info: *mut c_void) -> *mut CGEvent {
+unsafe extern "C-unwind" fn on_event(
+    _proxy: CGEventTapProxy,
+    kind: CGEventType,
+    event: NonNull<CGEvent>,
+    user_info: *mut c_void,
+) -> *mut CGEvent {
     // SAFETY: `user_info` is the `TapContext` that `run_tap` keeps alive while the tap exists, and `event` is valid
     // for the duration of this callback.
     let (context, event_ref) = unsafe { (&*user_info.cast::<TapContext>(), event.as_ref()) };
@@ -134,7 +162,8 @@ unsafe extern "C-unwind" fn on_event(_proxy: CGEventTapProxy, kind: CGEventType,
             CGEvent::tap_enable(tap, true);
         }
     } else {
-        let user_data = CGEvent::integer_value_field(Some(event_ref), CGEventField::EventSourceUserData);
+        let user_data =
+            CGEvent::integer_value_field(Some(event_ref), CGEventField::EventSourceUserData);
         let key = CGEvent::integer_value_field(Some(event_ref), CGEventField::KeyboardEventKeycode);
         if let Some(input) = person_input(kind, key, user_data) {
             (context.report)(input);
@@ -149,13 +178,19 @@ fn person_input(kind: CGEventType, key: i64, user_data: i64) -> Option<PersonInp
         return None;
     }
     Some(match kind {
-        CGEventType::KeyDown => PersonInput::KeyDown(if key == ESCAPE_KEY { KeyKind::Escape } else { KeyKind::Other }),
-        CGEventType::MouseMoved | CGEventType::LeftMouseDragged | CGEventType::RightMouseDragged | CGEventType::OtherMouseDragged => {
-            PersonInput::MouseMoved
-        }
-        CGEventType::LeftMouseDown | CGEventType::RightMouseDown | CGEventType::OtherMouseDown | CGEventType::ScrollWheel => {
-            PersonInput::MouseUsed
-        }
+        CGEventType::KeyDown => PersonInput::KeyDown(if key == ESCAPE_KEY {
+            KeyKind::Escape
+        } else {
+            KeyKind::Other
+        }),
+        CGEventType::MouseMoved
+        | CGEventType::LeftMouseDragged
+        | CGEventType::RightMouseDragged
+        | CGEventType::OtherMouseDragged => PersonInput::MouseMoved,
+        CGEventType::LeftMouseDown
+        | CGEventType::RightMouseDown
+        | CGEventType::OtherMouseDown
+        | CGEventType::ScrollWheel => PersonInput::MouseUsed,
         _ => return None,
     })
 }
@@ -167,18 +202,40 @@ mod tests {
     #[test]
     fn injected_events_are_never_the_persons() {
         for kind in WATCHED {
-            assert_eq!(person_input(kind, ESCAPE_KEY, INJECTED_MARK), None, "{kind:?}");
+            assert_eq!(
+                person_input(kind, ESCAPE_KEY, INJECTED_MARK),
+                None,
+                "{kind:?}"
+            );
         }
     }
 
     #[test]
     fn the_persons_events_are_classified() {
-        assert_eq!(person_input(CGEventType::KeyDown, ESCAPE_KEY, 0), Some(PersonInput::KeyDown(KeyKind::Escape)));
-        assert_eq!(person_input(CGEventType::KeyDown, 0x00, 0), Some(PersonInput::KeyDown(KeyKind::Other)));
-        assert_eq!(person_input(CGEventType::MouseMoved, 0, 0), Some(PersonInput::MouseMoved));
-        assert_eq!(person_input(CGEventType::LeftMouseDragged, 0, 7), Some(PersonInput::MouseMoved));
-        assert_eq!(person_input(CGEventType::RightMouseDown, 0, 0), Some(PersonInput::MouseUsed));
-        assert_eq!(person_input(CGEventType::ScrollWheel, 0, 0), Some(PersonInput::MouseUsed));
+        assert_eq!(
+            person_input(CGEventType::KeyDown, ESCAPE_KEY, 0),
+            Some(PersonInput::KeyDown(KeyKind::Escape))
+        );
+        assert_eq!(
+            person_input(CGEventType::KeyDown, 0x00, 0),
+            Some(PersonInput::KeyDown(KeyKind::Other))
+        );
+        assert_eq!(
+            person_input(CGEventType::MouseMoved, 0, 0),
+            Some(PersonInput::MouseMoved)
+        );
+        assert_eq!(
+            person_input(CGEventType::LeftMouseDragged, 0, 7),
+            Some(PersonInput::MouseMoved)
+        );
+        assert_eq!(
+            person_input(CGEventType::RightMouseDown, 0, 0),
+            Some(PersonInput::MouseUsed)
+        );
+        assert_eq!(
+            person_input(CGEventType::ScrollWheel, 0, 0),
+            Some(PersonInput::MouseUsed)
+        );
         assert_eq!(person_input(CGEventType::KeyUp, 0, 0), None);
     }
 }

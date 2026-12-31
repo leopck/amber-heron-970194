@@ -9,9 +9,9 @@ final class NotificationsModel {
     private(set) var items: [HubNotification] = []
     private(set) var unread: UInt32 = 0
     private(set) var problem: String?
-    private weak var client: Client?
+    private weak var client: HubClient?
 
-    func attach(_ client: Client) {
+    func attach(_ client: HubClient) {
         self.client = client
         Task { await reload() }
     }
@@ -25,12 +25,12 @@ final class NotificationsModel {
     func reload() async {
         guard let client else { return }
         do {
-            let list = try await client.notifications(filter: .unread)
+            let list = try await client.notifications(all: false)
             items = list.items
             unread = list.unread
             problem = nil
         } catch {
-            problem = error.localizedDescription
+            problem = error.userMessage
         }
     }
 
@@ -41,7 +41,7 @@ final class NotificationsModel {
     }
 
     func markRead(_ notification: HubNotification) async {
-        await change(notification) { client in try await client.markNotificationRead(id: notification.id) }
+        await change(notification) { client in try await client.readNotification(id: notification.id) }
     }
 
     func dismiss(_ notification: HubNotification) async {
@@ -57,7 +57,7 @@ final class NotificationsModel {
         return true
     }
 
-    private func change(_ notification: HubNotification, _ request: (Client) async throws -> Void) async {
+    private func change(_ notification: HubNotification, _ request: (HubClient) async throws -> Void) async {
         guard let client else { return }
         do {
             try await request(client)
@@ -65,7 +65,7 @@ final class NotificationsModel {
             if !notification.read, unread > 0 { unread -= 1 }
             problem = nil
         } catch {
-            problem = error.localizedDescription
+            problem = error.userMessage
         }
     }
 }

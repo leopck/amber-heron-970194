@@ -5,8 +5,12 @@ use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 use std::time::{Duration, Instant};
 
-use objc2_application_services::{AXCopyMultipleAttributeOptions, AXError, AXUIElement, AXValue, AXValueType};
-use objc2_core_foundation::{CFArray, CFBoolean, CFNumber, CFRetained, CFString, CFType, CGPoint, CGSize, Type};
+use objc2_application_services::{
+    AXCopyMultipleAttributeOptions, AXError, AXUIElement, AXValue, AXValueType,
+};
+use objc2_core_foundation::{
+    CFArray, CFBoolean, CFNumber, CFRetained, CFString, CFType, CGPoint, CGSize, Type,
+};
 
 use crate::elements::{RawElement, Role};
 use crate::error::Result;
@@ -28,16 +32,31 @@ pub(super) fn foreground(display: &Display, limit: usize) -> Result<Foreground> 
         return Ok(Foreground::default());
     };
     let window = attribute(&app, &names.focused_window).and_then(as_element);
-    let mut walk = Walk { names: &names, display, limit, visited: 0, deadline: Instant::now() + TIME_LIMIT, found: Vec::new() };
+    let mut walk = Walk {
+        names: &names,
+        display,
+        limit,
+        visited: 0,
+        deadline: Instant::now() + TIME_LIMIT,
+        found: Vec::new(),
+    };
     let mut roots: Vec<CFRetained<AXUIElement>> = window.iter().cloned().collect();
-    let other_windows = attribute(&app, &names.windows).map(|w| elements_of(&w)).unwrap_or_default();
-    roots.extend(other_windows.into_iter().filter(|w| window.as_ref() != Some(w)));
+    let other_windows = attribute(&app, &names.windows)
+        .map(|w| elements_of(&w))
+        .unwrap_or_default();
+    roots.extend(
+        other_windows
+            .into_iter()
+            .filter(|w| window.as_ref() != Some(w)),
+    );
     for root in &roots {
         walk.run(root);
     }
     Ok(Foreground {
         app: attribute(&app, &names.title).and_then(|v| as_string(&v)),
-        title: window.and_then(|w| attribute(&w, &names.title)).and_then(|v| as_string(&v)),
+        title: window
+            .and_then(|w| attribute(&w, &names.title))
+            .and_then(|v| as_string(&v)),
         elements: walk.found,
     })
 }
@@ -58,7 +77,9 @@ pub(super) fn focus() -> Result<Focus> {
     let focused_button = attribute(&app, &names.focused_element)
         .and_then(as_element)
         .filter(|element| {
-            let role = attribute(element, &names.role).and_then(|v| as_string(&v)).unwrap_or_default();
+            let role = attribute(element, &names.role)
+                .and_then(|v| as_string(&v))
+                .unwrap_or_default();
             role_of(&role, "").is_some_and(Role::is_pressable)
         })
         .and_then(|element| label_of(&element, &names));
@@ -110,7 +131,14 @@ struct Names {
 
 impl Names {
     fn new() -> Self {
-        let list = |names: &[&'static str]| CFArray::from_retained_objects(&names.iter().map(|n| CFString::from_static_str(n)).collect::<Vec<_>>());
+        let list = |names: &[&'static str]| {
+            CFArray::from_retained_objects(
+                &names
+                    .iter()
+                    .map(|n| CFString::from_static_str(n))
+                    .collect::<Vec<_>>(),
+            )
+        };
         Self {
             focused_application: CFString::from_static_str("AXFocusedApplication"),
             focused_window: CFString::from_static_str("AXFocusedWindow"),
@@ -122,7 +150,13 @@ impl Names {
             description: CFString::from_static_str("AXDescription"),
             value: CFString::from_static_str("AXValue"),
             structure: list(&["AXRole", "AXSubrole", "AXPosition", "AXSize", "AXChildren"]),
-            details: list(&["AXTitle", "AXDescription", "AXEnabled", "AXFocused", "AXPlaceholderValue"]),
+            details: list(&[
+                "AXTitle",
+                "AXDescription",
+                "AXEnabled",
+                "AXFocused",
+                "AXPlaceholderValue",
+            ]),
         }
     }
 }
@@ -145,11 +179,15 @@ impl Walk<'_> {
                 return;
             }
             self.visited += 1;
-            let Some(structure) = attributes(&node, &self.names.structure) else { continue };
+            let Some(structure) = attributes(&node, &self.names.structure) else {
+                continue;
+            };
             let [ax_role, subrole, position, size, children] = structure;
             let ax_role = ax_role.and_then(|v| as_string(&v)).unwrap_or_default();
             let subrole = subrole.and_then(|v| as_string(&v)).unwrap_or_default();
-            let frame = position.zip(size).and_then(|(p, s)| Some(frame_of(as_point(&p)?, as_size(&s)?)));
+            let frame = position
+                .zip(size)
+                .and_then(|(p, s)| Some(frame_of(as_point(&p)?, as_size(&s)?)));
             let visible = match frame {
                 Some(frame) if frame.w > 0.0 && frame.h > 0.0 => match intersect(frame, clip) {
                     Some(visible) => Some(visible),
@@ -169,21 +207,38 @@ impl Walk<'_> {
                 _ => clip,
             };
             let children = children.map(|c| elements_of(&c)).unwrap_or_default();
-            stack.extend(children.into_iter().rev().map(|child| (child, child_clip, depth + 1)));
+            stack.extend(
+                children
+                    .into_iter()
+                    .rev()
+                    .map(|child| (child, child_clip, depth + 1)),
+            );
         }
     }
 
     fn is_done(&self) -> bool {
-        self.found.len() >= self.limit || self.visited >= MAX_VISITED || Instant::now() >= self.deadline
+        self.found.len() >= self.limit
+            || self.visited >= MAX_VISITED
+            || Instant::now() >= self.deadline
     }
 
     fn report(&mut self, node: &AXUIElement, role: Role, frame: OsRect) {
-        let Some([title, description, enabled, focused, placeholder]) = attributes(node, &self.names.details) else { return };
+        let Some([title, description, enabled, focused, placeholder]) =
+            attributes(node, &self.names.details)
+        else {
+            return;
+        };
         if enabled.and_then(|v| as_bool(&v)) == Some(false) {
             return;
         }
-        let text = |v: Option<CFRetained<CFType>>| v.and_then(|v| as_string(&v)).filter(|s| !s.trim().is_empty());
-        let label = text(title).or_else(|| text(description)).or_else(|| text(placeholder)).unwrap_or_default();
+        let text = |v: Option<CFRetained<CFType>>| {
+            v.and_then(|v| as_string(&v))
+                .filter(|s| !s.trim().is_empty())
+        };
+        let label = text(title)
+            .or_else(|| text(description))
+            .or_else(|| text(placeholder))
+            .unwrap_or_default();
         // A password field's value is never even read.
         let value = if role == Role::PasswordField || !has_value(role) {
             None
@@ -191,7 +246,13 @@ impl Walk<'_> {
             attribute(node, &self.names.value).and_then(|v| value_text(&v))
         };
         let focused = focused.and_then(|v| as_bool(&v)).unwrap_or(false);
-        self.found.push(RawElement { role, label, value, focused, frame });
+        self.found.push(RawElement {
+            role,
+            label,
+            value,
+            focused,
+            frame,
+        });
     }
 }
 
@@ -219,11 +280,23 @@ fn role_of(role: &str, subrole: &str) -> Option<Role> {
 
 /// Elements whose insides hold nothing else to press.
 fn is_leaf(role: Role) -> bool {
-    !matches!(role, Role::Link | Role::ListItem | Role::MenuItem | Role::Tab)
+    !matches!(
+        role,
+        Role::Link | Role::ListItem | Role::MenuItem | Role::Tab
+    )
 }
 
 fn has_value(role: Role) -> bool {
-    matches!(role, Role::TextField | Role::SearchField | Role::ComboBox | Role::CheckBox | Role::Switch | Role::RadioButton | Role::Slider)
+    matches!(
+        role,
+        Role::TextField
+            | Role::SearchField
+            | Role::ComboBox
+            | Role::CheckBox
+            | Role::Switch
+            | Role::RadioButton
+            | Role::Slider
+    )
 }
 
 /// Containers that cut off what lies outside them.
@@ -232,7 +305,12 @@ fn clips_children(role: &str) -> bool {
 }
 
 fn frame_of(position: CGPoint, size: CGSize) -> OsRect {
-    OsRect { x: position.x, y: position.y, w: size.width, h: size.height }
+    OsRect {
+        x: position.x,
+        y: position.y,
+        w: size.width,
+        h: size.height,
+    }
 }
 
 fn intersect(a: OsRect, b: OsRect) -> Option<OsRect> {
@@ -240,7 +318,12 @@ fn intersect(a: OsRect, b: OsRect) -> Option<OsRect> {
     let top = a.y.max(b.y);
     let right = (a.x + a.w).min(b.x + b.w);
     let bottom = (a.y + a.h).min(b.y + b.h);
-    (right > left && bottom > top).then_some(OsRect { x: left, y: top, w: right - left, h: bottom - top })
+    (right > left && bottom > top).then_some(OsRect {
+        x: left,
+        y: top,
+        w: right - left,
+        h: bottom - top,
+    })
 }
 
 fn attribute(element: &AXUIElement, name: &CFString) -> Option<CFRetained<CFType>> {
@@ -254,10 +337,19 @@ fn attribute(element: &AXUIElement, name: &CFString) -> Option<CFRetained<CFType
 }
 
 /// Several attributes in one message; a missing one is `None`.
-fn attributes<const N: usize>(element: &AXUIElement, names: &CFArray<CFString>) -> Option<[Option<CFRetained<CFType>>; N]> {
+fn attributes<const N: usize>(
+    element: &AXUIElement,
+    names: &CFArray<CFString>,
+) -> Option<[Option<CFRetained<CFType>>; N]> {
     let mut values: *const CFArray = ptr::null();
     // SAFETY: `names` is an array of CFStrings and `values` a valid out pointer; on success it holds a +1 reference.
-    let error = unsafe { element.copy_multiple_attribute_values(names.as_opaque(), AXCopyMultipleAttributeOptions::empty(), NonNull::from(&mut values)) };
+    let error = unsafe {
+        element.copy_multiple_attribute_values(
+            names.as_opaque(),
+            AXCopyMultipleAttributeOptions::empty(),
+            NonNull::from(&mut values),
+        )
+    };
     if error != AXError::Success {
         return None;
     }
@@ -272,13 +364,20 @@ fn items(array: &CFArray) -> Vec<CFRetained<CFType>> {
         .filter_map(|i| {
             // SAFETY: `i` is within the array, whose values are CF objects.
             let item = unsafe { array.value_at_index(i) };
-            NonNull::new(item.cast_mut().cast::<CFType>()).map(|item| unsafe { CFRetained::retain(item) })
+            NonNull::new(item.cast_mut().cast::<CFType>())
+                .map(|item| unsafe { CFRetained::retain(item) })
         })
         .collect()
 }
 
 fn elements_of(value: &CFType) -> Vec<CFRetained<AXUIElement>> {
-    value.downcast_ref::<CFArray>().map(items).unwrap_or_default().into_iter().filter_map(|item| item.downcast::<AXUIElement>().ok()).collect()
+    value
+        .downcast_ref::<CFArray>()
+        .map(items)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|item| item.downcast::<AXUIElement>().ok())
+        .collect()
 }
 
 fn as_element(value: CFRetained<CFType>) -> Option<CFRetained<AXUIElement>> {
@@ -296,9 +395,17 @@ fn as_bool(value: &CFType) -> Option<bool> {
 /// The value as a person would read it: text as it is, numbers without a needless ".0".
 fn value_text(value: &CFType) -> Option<String> {
     if let Some(number) = value.downcast_ref::<CFNumber>() {
-        return number.as_f64().map(|n| if n.fract() == 0.0 { format!("{}", n as i64) } else { format!("{n}") });
+        return number.as_f64().map(|n| {
+            if n.fract() == 0.0 {
+                format!("{}", n as i64)
+            } else {
+                format!("{n}")
+            }
+        });
     }
-    as_bool(value).map(|b| b.to_string()).or_else(|| as_string(value))
+    as_bool(value)
+        .map(|b| b.to_string())
+        .or_else(|| as_string(value))
 }
 
 fn as_point(value: &CFType) -> Option<CGPoint> {
@@ -306,7 +413,14 @@ fn as_point(value: &CFType) -> Option<CGPoint> {
 }
 
 fn as_size(value: &CFType) -> Option<CGSize> {
-    ax_value(value, AXValueType::CGSize, CGSize { width: 0.0, height: 0.0 })
+    ax_value(
+        value,
+        AXValueType::CGSize,
+        CGSize {
+            width: 0.0,
+            height: 0.0,
+        },
+    )
 }
 
 fn ax_value<T>(value: &CFType, kind: AXValueType, mut out: T) -> Option<T> {
@@ -322,9 +436,15 @@ mod tests {
 
     #[test]
     fn secure_fields_are_password_fields_whatever_their_role() {
-        assert_eq!(role_of("AXTextField", "AXSecureTextField"), Some(Role::PasswordField));
+        assert_eq!(
+            role_of("AXTextField", "AXSecureTextField"),
+            Some(Role::PasswordField)
+        );
         assert_eq!(role_of("AXSecureTextField", ""), Some(Role::PasswordField));
-        assert_eq!(role_of("AXTextField", "AXSearchField"), Some(Role::SearchField));
+        assert_eq!(
+            role_of("AXTextField", "AXSearchField"),
+            Some(Role::SearchField)
+        );
         assert_eq!(role_of("AXTextField", ""), Some(Role::TextField));
     }
 
@@ -345,9 +465,38 @@ mod tests {
 
     #[test]
     fn a_frame_is_cut_to_what_its_scroll_area_shows() {
-        let area = OsRect { x: 0.0, y: 100.0, w: 300.0, h: 200.0 };
-        let half_shown = OsRect { x: 10.0, y: 280.0, w: 50.0, h: 40.0 };
-        assert_eq!(intersect(half_shown, area), Some(OsRect { x: 10.0, y: 280.0, w: 50.0, h: 20.0 }));
-        assert_eq!(intersect(OsRect { x: 10.0, y: 400.0, w: 50.0, h: 40.0 }, area), None);
+        let area = OsRect {
+            x: 0.0,
+            y: 100.0,
+            w: 300.0,
+            h: 200.0,
+        };
+        let half_shown = OsRect {
+            x: 10.0,
+            y: 280.0,
+            w: 50.0,
+            h: 40.0,
+        };
+        assert_eq!(
+            intersect(half_shown, area),
+            Some(OsRect {
+                x: 10.0,
+                y: 280.0,
+                w: 50.0,
+                h: 20.0
+            })
+        );
+        assert_eq!(
+            intersect(
+                OsRect {
+                    x: 10.0,
+                    y: 400.0,
+                    w: 50.0,
+                    h: 40.0
+                },
+                area
+            ),
+            None
+        );
     }
 }

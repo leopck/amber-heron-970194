@@ -6,7 +6,7 @@ struct DevicesView: View {
     let model: DevicesModel
     @State private var viewing = false
     @State private var agents = false
-    @State private var assisting: Device?
+    @State private var assisting: HubDevice?
 
     var body: some View {
         List {
@@ -37,8 +37,8 @@ struct DevicesView: View {
             viewing = model.allowViewing
             agents = model.allowAgents
         }
-        .onChange(of: viewing) { Task { await model.setAllow(viewing: viewing, agents: agents) } }
-        .onChange(of: agents) { Task { await model.setAllow(viewing: viewing, agents: agents) } }
+        .onChange(of: viewing) { model.setAllow(viewing: viewing, agents: agents) }
+        .onChange(of: agents) { model.setAllow(viewing: viewing, agents: agents) }
         .fullScreenCover(item: Binding(get: { model.remote.map(RemoteItem.init) }, set: { if $0 == nil { model.closeRemote() } })) { item in
             RemoteSessionView(session: item.session, assistant: model.assistant(for: item.session.device), accounts: hub.meta?.accounts ?? [])
         }
@@ -50,8 +50,8 @@ struct DevicesView: View {
         }
     }
 
-    private func open(_ device: Device) {
-        model.open(device, control: device.caps.contains(.input) && device.allowControl)
+    private func open(_ device: HubDevice) {
+        model.open(device, control: device.input && device.allowControl)
     }
 }
 
@@ -60,10 +60,10 @@ private struct RemoteItem: Identifiable {
     var id: ObjectIdentifier { ObjectIdentifier(session) }
 }
 
-extension Device: Identifiable {}
+extension HubDevice: Identifiable {}
 
 private struct DeviceRow: View {
-    let device: Device
+    let device: HubDevice
     let open: () -> Void
     let assist: () -> Void
 
@@ -86,21 +86,21 @@ private struct DeviceRow: View {
         }
     }
 
-    private var canOpen: Bool { device.online && device.caps.contains(.screen) && device.allowControl }
+    private var canOpen: Bool { device.online && device.screen && device.allowControl }
 
     private var status: String {
         guard device.online else { return String(localized: "Offline") }
         guard device.allowControl else { return String(localized: "Online · viewing not allowed on the device") }
-        return device.caps.contains(.input) ? String(localized: "Online · can be controlled") : String(localized: "Online · view only")
+        return device.input ? String(localized: "Online · can be controlled") : String(localized: "Online · view only")
     }
 
     private var icon: String {
         switch device.platform {
-        case .mac: "laptopcomputer"
-        case .windows: "pc"
-        case .ios: "iphone"
-        case .android: "candybarphone"
-        case .other: "display"
+        case "mac": "laptopcomputer"
+        case "windows": "pc"
+        case "ios": "iphone"
+        case "android": "candybarphone"
+        default: "display"
         }
     }
 }

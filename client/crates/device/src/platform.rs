@@ -23,7 +23,11 @@ pub(crate) trait Platform: Send + Sync + 'static {
     fn display(&self) -> Result<Display>;
 
     /// Starts capturing `display`; every frame with changes goes to `frames` until the returned stream is dropped.
-    fn start_capture(&self, display: &Display, frames: Arc<dyn FrameReceiver>) -> Result<Box<dyn CaptureStream>>;
+    fn start_capture(
+        &self,
+        display: &Display,
+        frames: Arc<dyn FrameReceiver>,
+    ) -> Result<Box<dyn CaptureStream>>;
 
     /// Injects `events`, marked so that [`Platform::watch_person`] does not report them.
     fn inject(&self, events: &[OsInput]) -> Result<()>;
@@ -39,7 +43,10 @@ pub(crate) trait Platform: Send + Sync + 'static {
 
     /// Reports the person's own mouse and keyboard input until the returned watch is dropped. Input that
     /// [`Platform::inject`] made is not reported.
-    fn watch_person(&self, report: Arc<dyn Fn(PersonInput) + Send + Sync>) -> Result<Box<dyn PersonWatch>>;
+    fn watch_person(
+        &self,
+        report: Arc<dyn Fn(PersonInput) + Send + Sync>,
+    ) -> Result<Box<dyn PersonWatch>>;
 }
 
 /// A frame from the capture, kept alive (and its pixels readable) for as long as it is held.
@@ -62,10 +69,22 @@ pub(crate) trait PersonWatch: Send {}
 pub(crate) enum OsInput {
     Move(OsPoint),
     /// `clicks` is 2 for the second press of a double click.
-    Button { at: OsPoint, button: MouseButton, down: bool, clicks: u8 },
+    Button {
+        at: OsPoint,
+        button: MouseButton,
+        down: bool,
+        clicks: u8,
+    },
     /// Pixels of the shared display; positive `dy` scrolls the content down (towards its end).
-    Wheel { at: OsPoint, dx: i32, dy: i32 },
-    Key { key: KeyCode, down: bool },
+    Wheel {
+        at: OsPoint,
+        dx: i32,
+        dy: i32,
+    },
+    Key {
+        key: KeyCode,
+        down: bool,
+    },
     /// Characters only: line breaks and tabs arrive as `Key`.
     Text(String),
 }
@@ -163,7 +182,11 @@ impl OpenTarget {
             && !target.starts_with(['-', '.'])
             && !target.contains(['/', '\\', ':'])
             && !target.chars().any(char::is_control);
-        if plain_name { Ok(OpenTarget::App(target.to_owned())) } else { Err(refuse()) }
+        if plain_name {
+            Ok(OpenTarget::App(target.to_owned()))
+        } else {
+            Err(refuse())
+        }
     }
 }
 
@@ -173,10 +196,22 @@ mod tests {
 
     #[test]
     fn web_addresses_and_app_names_are_accepted() {
-        assert_eq!(OpenTarget::parse("https://example.com/a?b=1").unwrap(), OpenTarget::Web(Url::parse("https://example.com/a?b=1").unwrap()));
-        assert!(matches!(OpenTarget::parse("http://localhost:3000").unwrap(), OpenTarget::Web(_)));
-        assert_eq!(OpenTarget::parse(" Visual Studio Code ").unwrap(), OpenTarget::App("Visual Studio Code".into()));
-        assert_eq!(OpenTarget::parse("微信").unwrap(), OpenTarget::App("微信".into()));
+        assert_eq!(
+            OpenTarget::parse("https://example.com/a?b=1").unwrap(),
+            OpenTarget::Web(Url::parse("https://example.com/a?b=1").unwrap())
+        );
+        assert!(matches!(
+            OpenTarget::parse("http://localhost:3000").unwrap(),
+            OpenTarget::Web(_)
+        ));
+        assert_eq!(
+            OpenTarget::parse(" Visual Studio Code ").unwrap(),
+            OpenTarget::App("Visual Studio Code".into())
+        );
+        assert_eq!(
+            OpenTarget::parse("微信").unwrap(),
+            OpenTarget::App("微信".into())
+        );
     }
 
     #[test]
@@ -193,7 +228,13 @@ mod tests {
             "https://",
             "Notes\n--args",
         ] {
-            assert!(matches!(OpenTarget::parse(target), Err(DeviceError::BadOpenTarget(_))), "{target:?}");
+            assert!(
+                matches!(
+                    OpenTarget::parse(target),
+                    Err(DeviceError::BadOpenTarget(_))
+                ),
+                "{target:?}"
+            );
         }
     }
 }

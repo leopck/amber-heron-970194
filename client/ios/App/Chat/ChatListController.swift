@@ -155,14 +155,14 @@ final class ChatListController: UIViewController, UICollectionViewDelegate, UITe
             }
         }
         let detail = UICollectionView.CellRegistration<DetailCell, ChatRowID> { [unowned self] cell, _, id in
-            if case .detail(let part, _, let expanded)? = model.content(of: id) {
+            if case .detail(let part, let expanded)? = model.content(of: id) {
                 cell.show(part, expanded: expanded) { [weak self] full in self?.showFullText(full) }
             }
         }
         let note = UICollectionView.CellRegistration<NoteCell, ChatRowID> { [unowned self] cell, _, id in
             switch model.content(of: id) {
             case .footer(let text)?: cell.show(text, color: .systemRed)
-            case .files(_, let paths)?: cell.show(paths.map { "📄 \($0)" }.joined(separator: "\n"), color: .secondaryLabel)
+            case .files(let paths)?: cell.show(paths.map { "📄 \($0)" }.joined(separator: "\n"), color: .secondaryLabel)
             default: break
             }
         }

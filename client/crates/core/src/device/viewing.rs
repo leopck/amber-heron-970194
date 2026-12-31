@@ -47,6 +47,12 @@ struct Changes {
     rects: Vec<Rect>,
 }
 
+impl std::fmt::Debug for RemoteScreen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RemoteScreen(session {} of {})", self.inner.session, self.inner.device)
+    }
+}
+
 impl RemoteScreen {
     pub fn session(&self) -> u32 {
         self.inner.session

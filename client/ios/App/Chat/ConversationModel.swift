@@ -24,11 +24,10 @@ final class ConversationModel {
     var accountID: String?
     private(set) var sending = false
 
-    private let client: Client
-    private var blockIndex: [UInt64: BlockItem] = [:]
-    private var rowsScheduled = false
+    private let client: HubClient
+    @ObservationIgnored private var rowsScheduled = false
 
-    init(conversationID: String, projectID: String, client: Client) {
+    init(conversationID: String, projectID: String, client: HubClient) {
         self.conversationID = conversationID
         self.projectID = projectID
         self.client = client
@@ -44,12 +43,12 @@ final class ConversationModel {
 
     // MARK: Loading
 
-    /// Shows what the local store has at once; the server's newest turns follow as a `Conversation` event.
+    /// Shows what the local store has at once; the server's newest turns follow as a `conversation` event.
     func open() async {
         do {
             replace(with: try await client.openConversation(id: conversationID))
         } catch {
-            problem = error.localizedDescription
+            report(error)
         }
     }
 
@@ -61,27 +60,31 @@ final class ConversationModel {
             let page = try await client.earlierTurns(conversation: conversationID, before: first)
             let known = Set(turnOrder)
             let older = page.turns.filter { !known.contains($0.id) }
-            for turn in older { store(TurnState(turn)) }
+            for turn in older { turns[turn.id] = state(of: turn, previous: nil, change: .replaced) }
             turnOrder.insert(contentsOf: older.map(\.id), at: 0)
             hasEarlier = page.hasMore
             scheduleRows()
         } catch {
-            problem = error.localizedDescription
+            report(error)
         }
     }
 
     // MARK: Live updates
 
-    func apply(_ change: ConversationChange) {
-        switch change {
-        case .newest(let page):
-            replace(with: page, keeping: loadedOlderTurns(than: page))
-        }
+    /// The server's newest turns, replacing what the local store had.
+    func applyNewest(_ page: HubTurnPage) {
+        replace(with: page, keeping: loadedOlderTurns(than: page))
+    }
+
+    func apply(_ turn: HubTurn, change: HubTurnChange) {
+        if turns[turn.id] == nil { turnOrder.append(turn.id) }
+        turns[turn.id] = state(of: turn, previous: turns[turn.id], change: change)
+        scheduleRows()
     }
 
     /// Earlier pages the person already scrolled to stay when the newest page joins up with them. When more than a
     /// page of turns arrived meanwhile there is a gap, and the older turns are dropped to be loaded again on scrolling.
-    private func loadedOlderTurns(than page: TurnPage) -> [String] {
+    private func loadedOlderTurns(than page: HubTurnPage) -> [String] {
         let newestIDs = Set(page.turns.map(\.id))
         guard let first = page.turns.first, turnOrder.contains(where: newestIDs.contains) || !page.hasMore else { return [] }
         return turnOrder.filter { id in
@@ -89,39 +92,31 @@ final class ConversationModel {
         }
     }
 
-    func apply(_ turn: Turn, change: TurnChange) {
-        if turns[turn.id] == nil { turnOrder.append(turn.id) }
-        store(TurnState(turn))
-        scheduleRows()
-    }
-
-    private func replace(with page: TurnPage, keeping olderIDs: [String] = []) {
-        let kept = olderIDs.compactMap { turns[$0] }
-        turns = [:]
-        blockIndex = [:]
-        for turn in kept { store(turn) }
-        for turn in page.turns { store(TurnState(turn)) }
+    private func replace(with page: HubTurnPage, keeping olderIDs: [String] = []) {
+        var fresh: [String: TurnState] = [:]
+        for id in olderIDs { fresh[id] = turns[id] }
+        for turn in page.turns { fresh[turn.id] = state(of: turn, previous: turns[turn.id], change: .replaced) }
+        turns = fresh
         turnOrder = olderIDs + page.turns.map(\.id)
         hasEarlier = olderIDs.isEmpty ? page.hasMore : hasEarlier
         problem = nil
         scheduleRows()
     }
 
-    private func store(_ turn: TurnState) {
-        if let old = turns[turn.id] { forgetBlocks(of: old) }
-        turns[turn.id] = turn
-        for response in turn.responses {
-            for case .text(_, let blocks) in response.parts {
-                for block in blocks { blockIndex[block.id] = block }
+    /// Rows of Markdown parts are fetched from the core only from the first one that changed.
+    private func state(of turn: HubTurn, previous: TurnState?, change: HubTurnChange) -> TurnState {
+        let unchangedRows: (String, String) -> UInt32
+        switch change {
+        case .parts(let parts):
+            unchangedRows = { response, part in
+                parts.first { $0.response == response && $0.part == part }?.firstChangedBlock ?? .max
             }
+        case .replaced, .finished:
+            unchangedRows = { _, _ in 0 }
         }
-    }
-
-    private func forgetBlocks(of turn: TurnState) {
-        for response in turn.responses {
-            for case .text(_, let blocks) in response.parts {
-                for block in blocks { blockIndex[block.id] = nil }
-            }
+        let client = client
+        return TurnState(turn, previous: previous, keep: unchangedRows) { response, part, from in
+            client.blocks(turn: turn.id, response: response, part: part, from: from)
         }
     }
 
@@ -144,34 +139,40 @@ final class ConversationModel {
         case .prompt(let turnID):
             return turns[turnID].map { .prompt(text: $0.prompt, attachments: $0.attachments) }
         case .header(let turnID, let responseID):
-            return response(turnID, responseID).map { .header(label: $0.label, model: $0.model, status: $0.status) }
-        case .block(let turnID, _, _, let blockID):
-            guard let block = blockIndex[blockID], let turn = turns[turnID] else { return nil }
-            let interactive = block.isQuestion && ChatTimeline.isQuestionInteractive(turnFinished: turn.isFinished, isLatest: turnID == turnOrder.last)
+            return turns[turnID]?.response(responseID).map { .header(label: $0.label, model: $0.model, status: $0.status) }
+        case .block(let turnID, let responseID, let partID, let index):
+            guard let turn = turns[turnID], let blocks = turn.response(responseID)?.part(partID)?.blocks,
+                  index < blocks.count else { return nil }
+            let block = blocks[Int(index)]
+            let interactive = block.isQuestion
+                && ChatTimeline.isQuestionInteractive(turnFinished: turn.isFinished, isLatest: turnID == turnOrder.last)
             return .block(block, interactive: interactive)
         case .detail(let turnID, let responseID, let partID):
-            guard let part = response(turnID, responseID)?.parts.first(where: { $0.id == partID }) else { return nil }
-            return .detail(part, turn: turnID, expanded: expanded.contains(row))
+            guard let part = turns[turnID]?.response(responseID)?.part(partID) else { return nil }
+            return .detail(part, expanded: expanded.contains(row))
         case .footer(let turnID, let responseID):
-            return response(turnID, responseID)?.footer.map(RowContent.footer)
+            return turns[turnID]?.response(responseID)?.footer.map(RowContent.footer)
         case .files(let turnID):
-            return turns[turnID].map { .files(turn: turnID, paths: $0.files) }
+            return turns[turnID].map { .files(paths: $0.files) }
         }
     }
 
-    private func response(_ turnID: String, _ responseID: String) -> ResponseState? {
-        turns[turnID]?.responses.first { $0.id == responseID }
+    /// The whole text of an answer, for copying.
+    func text(of row: ChatRowID) -> String? {
+        guard case .block(let turn, let response, let part, _) = row else { return nil }
+        return client.partText(turn: turn, response: response, part: part)
     }
 
     /// Unfolds a tool call or thinking. A tool output the server cut to a preview is fetched in full first.
     func toggle(_ row: ChatRowID) async {
         if expanded.remove(row) == nil {
-            if case .detail(let turnID, _, let partID) = row, case .detail(.tool(let tool), _, _)? = content(of: row), tool.truncated {
+            if case .detail(let turnID, let responseID, let partID) = row,
+               case .tool(_, let tool)? = turns[turnID]?.response(responseID)?.part(partID), tool.truncated {
                 do {
                     let full = try await client.fullPart(turn: turnID, part: partID)
-                    replacePart(PartState(full), in: row)
+                    replacePart(PartState(full, blocks: []), turn: turnID, response: responseID)
                 } catch {
-                    problem = error.localizedDescription
+                    report(error)
                 }
             }
             expanded.insert(row)
@@ -179,13 +180,10 @@ final class ConversationModel {
         scheduleRows()
     }
 
-    private func replacePart(_ part: PartState, in row: ChatRowID) {
-        guard case .detail(let turnID, let responseID, let partID) = row, let turn = turns[turnID] else { return }
-        let responses = turn.responses.map { response in
-            guard response.id == responseID else { return response }
-            return response.replacingPart(partID, with: part)
-        }
-        turns[turnID] = turn.replacingResponses(responses)
+    private func replacePart(_ part: PartState, turn turnID: String, response responseID: String) {
+        guard var turn = turns[turnID], let index = turn.responses.firstIndex(where: { $0.id == responseID }) else { return }
+        turn.responses[index].parts = turn.responses[index].parts.map { $0.id == part.id ? part : $0 }
+        turns[turnID] = turn
     }
 
     // MARK: Sending
@@ -203,7 +201,7 @@ final class ConversationModel {
             tray.clearSent()
             apply(turn, change: .replaced)
         } catch {
-            problem = error.localizedDescription
+            report(error)
         }
     }
 
@@ -215,14 +213,14 @@ final class ConversationModel {
 
     func stop() async {
         guard let running = turnOrder.last, isRunning else { return }
-        do { try await client.cancel(turn: running) } catch { problem = error.localizedDescription }
+        do { try await client.cancel(turn: running) } catch { report(error) }
     }
 
     func attach(file: URL) async {
         let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
         let id: UUID
         do { id = try tray.add(name: file.lastPathComponent, sizeBytes: size) } catch {
-            problem = error.localizedDescription
+            report(error)
             return
         }
         let progress = UploadProgressRelay { [weak self] sent in
@@ -233,7 +231,7 @@ final class ConversationModel {
                 conversation: conversationID, path: file.path(percentEncoded: false), progress: progress)
             tray.uploaded(id, attachmentID: attachment.id)
         } catch {
-            tray.failed(id, message: error.localizedDescription)
+            tray.failed(id, message: error.userMessage)
         }
     }
 
@@ -246,35 +244,19 @@ final class ConversationModel {
     }
 
     func report(_ error: Error) {
-        problem = error.localizedDescription
-    }
-}
-
-private extension ResponseState {
-    func replacingPart(_ partID: String, with part: PartState) -> ResponseState {
-        var copy = self
-        copy.parts = parts.map { $0.id == partID ? part : $0 }
-        return copy
-    }
-}
-
-private extension TurnState {
-    func replacingResponses(_ responses: [ResponseState]) -> TurnState {
-        var copy = self
-        copy.responses = responses
-        return copy
+        problem = error.userMessage
     }
 }
 
 /// Upload progress from the core's thread.
-private final class UploadProgressRelay: UploadProgress {
+private final class UploadProgressRelay: HubProgress {
     private let report: @Sendable (UInt64) -> Void
 
     init(report: @escaping @Sendable (UInt64) -> Void) {
         self.report = report
     }
 
-    func sent(bytes: UInt64) {
-        report(bytes)
+    func onProgress(sentBytes: UInt64) {
+        report(sentBytes)
     }
 }

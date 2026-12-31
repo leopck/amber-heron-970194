@@ -14,7 +14,7 @@ final class PushRegistrar: NSObject, UNUserNotificationCenterDelegate {
 
     let pushEnabled = Bundle.main.object(forInfoDictionaryKey: "AgentHubPush") as? String == "YES"
     private let sandbox = Bundle.main.object(forInfoDictionaryKey: "AgentHubPushSandbox") as? String == "YES"
-    private weak var client: Client?
+    private weak var client: HubClient?
     private var token: String?
     private var settings: SharedSettings?
     /// Opens what a tapped notification points at.
@@ -29,7 +29,7 @@ final class PushRegistrar: NSObject, UNUserNotificationCenterDelegate {
         center.setNotificationCategories([ApprovalRelay.category])
     }
 
-    func attach(_ client: Client) {
+    func attach(_ client: HubClient) {
         self.client = client
         Task {
             do {
@@ -50,13 +50,7 @@ final class PushRegistrar: NSObject, UNUserNotificationCenterDelegate {
 
     private func sendToken(_ token: String) {
         guard let client else { return }
-        Task {
-            do {
-                try await client.setPush(push: .set(.apns(token: token, sandbox: sandbox)))
-            } catch {
-                Log.app.error("Push token not sent: \(error.localizedDescription, privacy: .public)")
-            }
-        }
+        client.setPush(push: .apns(token: token, sandbox: sandbox))
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
@@ -77,8 +71,8 @@ final class PushRegistrar: NSObject, UNUserNotificationCenterDelegate {
         await MainActor.run {
             if let id = payload.notificationID, let client {
                 Task {
-                    do { try await client.markNotificationRead(id: id) } catch {
-                        Log.app.error("Notification not marked read: \(error.localizedDescription, privacy: .public)")
+                    do { try await client.readNotification(id: id) } catch {
+                        Log.app.error("Notification not marked read: \(error.userMessage, privacy: .public)")
                     }
                 }
             }

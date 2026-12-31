@@ -29,6 +29,8 @@ struct SharedSettings: Sendable {
         static let server = "server"
         static let deviceID = "device.id"
         static let deviceName = "device.name"
+        static let allowViewing = "device.allowControl"
+        static let allowAgents = "device.allowAgents"
     }
 
     init(bundle: Bundle = .main) throws(SharedSettingsError) {
@@ -61,6 +63,25 @@ struct SharedSettings: Sendable {
     var deviceName: String? {
         get { defaults.string(forKey: Key.deviceName) }
         nonmutating set { defaults.set(newValue, forKey: Key.deviceName) }
+    }
+
+    /// Others may watch this iPhone's screen while it is shared: the server's "Allow control" (an iPhone takes no input).
+    var allowViewing: Bool {
+        get { defaults.bool(forKey: Key.allowViewing) }
+        nonmutating set { defaults.set(newValue, forKey: Key.allowViewing) }
+    }
+
+    /// Agents may look at the shared screen.
+    var allowAgents: Bool {
+        get { defaults.bool(forKey: Key.allowAgents) }
+        nonmutating set { defaults.set(newValue, forKey: Key.allowAgents) }
+    }
+
+    /// This iPhone as its `hello` describes it. iOS lets no app tap elsewhere, so it offers its screen only.
+    func deviceInfo(name fallbackName: String, push: HubPush) -> HubDeviceInfo {
+        HubDeviceInfo(
+            id: deviceID(), name: deviceName ?? fallbackName, platform: .ios, screen: true, input: false, elements: false,
+            allowControl: allowViewing, allowAgents: allowAgents, push: push)
     }
 
     /// Made once per installation; the server knows this iPhone by it. 32 characters of `A-Za-z0-9`, inside the

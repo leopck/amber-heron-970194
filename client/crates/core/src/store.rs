@@ -9,19 +9,34 @@ use serde_json::Value;
 use crate::error::Result;
 use crate::sync::lock;
 
+/// Bumped when the tables change; the store is only a copy, so an older one is dropped and filled again.
+const SCHEMA_VERSION: i64 = 2;
+const DROP_ALL: &str = "
+DROP TABLE IF EXISTS settings; DROP TABLE IF EXISTS projects; DROP TABLE IF EXISTS conversations;
+DROP TABLE IF EXISTS turns; DROP TABLE IF EXISTS histories;
+";
 const SCHEMA: &str = "
-PRAGMA journal_mode = WAL;
-PRAGMA synchronous = NORMAL;
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, updated_at INTEGER NOT NULL, json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS conversations (
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL, updated_at INTEGER NOT NULL, json TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS conversations_by_project ON conversations(project_id, updated_at DESC);
 CREATE TABLE IF NOT EXISTS turns (
-  id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, created_at INTEGER NOT NULL, json TEXT NOT NULL);
+  id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, created_at INTEGER NOT NULL, weight INTEGER NOT NULL,
+  status TEXT NOT NULL, json TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS turns_by_conversation ON turns(conversation_id, created_at, id);
+-- Conversations whose whole history is stored (up to the newest turns seen then).
+CREATE TABLE IF NOT EXISTS histories (conversation_id TEXT PRIMARY KEY);
 ";
 const USER_KEY: &str = "user";
+
+/// One turn in the index of a conversation.
+pub(crate) struct IndexRow {
+    pub(crate) id: String,
+    pub(crate) created_at: i64,
+    pub(crate) weight: u32,
+    pub(crate) status: String,
+}
 
 /// Rows read from the store: JSON of turns, oldest first, and whether older ones are stored.
 pub(crate) struct StoredTurns {
@@ -48,14 +63,21 @@ fn text<'a>(value: &'a Value, key: &str) -> &'a str {
 
 impl Store {
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        let connection = Connection::open(path)?;
-        connection.execute_batch(SCHEMA)?;
-        Ok(Self { connection: Arc::new(Mutex::new(connection)) })
+        Self::prepare(Connection::open(path)?)
     }
 
     #[cfg(test)]
     pub(crate) fn in_memory() -> Result<Self> {
-        let connection = Connection::open_in_memory()?;
+        Self::prepare(Connection::open_in_memory()?)
+    }
+
+    fn prepare(connection: Connection) -> Result<Self> {
+        connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version != SCHEMA_VERSION {
+            connection.execute_batch(DROP_ALL)?;
+            connection.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+        }
         connection.execute_batch(SCHEMA)?;
         Ok(Self { connection: Arc::new(Mutex::new(connection)) })
     }
@@ -69,7 +91,7 @@ impl Store {
             return Ok(());
         }
         let transaction = connection.transaction()?;
-        transaction.execute_batch("DELETE FROM projects; DELETE FROM conversations; DELETE FROM turns;")?;
+        transaction.execute_batch("DELETE FROM projects; DELETE FROM conversations; DELETE FROM turns; DELETE FROM histories;")?;
         transaction.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)", params![USER_KEY, user])?;
         transaction.commit()?;
         Ok(())
@@ -77,7 +99,7 @@ impl Store {
 
     pub(crate) fn clear(&self) -> Result<()> {
         lock(&self.connection).execute_batch(
-            "DELETE FROM projects; DELETE FROM conversations; DELETE FROM turns; DELETE FROM settings;",
+            "DELETE FROM projects; DELETE FROM conversations; DELETE FROM turns; DELETE FROM histories; DELETE FROM settings;",
         )?;
         Ok(())
     }
@@ -132,8 +154,15 @@ impl Store {
         let transaction = connection.transaction()?;
         for turn in turns {
             transaction.execute(
-                "INSERT OR REPLACE INTO turns (id, conversation_id, created_at, json) VALUES (?1, ?2, ?3, ?4)",
-                params![text(turn, "id"), text(turn, "conversation_id"), int(turn, "created_at"), turn.to_string()],
+                "INSERT OR REPLACE INTO turns (id, conversation_id, created_at, weight, status, json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    text(turn, "id"),
+                    text(turn, "conversation_id"),
+                    int(turn, "created_at"),
+                    weight(turn),
+                    text(turn, "status"),
+                    turn.to_string()
+                ],
             )?;
         }
         transaction.commit()?;
@@ -164,6 +193,56 @@ impl Store {
     }
 }
 
+impl Store {
+    /// Every stored turn of a conversation, oldest first, without its content.
+    pub(crate) fn index(&self, conversation: &str) -> Result<Vec<IndexRow>> {
+        let connection = lock(&self.connection);
+        let mut statement = connection.prepare_cached(
+            "SELECT id, created_at, weight, status FROM turns WHERE conversation_id = ?1 ORDER BY created_at, id",
+        )?;
+        let rows = statement.query_map([conversation], |r| {
+            Ok(IndexRow { id: r.get(0)?, created_at: r.get(1)?, weight: r.get(2)?, status: r.get(3)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// The stored turns among `ids`, by id.
+    pub(crate) fn turns_by_id(&self, ids: &[String]) -> Result<Vec<Value>> {
+        let connection = lock(&self.connection);
+        let mut statement = connection.prepare_cached("SELECT json FROM turns WHERE id = ?1")?;
+        let mut found = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(json) = statement.query_row([id], |r| r.get::<_, String>(0)).optional()? {
+                found.extend(parse_rows(vec![json]));
+            }
+        }
+        Ok(found)
+    }
+
+    pub(crate) fn has_turn(&self, id: &str) -> Result<bool> {
+        let connection = lock(&self.connection);
+        Ok(connection.query_row("SELECT 1 FROM turns WHERE id = ?1", [id], |_| Ok(())).optional()?.is_some())
+    }
+
+    pub(crate) fn is_history_complete(&self, conversation: &str) -> Result<bool> {
+        let connection = lock(&self.connection);
+        let found = connection.query_row("SELECT 1 FROM histories WHERE conversation_id = ?1", [conversation], |_| Ok(())).optional()?;
+        Ok(found.is_some())
+    }
+
+    pub(crate) fn mark_history_complete(&self, conversation: &str) -> Result<()> {
+        lock(&self.connection).execute("INSERT OR IGNORE INTO histories (conversation_id) VALUES (?1)", [conversation])?;
+        Ok(())
+    }
+}
+
+/// Bytes of the prompt and of every text, thinking and tool output: a hint for a row's height before it is laid out.
+fn weight(turn: &Value) -> i64 {
+    let parts = turn.get("responses").and_then(Value::as_array).into_iter().flatten().filter_map(|r| r.get("parts")?.as_array()).flatten();
+    let content: usize = parts.map(|p| ["text", "output"].iter().map(|k| p.get(*k).and_then(Value::as_str).map_or(0, str::len)).sum::<usize>()).sum();
+    (text(turn, "prompt").len() + content) as i64
+}
+
 fn save_conversation_row(connection: &Connection, conversation: &Value) -> Result<()> {
     connection.execute(
         "INSERT OR REPLACE INTO conversations (id, project_id, updated_at, json) VALUES (?1, ?2, ?3, ?4)",
@@ -190,6 +269,20 @@ mod tests {
         assert_eq!((ids, newest.has_older), (vec!["t4".to_string(), "t5".to_string()], true));
         let older = store.turns("c", Some("t2"), 5).unwrap();
         assert_eq!((older.turns.len(), older.has_older), (1, false));
+    }
+
+    #[test]
+    fn indexes_turns_with_their_weight() {
+        let store = Store::in_memory().unwrap();
+        let mut answered = turn("t2", 2);
+        answered["status"] = json!("done");
+        answered["responses"] = json!([{"parts": [{"type": "text", "text": "12345"}, {"type": "tool", "output": "abc"}]}]);
+        store.save_turns(&[turn("t1", 1), answered]).unwrap();
+        let index = store.index("c").unwrap();
+        let rows: Vec<_> = index.iter().map(|r| (r.id.as_str(), r.weight, r.status.as_str())).collect();
+        assert_eq!(rows, [("t1", 2, ""), ("t2", 2 + 5 + 3, "done")]);
+        let found = store.turns_by_id(&["t2".into(), "missing".into(), "t1".into()]).unwrap();
+        assert_eq!(found.iter().map(|t| t["id"].as_str().unwrap()).collect::<Vec<_>>(), ["t2", "t1"]);
     }
 
     #[test]

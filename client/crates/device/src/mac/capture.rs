@@ -16,13 +16,15 @@ use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRetained, CFType,
 use objc2_core_graphics::{CGMainDisplayID, CGRectMakeWithDictionaryRepresentation};
 use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeFlags};
 use objc2_core_video::{
-    CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType,
-    CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelFormatType_32BGRA,
+    CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
+    CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
+    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+    kCVPixelFormatType_32BGRA,
 };
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol, NSString};
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCDisplay, SCFrameStatus, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamFrameInfoDirtyRects,
-    SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
+    SCContentFilter, SCDisplay, SCFrameStatus, SCShareableContent, SCStream, SCStreamConfiguration,
+    SCStreamFrameInfoDirtyRects, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
 };
 
 use crate::error::{DeviceError, Result};
@@ -52,26 +54,49 @@ impl MacCapture {
         let sc_display = main_sc_display()?;
         // SAFETY: plain ScreenCaptureKit object construction with valid arguments.
         let (stream, output) = unsafe {
-            let filter = SCContentFilter::initWithDisplay_excludingWindows(SCContentFilter::alloc(), &sc_display.0, &NSArray::new());
+            let filter = SCContentFilter::initWithDisplay_excludingWindows(
+                SCContentFilter::alloc(),
+                &sc_display.0,
+                &NSArray::new(),
+            );
             let config = configuration(display);
-            let stream = SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &config, None);
+            let stream = SCStream::initWithFilter_configuration_delegate(
+                SCStream::alloc(),
+                &filter,
+                &config,
+                None,
+            );
             let output = FrameOutput::new(frames);
             let queue = DispatchQueue::new("agenthub.capture", None);
             stream
-                .addStreamOutput_type_sampleHandlerQueue_error(ProtocolObject::from_ref(&*output), SCStreamOutputType::Screen, Some(&queue))
-                .map_err(|e| DeviceError::os("SCStream.addStreamOutput", e.localizedDescription()))?;
+                .addStreamOutput_type_sampleHandlerQueue_error(
+                    ProtocolObject::from_ref(&*output),
+                    SCStreamOutputType::Screen,
+                    Some(&queue),
+                )
+                .map_err(|e| {
+                    DeviceError::os("SCStream.addStreamOutput", e.localizedDescription())
+                })?;
             (stream, output)
         };
         // SAFETY: the block lives until the completion handler was called or the wait gave up.
-        wait_for_completion("SCStream.startCapture", |done| unsafe { stream.startCaptureWithCompletionHandler(Some(done)) })?;
-        Ok(Self { stream, _output: output })
+        wait_for_completion("SCStream.startCapture", |done| unsafe {
+            stream.startCaptureWithCompletionHandler(Some(done))
+        })?;
+        Ok(Self {
+            stream,
+            _output: output,
+        })
     }
 }
 
 impl Drop for MacCapture {
     fn drop(&mut self) {
         // A stream that fails to stop has already stopped delivering; there is nothing more to undo.
-        wait_for_completion("SCStream.stopCapture", |done| unsafe { self.stream.stopCaptureWithCompletionHandler(Some(done)) }).ok();
+        wait_for_completion("SCStream.stopCapture", |done| unsafe {
+            self.stream.stopCaptureWithCompletionHandler(Some(done))
+        })
+        .ok();
     }
 }
 
@@ -83,7 +108,12 @@ unsafe fn configuration(display: &Display) -> Retained<SCStreamConfiguration> {
         config.setWidth(display.size.width as usize);
         config.setHeight(display.size.height as usize);
         config.setPixelFormat(kCVPixelFormatType_32BGRA);
-        config.setMinimumFrameInterval(CMTime { value: 1, timescale: FRAMES_PER_SECOND, flags: CMTimeFlags::Valid, epoch: 0 });
+        config.setMinimumFrameInterval(CMTime {
+            value: 1,
+            timescale: FRAMES_PER_SECOND,
+            flags: CMTimeFlags::Valid,
+            epoch: 0,
+        });
         config.setShowsCursor(true);
         config.setQueueDepth(QUEUE_DEPTH);
         config
@@ -99,25 +129,37 @@ unsafe impl<T> Send for Handed<T> {}
 fn main_sc_display() -> Result<Handed<Retained<SCDisplay>>> {
     let (send, receive) = mpsc::channel();
     let main = CGMainDisplayID();
-    let block = RcBlock::new(move |content: *mut SCShareableContent, error: *mut NSError| {
-        // SAFETY: ScreenCaptureKit passes either valid objects or null.
-        let found = match unsafe { (content.as_ref(), error.as_ref()) } {
-            (Some(content), _) => unsafe { content.displays() }
-                .iter()
-                .find(|display| unsafe { display.displayID() } == main)
-                .ok_or_else(|| DeviceError::os("SCShareableContent", "the main display is not shareable")),
-            (None, Some(error)) => Err(DeviceError::os("SCShareableContent", error.localizedDescription())),
-            (None, None) => Err(DeviceError::os("SCShareableContent", "no content")),
-        };
-        send.send(Handed(found)).ok();
-    });
+    let block = RcBlock::new(
+        move |content: *mut SCShareableContent, error: *mut NSError| {
+            // SAFETY: ScreenCaptureKit passes either valid objects or null.
+            let found = match unsafe { (content.as_ref(), error.as_ref()) } {
+                (Some(content), _) => unsafe { content.displays() }
+                    .iter()
+                    .find(|display| unsafe { display.displayID() } == main)
+                    .ok_or_else(|| {
+                        DeviceError::os("SCShareableContent", "the main display is not shareable")
+                    }),
+                (None, Some(error)) => Err(DeviceError::os(
+                    "SCShareableContent",
+                    error.localizedDescription(),
+                )),
+                (None, None) => Err(DeviceError::os("SCShareableContent", "no content")),
+            };
+            send.send(Handed(found)).ok();
+        },
+    );
     // SAFETY: the block is valid for the call; ScreenCaptureKit copies it.
     unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&block) };
-    let Handed(found) = receive.recv_timeout(COMPLETION_TIMEOUT).map_err(|e| DeviceError::os("SCShareableContent", e))?;
+    let Handed(found) = receive
+        .recv_timeout(COMPLETION_TIMEOUT)
+        .map_err(|e| DeviceError::os("SCShareableContent", e))?;
     found.map(Handed)
 }
 
-fn wait_for_completion(call: &'static str, start: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>)) -> Result<()> {
+fn wait_for_completion(
+    call: &'static str,
+    start: impl FnOnce(&block2::DynBlock<dyn Fn(*mut NSError)>),
+) -> Result<()> {
     let (send, receive) = mpsc::channel();
     let block = RcBlock::new(move |error: *mut NSError| {
         // SAFETY: the error is valid or null.
@@ -149,7 +191,12 @@ define_class!(
 
     unsafe impl SCStreamOutput for FrameOutput {
         #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
-        fn stream_did_output(&self, _stream: &SCStream, sample: &CMSampleBuffer, kind: SCStreamOutputType) {
+        fn stream_did_output(
+            &self,
+            _stream: &SCStream,
+            sample: &CMSampleBuffer,
+            kind: SCStreamOutputType,
+        ) {
             if kind == SCStreamOutputType::Screen {
                 self.on_sample(sample);
             }
@@ -159,20 +206,31 @@ define_class!(
 
 impl FrameOutput {
     fn new(frames: Arc<dyn FrameReceiver>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(OutputState { frames, had_first: AtomicBool::new(false) });
+        let this = Self::alloc().set_ivars(OutputState {
+            frames,
+            had_first: AtomicBool::new(false),
+        });
         // SAFETY: NSObject's init on a freshly allocated object.
         unsafe { msg_send![super(this), init] }
     }
 
     fn on_sample(&self, sample: &CMSampleBuffer) {
         // SAFETY: `sample` is a valid sample buffer for the duration of this callback.
-        let Some(info) = (unsafe { frame_info(sample) }) else { return };
+        let Some(info) = (unsafe { frame_info(sample) }) else {
+            return;
+        };
         if info.status != SCFrameStatus::Complete.0 as i64 {
             return;
         }
-        let Some(buffer) = (unsafe { sample.image_buffer() }) else { return };
+        let Some(buffer) = (unsafe { sample.image_buffer() }) else {
+            return;
+        };
         let state = self.ivars();
-        let dirty = if state.had_first.swap(true, Ordering::Relaxed) { info.dirty } else { None };
+        let dirty = if state.had_first.swap(true, Ordering::Relaxed) {
+            info.dirty
+        } else {
+            None
+        };
         if let Some(frame) = MacFrame::lock(buffer, dirty) {
             state.frames.receive(Arc::new(frame));
         }
@@ -194,18 +252,30 @@ unsafe fn frame_info(sample: &CMSampleBuffer) -> Option<FrameInfo> {
         if attachments.count() == 0 {
             return None;
         }
-        let info = attachments.value_at_index(0).cast::<CFDictionary>().as_ref()?;
-        let lookup = |key: &NSString| info.value((key as *const NSString).cast::<c_void>()).cast::<CFType>().as_ref();
-        let status = lookup(SCStreamFrameInfoStatus)?.downcast_ref::<CFNumber>()?.as_i64()?;
-        let dirty = lookup(SCStreamFrameInfoDirtyRects).and_then(|rects| rects.downcast_ref::<CFArray>()).map(|rects| {
-            (0..rects.count())
-                .filter_map(|i| {
-                    let dict = rects.value_at_index(i).cast::<CFDictionary>().as_ref()?;
-                    let mut rect = CGRect::default();
-                    CGRectMakeWithDictionaryRepresentation(Some(dict), &mut rect).then_some(rect)
-                })
-                .collect()
-        });
+        let info = attachments
+            .value_at_index(0)
+            .cast::<CFDictionary>()
+            .as_ref()?;
+        let lookup = |key: &NSString| {
+            info.value((key as *const NSString).cast::<c_void>())
+                .cast::<CFType>()
+                .as_ref()
+        };
+        let status = lookup(SCStreamFrameInfoStatus)?
+            .downcast_ref::<CFNumber>()?
+            .as_i64()?;
+        let dirty = lookup(SCStreamFrameInfoDirtyRects)
+            .and_then(|rects| rects.downcast_ref::<CFArray>())
+            .map(|rects| {
+                (0..rects.count())
+                    .filter_map(|i| {
+                        let dict = rects.value_at_index(i).cast::<CFDictionary>().as_ref()?;
+                        let mut rect = CGRect::default();
+                        CGRectMakeWithDictionaryRepresentation(Some(dict), &mut rect)
+                            .then_some(rect)
+                    })
+                    .collect()
+            });
         Some(FrameInfo { status, dirty })
     }
 }
@@ -237,14 +307,28 @@ impl MacFrame {
         let frame = |base| {
             let width = CVPixelBufferGetWidth(&buffer) as u32;
             let height = CVPixelBufferGetHeight(&buffer) as u32;
-            let dirty = dirty.map(|rects| rects.iter().filter_map(|r| pixel_rect(*r, width, height)).collect());
-            Self { width, height, stride: CVPixelBufferGetBytesPerRow(&buffer), dirty, base, buffer: buffer.clone() }
+            let dirty = dirty.map(|rects| {
+                rects
+                    .iter()
+                    .filter_map(|r| pixel_rect(*r, width, height))
+                    .collect()
+            });
+            Self {
+                width,
+                height,
+                stride: CVPixelBufferGetBytesPerRow(&buffer),
+                dirty,
+                base,
+                buffer: buffer.clone(),
+            }
         };
         match NonNull::new(CVPixelBufferGetBaseAddress(&buffer).cast::<u8>()) {
             Some(base) => Some(frame(base)),
             None => {
                 // SAFETY: locked just above.
-                unsafe { CVPixelBufferUnlockBaseAddress(&buffer, CVPixelBufferLockFlags::ReadOnly) };
+                unsafe {
+                    CVPixelBufferUnlockBaseAddress(&buffer, CVPixelBufferLockFlags::ReadOnly)
+                };
                 None
             }
         }
@@ -254,8 +338,16 @@ impl MacFrame {
 impl CapturedFrame for MacFrame {
     fn frame(&self) -> Frame<'_> {
         // SAFETY: the buffer is locked and holds `stride * height` bytes from `base` until Drop.
-        let bgra = unsafe { std::slice::from_raw_parts(self.base.as_ptr(), self.stride * self.height as usize) };
-        Frame { width: self.width, height: self.height, stride: self.stride, bgra, dirty: self.dirty.as_deref() }
+        let bgra = unsafe {
+            std::slice::from_raw_parts(self.base.as_ptr(), self.stride * self.height as usize)
+        };
+        Frame {
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+            bgra,
+            dirty: self.dirty.as_deref(),
+        }
     }
 }
 
@@ -272,7 +364,12 @@ fn pixel_rect(rect: CGRect, width: u32, height: u32) -> Option<Rect> {
     let top = rect.origin.y.floor().max(0.0) as u32;
     let right = ((rect.origin.x + rect.size.width).ceil().max(0.0) as u32).min(width);
     let bottom = ((rect.origin.y + rect.size.height).ceil().max(0.0) as u32).min(height);
-    (right > left && bottom > top).then(|| Rect { x: left, y: top, w: right - left, h: bottom - top })
+    (right > left && bottom > top).then(|| Rect {
+        x: left,
+        y: top,
+        w: right - left,
+        h: bottom - top,
+    })
 }
 
 #[cfg(test)]
@@ -282,17 +379,39 @@ mod tests {
     use super::*;
 
     fn cg(x: f64, y: f64, w: f64, h: f64) -> CGRect {
-        CGRect { origin: CGPoint { x, y }, size: CGSize { width: w, height: h } }
+        CGRect {
+            origin: CGPoint { x, y },
+            size: CGSize {
+                width: w,
+                height: h,
+            },
+        }
     }
 
     #[test]
     fn changed_rectangles_cover_every_pixel_they_touch() {
-        assert_eq!(pixel_rect(cg(10.5, 20.2, 5.0, 5.0), 100, 100), Some(Rect { x: 10, y: 20, w: 6, h: 6 }));
+        assert_eq!(
+            pixel_rect(cg(10.5, 20.2, 5.0, 5.0), 100, 100),
+            Some(Rect {
+                x: 10,
+                y: 20,
+                w: 6,
+                h: 6
+            })
+        );
     }
 
     #[test]
     fn changed_rectangles_stay_inside_the_frame() {
-        assert_eq!(pixel_rect(cg(-5.0, 90.0, 20.0, 20.0), 100, 100), Some(Rect { x: 0, y: 90, w: 15, h: 10 }));
+        assert_eq!(
+            pixel_rect(cg(-5.0, 90.0, 20.0, 20.0), 100, 100),
+            Some(Rect {
+                x: 0,
+                y: 90,
+                w: 15,
+                h: 10
+            })
+        );
         assert_eq!(pixel_rect(cg(150.0, 10.0, 20.0, 20.0), 100, 100), None);
     }
 }

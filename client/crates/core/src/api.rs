@@ -72,6 +72,16 @@ pub struct TurnPage {
     pub has_more: bool,
 }
 
+/// A turn in the index of a conversation: enough to place it before it is loaded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnSummary {
+    pub id: String,
+    pub created_at: i64,
+    /// Bytes of the prompt and the answers' text, a hint for the row's height.
+    pub weight: u32,
+    pub status: Status,
+}
+
 /// One message of the person and the answers to it.
 #[derive(Clone, Debug)]
 pub struct Turn {

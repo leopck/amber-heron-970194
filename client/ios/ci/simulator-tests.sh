@@ -1,0 +1,49 @@
+#!/bin/bash
+# Builds the app for the simulator once, then runs the UI tests (UITests/ScreenshotTests.swift) on the newest iPhone
+# and iPad simulators against an AgentHub at $AGENTHUB_SERVER (default: the stand-in on port 8787), and exports the
+# screenshots. Works on GitHub's Macs and on any Mac with Xcode; nothing is signed with a certificate (simulator
+# builds are signed "to run locally").
+#
+# Usage: client/ios/ci/simulator-tests.sh <output directory>
+# Needs: Core/AgentHubCore.xcframework and Core/Swift (scripts/build-core.sh simulator), jq, a running AgentHub.
+set -euo pipefail
+
+out=$(mkdir -p "$1" && cd "$1" && pwd)
+ios=$(cd "$(dirname "$0")/.." && pwd)
+server=${AGENTHUB_SERVER:-http://127.0.0.1:8787}
+username=${AGENTHUB_USERNAME:-person}
+password=${AGENTHUB_PASSWORD:-standin-password}
+derived="$out/DerivedData"
+unsigned=(CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= PROVISIONING_PROFILE_SPECIFIER=)
+
+# The udid of the first available simulator whose name starts with $1, on the newest iOS runtime that has one.
+newest_simulator() {
+  xcrun simctl list devices available --json | jq -r --arg kind "$1" '
+    .devices | to_entries
+    | map(select(.key | test("SimRuntime\\.iOS-")))
+    | sort_by(.key | capture("iOS-(?<v>[0-9-]+)").v | split("-") | map(tonumber))
+    | map(.value | map(select(.name | startswith($kind)))) | map(select(length > 0))
+    | last | first | .udid // empty'
+}
+
+xcodebuild -version
+xcodebuild build-for-testing -project "$ios/AgentHub.xcodeproj" -scheme AgentHub \
+  -destination "generic/platform=iOS Simulator" -derivedDataPath "$derived" "${unsigned[@]}" | tail -n 40
+
+status=0
+for kind in iPhone iPad; do
+  udid=$(newest_simulator "$kind")
+  if [ -z "$udid" ]; then echo "No $kind simulator available" >&2; status=1; continue; fi
+  echo "== $kind: $(xcrun simctl list devices | grep "$udid" | sed 's/^ *//')"
+  xcrun simctl boot "$udid" 2>/dev/null || true
+  result="$out/$kind.xcresult"
+  rm -rf "$result"
+  TEST_RUNNER_AGENTHUB_SERVER=$server TEST_RUNNER_AGENTHUB_USERNAME=$username TEST_RUNNER_AGENTHUB_PASSWORD=$password \
+    xcodebuild test-without-building -project "$ios/AgentHub.xcodeproj" -scheme AgentHub \
+    -destination "id=$udid" -derivedDataPath "$derived" -resultBundlePath "$result" "${unsigned[@]}" || status=1
+  mkdir -p "$out/screenshots/$kind"
+  xcrun xcresulttool export attachments --path "$result" --output-path "$out/screenshots/$kind" || status=1
+  xcrun simctl shutdown "$udid" || true
+done
+rm -rf "$derived"
+exit $status

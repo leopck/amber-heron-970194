@@ -20,6 +20,8 @@ mod wire;
 
 #[cfg(feature = "bindings")]
 mod bindings;
+#[cfg(feature = "bindings")]
+uniffi::setup_scaffolding!("agenthub");
 
 pub use client::Client;
 pub use config::{Capability, ClientConfig, DeviceInfo, Platform, PushRegistration, PushTarget};

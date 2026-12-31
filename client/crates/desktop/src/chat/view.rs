@@ -19,7 +19,7 @@ use crate::images::ImageStore;
 actions!(chat, [CopySelection, ClearSelection]);
 
 /// Rows drawn beyond the visible area, so a slow scroll never shows rows appearing.
-const OVERDRAW: Pixels = px(600.);
+const OVERDRAW: Pixels = px(150.);
 /// Ask for older turns when fewer rows than this are above the visible ones.
 const EARLIER_THRESHOLD_ROWS: usize = 40;
 /// How far one autoscroll step moves while a selection is dragged past the edge.

@@ -122,14 +122,14 @@ pub(crate) fn decode(bytes: &[u8], max_px: u32, format: PixelFormat) -> Result<I
         pixels = resize_bgra(pixels, width, height, to_width, to_height)?;
     }
     if format == PixelFormat::Bgra {
-        pixels.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+        pixels.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
     }
     Ok(Image { width: to_width, height: to_height, format, pixels })
 }
 
 /// Before scaling, so transparent pixels do not bleed their colour into their neighbours.
 fn premultiply(rgba: &mut [u8]) {
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         let alpha = pixel[3] as u16;
         if alpha != 255 {
             for channel in &mut pixel[..3] {

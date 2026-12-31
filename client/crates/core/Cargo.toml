@@ -10,9 +10,10 @@ crate-type = ["lib", "staticlib", "cdylib"]
 
 [features]
 bindings = ["dep:uniffi"]
+# The `uniffi-bindgen` tool that writes the Swift and Kotlin files from the built library.
+bindgen = ["bindings", "uniffi/cli"]
 
 [dependencies]
-arc-swap = "1.7"
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 fast_image_resize = { version = "6", default-features = false, features = ["std"] }
@@ -38,6 +39,11 @@ zune-jpeg = "0.5"
 uniffi = { version = "0.33", optional = true, features = ["tokio"] }
 
 [dev-dependencies]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
 
 [[bench]]
 name = "core"

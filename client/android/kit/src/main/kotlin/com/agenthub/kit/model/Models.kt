@@ -64,8 +64,6 @@ data class Attachment(
     val id: String,
     val name: String,
     val sizeBytes: Long,
-    val conversationId: String,
-    val turnId: String?,
     /** Server path of the file. */
     val url: String,
     /** Server path of a picture of it. */

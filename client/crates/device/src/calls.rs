@@ -3,7 +3,9 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use agenthub_core::host::{Action, Call, CallAnswer, CancelToken, Mark, MouseButton, ScreenAnswer, ScreenSize};
+use agenthub_core::host::{
+    Action, Call, CallAnswer, CancelToken, Mark, MouseButton, ScreenAnswer, ScreenSize,
+};
 use agenthub_core::screen::{DEFAULT_QUALITY, encode_picture};
 
 use crate::elements::{ElementTable, MAX_ELEMENTS};
@@ -30,7 +32,11 @@ pub(crate) struct Timing {
 }
 
 impl Timing {
-    pub const STANDARD: Timing = Timing { settle: SettleRule::STANDARD, first_frame: Duration::from_secs(3), pauses: Pauses::STANDARD };
+    pub const STANDARD: Timing = Timing {
+        settle: SettleRule::STANDARD,
+        first_frame: Duration::from_secs(3),
+        pauses: Pauses::STANDARD,
+    };
 }
 
 pub(crate) struct Calls {
@@ -52,18 +58,35 @@ impl Calls {
         person: Arc<PersonMonitor>,
         timing: Timing,
     ) -> Self {
-        Self { platform, feed, overlay, person, elements: Mutex::default(), one_at_a_time: Mutex::new(()), timing }
+        Self {
+            platform,
+            feed,
+            overlay,
+            person,
+            elements: Mutex::default(),
+            one_at_a_time: Mutex::new(()),
+            timing,
+        }
     }
 
     pub fn run(&self, call: Call, cancel: CancelToken) -> Result<CallAnswer> {
-        let _turn = self.one_at_a_time.lock().unwrap_or_else(PoisonError::into_inner);
+        let _turn = self
+            .one_at_a_time
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let interrupt = Arc::new(Interrupt::new(cancel));
         let _running = self.person.running(Arc::clone(&interrupt));
         match call {
             Call::Look { edge } => self.look(edge, &interrupt),
-            Call::Act { edge, actions, confirm } => self.act(edge, &actions, confirm.as_deref(), &interrupt),
+            Call::Act {
+                edge,
+                actions,
+                confirm,
+            } => self.act(edge, &actions, confirm.as_deref(), &interrupt),
             Call::Show { text, marks } => self.show(&text, &marks),
-            Call::Approve { agent, task } => Ok(CallAnswer::Approval(self.approve(&agent, &task, &interrupt))),
+            Call::Approve { agent, task } => Ok(CallAnswer::Approval(
+                self.approve(&agent, &task, &interrupt),
+            )),
         }
     }
 
@@ -73,14 +96,28 @@ impl Calls {
         self.answer(&feed.display, edge, None, interrupt)
     }
 
-    fn act(&self, edge: u32, actions: &[Action], confirm: Option<&str>, interrupt: &Arc<Interrupt>) -> Result<CallAnswer> {
+    fn act(
+        &self,
+        edge: u32,
+        actions: &[Action],
+        confirm: Option<&str>,
+        interrupt: &Arc<Interrupt>,
+    ) -> Result<CallAnswer> {
         self.require(Permission::ScreenCapture)?;
         self.require(Permission::Control)?;
         let feed = self.feed.begin_call()?;
         let focus = self.platform.focus()?;
         let plan = {
             let elements = self.elements.lock().unwrap_or_else(PoisonError::into_inner);
-            Plan::new(actions, &Context { elements: &elements, focus: &focus, display: &feed.display }, self.timing.pauses)?
+            Plan::new(
+                actions,
+                &Context {
+                    elements: &elements,
+                    focus: &focus,
+                    display: &feed.display,
+                },
+                self.timing.pauses,
+            )?
         };
         if let Some(question) = plan.question(confirm) {
             self.ask(question, interrupt)?;
@@ -88,10 +125,15 @@ impl Calls {
         let settled = {
             let _guard = self.person.guard(Arc::clone(interrupt))?;
             self.run_steps(&plan.steps, interrupt)?;
-            self.feed.wait_settled(Instant::now(), self.timing.settle, interrupt)?
+            self.feed
+                .wait_settled(Instant::now(), self.timing.settle, interrupt)?
         };
-        let note = (settled == Settled::StillChanging)
-            .then(|| format!("The screen was still changing {} ms after the last action", self.timing.settle.longest.as_millis()));
+        let note = (settled == Settled::StillChanging).then(|| {
+            format!(
+                "The screen was still changing {} ms after the last action",
+                self.timing.settle.longest.as_millis()
+            )
+        });
         self.answer(&feed.display, edge, note, interrupt)
     }
 
@@ -101,7 +143,10 @@ impl Calls {
         let frames = marks
             .iter()
             .map(|mark| match *mark {
-                Mark::Element(id) => elements.get(id).map(|e| e.rect).ok_or(DeviceError::UnknownElement(id)),
+                Mark::Element(id) => elements
+                    .get(id)
+                    .map(|e| e.rect)
+                    .ok_or(DeviceError::UnknownElement(id)),
                 Mark::Rect { x, y, w, h } => Ok(PxRect { x, y, w, h }),
             })
             .map(|rect| rect.map(|r| display.rect_to_os(r)))
@@ -113,7 +158,10 @@ impl Calls {
 
     /// Asks the person; anything but Allow is a refusal.
     fn approve(&self, agent: &str, task: &str, interrupt: &Interrupt) -> bool {
-        let question = Question::UseDevice { agent: one_line(agent, AGENT_NAME_MAX_CHARS), task: one_line(task, TASK_MAX_CHARS) };
+        let question = Question::UseDevice {
+            agent: one_line(agent, AGENT_NAME_MAX_CHARS),
+            task: one_line(task, TASK_MAX_CHARS),
+        };
         self.ask(question, interrupt).is_ok()
     }
 
@@ -128,7 +176,9 @@ impl Calls {
             }
             match answer.recv_timeout(ANSWER_CHECK) {
                 Ok(true) => return Ok(()),
-                Ok(false) | Err(RecvTimeoutError::Disconnected) => return Err(DeviceError::Refused),
+                Ok(false) | Err(RecvTimeoutError::Disconnected) => {
+                    return Err(DeviceError::Refused);
+                }
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
@@ -160,9 +210,16 @@ impl Calls {
         }
     }
 
-    fn answer(&self, display: &Display, edge: u32, note: Option<String>, interrupt: &Interrupt) -> Result<CallAnswer> {
+    fn answer(
+        &self,
+        display: &Display,
+        edge: u32,
+        note: Option<String>,
+        interrupt: &Interrupt,
+    ) -> Result<CallAnswer> {
         let frame = self.feed.latest_frame(self.timing.first_frame, interrupt)?;
-        let picture = encode_picture(&frame.frame(), edge, DEFAULT_QUALITY).map_err(|e| DeviceError::os("encode_picture", e))?;
+        let picture = encode_picture(&frame.frame(), edge, DEFAULT_QUALITY)
+            .map_err(|e| DeviceError::os("encode_picture", e))?;
         drop(frame);
         let (foreground, note) = self.foreground(display, note)?;
         let table = ElementTable::new(foreground.elements, display);
@@ -171,7 +228,10 @@ impl Calls {
         Ok(CallAnswer::Screen(ScreenAnswer {
             app: foreground.app,
             title: foreground.title,
-            screen: ScreenSize { width: display.size.width, height: display.size.height },
+            screen: ScreenSize {
+                width: display.size.width,
+                height: display.size.height,
+            },
             elements,
             note,
             picture,
@@ -180,16 +240,30 @@ impl Calls {
 
     /// Elements need the control permission; without it the agent still gets the picture, and is told why the list
     /// is empty.
-    fn foreground(&self, display: &Display, note: Option<String>) -> Result<(Foreground, Option<String>)> {
+    fn foreground(
+        &self,
+        display: &Display,
+        note: Option<String>,
+    ) -> Result<(Foreground, Option<String>)> {
         if self.platform.permissions().control {
             return Ok((self.platform.foreground(display, MAX_ELEMENTS)?, note));
         }
-        let missing = format!("No element list: {}", DeviceError::PermissionMissing(Permission::Control));
-        Ok((Foreground::default(), Some(note.map_or(missing.clone(), |note| format!("{note}. {missing}")))))
+        let missing = format!(
+            "No element list: {}",
+            DeviceError::PermissionMissing(Permission::Control)
+        );
+        Ok((
+            Foreground::default(),
+            Some(note.map_or(missing.clone(), |note| format!("{note}. {missing}"))),
+        ))
     }
 
     fn require(&self, permission: Permission) -> Result<()> {
-        if self.platform.permissions().has(permission) { Ok(()) } else { Err(DeviceError::PermissionMissing(permission)) }
+        if self.platform.permissions().has(permission) {
+            Ok(())
+        } else {
+            Err(DeviceError::PermissionMissing(permission))
+        }
     }
 }
 
@@ -205,8 +279,17 @@ impl Held {
         match *input {
             OsInput::Key { key, down: true } => self.keys.push(key),
             OsInput::Key { key, down: false } => self.keys.retain(|&k| k != key),
-            OsInput::Button { at, button, down: true, .. } => self.buttons.push((button, at)),
-            OsInput::Button { button, down: false, .. } => self.buttons.retain(|&(b, _)| b != button),
+            OsInput::Button {
+                at,
+                button,
+                down: true,
+                ..
+            } => self.buttons.push((button, at)),
+            OsInput::Button {
+                button,
+                down: false,
+                ..
+            } => self.buttons.retain(|&(b, _)| b != button),
             OsInput::Move(_) | OsInput::Wheel { .. } | OsInput::Text(_) => {}
         }
     }
@@ -216,8 +299,17 @@ impl Held {
     }
 
     fn releases(&self) -> Vec<OsInput> {
-        let buttons = self.buttons.iter().map(|&(button, at)| OsInput::Button { at, button, down: false, clicks: 1 });
-        let keys = self.keys.iter().rev().map(|&key| OsInput::Key { key, down: false });
+        let buttons = self.buttons.iter().map(|&(button, at)| OsInput::Button {
+            at,
+            button,
+            down: false,
+            clicks: 1,
+        });
+        let keys = self
+            .keys
+            .iter()
+            .rev()
+            .map(|&key| OsInput::Key { key, down: false });
         buttons.chain(keys).collect()
     }
 }

@@ -33,7 +33,9 @@ struct Capture {
 
 impl Capture {
     fn in_use(&self, linger: Duration) -> bool {
-        self.viewer || self.calls > 0 || self.last_call_end.is_some_and(|end| end.elapsed() < linger)
+        self.viewer
+            || self.calls > 0
+            || self.last_call_end.is_some_and(|end| end.elapsed() < linger)
     }
 }
 
@@ -69,18 +71,35 @@ impl ScreenFeed {
     }
 
     pub fn with_linger(platform: Arc<dyn Platform>, linger: Duration) -> Arc<Self> {
-        Arc::new(Self { platform, frames: Arc::default(), capture: Mutex::default(), linger })
+        Arc::new(Self {
+            platform,
+            frames: Arc::default(),
+            capture: Mutex::default(),
+            linger,
+        })
     }
 
     pub fn start_viewer(&self, sink: FrameSink) -> Result<()> {
-        *self.frames.viewer.lock().unwrap_or_else(PoisonError::into_inner) = Some(sink);
+        *self
+            .frames
+            .viewer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(sink);
         let mut capture = self.lock();
         capture.viewer = true;
         self.ensure_stream(&mut capture)?;
         if let Some(frame) = self.newest_frame() {
             // A running capture only sends changes, so the new viewer gets the whole screen once.
-            let whole = Frame { dirty: None, ..frame.frame() };
-            if let Some(sink) = &*self.frames.viewer.lock().unwrap_or_else(PoisonError::into_inner) {
+            let whole = Frame {
+                dirty: None,
+                ..frame.frame()
+            };
+            if let Some(sink) = &*self
+                .frames
+                .viewer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+            {
                 sink.push(&whole);
             }
         }
@@ -88,7 +107,11 @@ impl ScreenFeed {
     }
 
     pub fn stop_viewer(self: &Arc<Self>) {
-        *self.frames.viewer.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *self
+            .frames
+            .viewer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         self.lock().viewer = false;
         self.stop_if_unused();
     }
@@ -98,15 +121,26 @@ impl ScreenFeed {
         let mut capture = self.lock();
         let display = self.ensure_stream(&mut capture)?;
         capture.calls += 1;
-        Ok(FeedUse { feed: Arc::downgrade(self), display })
+        Ok(FeedUse {
+            feed: Arc::downgrade(self),
+            display,
+        })
     }
 
     /// The newest frame; waits up to `timeout` for the first one after the capture started.
-    pub fn latest_frame(&self, timeout: Duration, interrupt: &Interrupt) -> Result<Arc<dyn CapturedFrame>> {
+    pub fn latest_frame(
+        &self,
+        timeout: Duration,
+        interrupt: &Interrupt,
+    ) -> Result<Arc<dyn CapturedFrame>> {
         let deadline = Instant::now() + timeout;
         loop {
             interrupt.check()?;
-            let newest = self.frames.newest.lock().unwrap_or_else(PoisonError::into_inner);
+            let newest = self
+                .frames
+                .newest
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if let Some(frame) = &newest.frame {
                 return Ok(Arc::clone(frame));
             }
@@ -114,16 +148,31 @@ impl ScreenFeed {
             if left.is_zero() {
                 return Err(DeviceError::NoPicture(timeout));
             }
-            drop(self.frames.arrived.wait_timeout(newest, left.min(Duration::from_millis(50))).unwrap_or_else(PoisonError::into_inner));
+            drop(
+                self.frames
+                    .arrived
+                    .wait_timeout(newest, left.min(Duration::from_millis(50)))
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
         }
     }
 
     /// Waits until no frame arrived for `rule.quiet`, counting from `since`, but not longer than `rule.longest`.
-    pub fn wait_settled(&self, since: Instant, rule: SettleRule, interrupt: &Interrupt) -> Result<Settled, StopReason> {
+    pub fn wait_settled(
+        &self,
+        since: Instant,
+        rule: SettleRule,
+        interrupt: &Interrupt,
+    ) -> Result<Settled, StopReason> {
         let deadline = since + rule.longest;
         loop {
             interrupt.check()?;
-            let changed_at = self.frames.newest.lock().unwrap_or_else(PoisonError::into_inner).changed_at;
+            let changed_at = self
+                .frames
+                .newest
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .changed_at;
             let quiet_until = changed_at.map_or(since, |changed| changed.max(since)) + rule.quiet;
             let now = Instant::now();
             if now >= quiet_until {
@@ -137,7 +186,12 @@ impl ScreenFeed {
     }
 
     fn newest_frame(&self) -> Option<Arc<dyn CapturedFrame>> {
-        self.frames.newest.lock().unwrap_or_else(PoisonError::into_inner).frame.clone()
+        self.frames
+            .newest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .frame
+            .clone()
     }
 
     fn ensure_stream(&self, capture: &mut Capture) -> Result<Display> {
@@ -172,7 +226,11 @@ impl ScreenFeed {
             if capture.in_use(self.linger) {
                 return;
             }
-            *self.frames.newest.lock().unwrap_or_else(PoisonError::into_inner) = Newest::default();
+            *self
+                .frames
+                .newest
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Newest::default();
             capture.stream.take()
         };
         // Stopping waits for the platform's frame thread, which may be inside `Frames::receive`.
@@ -207,7 +265,10 @@ pub(crate) struct SettleRule {
 
 impl SettleRule {
     /// From the contract: no change for 80 ms, waiting at most 1200 ms.
-    pub const STANDARD: SettleRule = SettleRule { quiet: Duration::from_millis(80), longest: Duration::from_millis(1200) };
+    pub const STANDARD: SettleRule = SettleRule {
+        quiet: Duration::from_millis(80),
+        longest: Duration::from_millis(1200),
+    };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -27,7 +27,8 @@ pub const MAX_BLOCK_LINES: usize = 200;
 /// Text with styles: one string, plus byte ranges into it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Inline {
-    pub text: String,
+    /// Shared, so a UI can keep it without a copy.
+    pub text: Arc<str>,
     /// Sorted by `start`, never overlapping; text outside every span is plain.
     pub spans: Vec<Span>,
     /// Link targets, indexed by [`Span::link`].
@@ -71,7 +72,7 @@ impl Style {
 pub struct CodeBlock {
     pub lang: Option<String>,
     /// The lines of this piece, each ending in `\n` except possibly the last.
-    pub text: String,
+    pub text: Arc<str>,
     /// Highlighted ranges (byte offsets into `text`), sorted, never overlapping.
     pub spans: Vec<Token>,
     /// Line number of the first line within the whole code block (0 for the first piece).

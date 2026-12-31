@@ -14,16 +14,16 @@ final class RemoteSessionModel {
         case ended(reason: String)
     }
 
-    let device: Device
+    let device: HubDevice
     let wantsControl: Bool
     private(set) var state: State = .opening
     @ObservationIgnored weak var view: RemoteScreenView?
-    @ObservationIgnored private var screen: RemoteScreen?
+    @ObservationIgnored private var screen: HubRemoteScreen?
     @ObservationIgnored private var pulling = false
     @ObservationIgnored private var pullAgain = false
-    private let client: Client
+    private let client: HubClient
 
-    init(device: Device, control: Bool, client: Client) {
+    init(device: HubDevice, control: Bool, client: HubClient) {
         self.device = device
         self.wantsControl = control
         self.client = client
@@ -37,26 +37,26 @@ final class RemoteSessionModel {
             state = .open(screen: PixelSize(width: Int(size.width), height: Int(size.height)), control: screen.control())
             pull()
         } catch {
-            state = .ended(reason: error.localizedDescription)
+            state = .ended(reason: error.userMessage)
         }
     }
 
-    func handle(_ event: SessionEvent) {
-        guard let screen else { return }
-        switch event {
-        case .picture(let session) where session == screen.session():
-            pull()
-        case .resized(let session, let size) where session == screen.session():
-            let pixels = PixelSize(width: Int(size.width), height: Int(size.height))
-            if case .open(_, let control) = state { state = .open(screen: pixels, control: control) }
-            if let view {
-                do { try view.renderer.resize(to: pixels, in: view.metalView) } catch { end(error.localizedDescription) }
-            }
-        case .closed(let session, let reason) where session == screen.session():
-            end(reason)
-        default:
-            break
-        }
+    func screenChanged(_ session: UInt32) {
+        guard session == screen?.session() else { return }
+        pull()
+    }
+
+    func screenResized(_ session: UInt32, to size: HubScreenSize) {
+        guard session == screen?.session() else { return }
+        let pixels = PixelSize(width: Int(size.width), height: Int(size.height))
+        if case .open(_, let control) = state { state = .open(screen: pixels, control: control) }
+        guard let view else { return }
+        do { try view.renderer.resize(to: pixels, in: view.metalView) } catch { end(error.localizedDescription) }
+    }
+
+    func sessionClosed(_ session: UInt32, reason: String) {
+        guard session == screen?.session() else { return }
+        end(reason)
     }
 
     /// Wires a view that just appeared: its input goes to the device, its drawn pictures are acknowledged.
@@ -70,7 +70,7 @@ final class RemoteSessionModel {
 
     func send(_ events: [RemoteInput]) {
         guard let screen else { return }
-        do { try screen.input(events: events.map(InputEvent.init)) } catch { end(error.localizedDescription) }
+        do { try screen.input(events: events.map(HubInputEvent.init)) } catch { end(error.userMessage) }
     }
 
     func close() {
@@ -106,17 +106,17 @@ final class RemoteSessionModel {
 }
 
 extension ScreenPatchPixels {
-    init(_ patch: ScreenPatch) {
-        self.init(x: Int(patch.rect.x), y: Int(patch.rect.y), width: Int(patch.rect.w), height: Int(patch.rect.h), bgra: patch.bgra)
+    init(_ patch: HubScreenPatch) {
+        self.init(x: Int(patch.x), y: Int(patch.y), width: Int(patch.width), height: Int(patch.height), bgra: patch.bgra)
     }
 }
 
-extension InputEvent {
+extension HubInputEvent {
     init(_ input: RemoteInput) {
         switch input {
         case .move(let p): self = .move(x: Int32(p.x), y: Int32(p.y))
-        case .down(let p, let button): self = .down(x: Int32(p.x), y: Int32(p.y), button: MouseButton(button))
-        case .up(let p, let button): self = .up(x: Int32(p.x), y: Int32(p.y), button: MouseButton(button))
+        case .down(let p, let button): self = .down(x: Int32(p.x), y: Int32(p.y), button: HubMouseButton(button))
+        case .up(let p, let button): self = .up(x: Int32(p.x), y: Int32(p.y), button: HubMouseButton(button))
         case .wheel(let p, let dx, let dy): self = .wheel(x: Int32(p.x), y: Int32(p.y), dx: Double(dx), dy: Double(dy))
         case .key(let code, let down): self = .key(code: code, down: down)
         case .text(let text): self = .text(text: text)
@@ -124,8 +124,8 @@ extension InputEvent {
     }
 }
 
-extension MouseButton {
-    init(_ button: AgentHubKit.MouseButton) {
+extension HubMouseButton {
+    init(_ button: MouseButton) {
         switch button {
         case .left: self = .left
         case .middle: self = .middle

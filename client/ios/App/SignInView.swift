@@ -1,0 +1,112 @@
+import AgentHubKit
+import SwiftUI
+
+struct SignInView: View {
+    @Environment(Hub.self) private var hub
+    @State private var server = ""
+    @State private var username = ""
+    @State private var password = ""
+    @State private var problem: String?
+    @State private var busy = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("agenthub.example.com", text: $server)
+                        .textContentType(.URL)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .accessibilityIdentifier("server")
+                } header: {
+                    Text("Your AgentHub")
+                }
+                Section {
+                    TextField("Username", text: $username)
+                        .textContentType(.username)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .accessibilityIdentifier("username")
+                    SecureField("Password", text: $password)
+                        .textContentType(.password)
+                        .accessibilityIdentifier("password")
+                        .onSubmit(signIn)
+                }
+                if let problem {
+                    Section { Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.red) }
+                }
+                Section {
+                    Button(action: signIn) {
+                        HStack {
+                            Text("Sign in")
+                            if busy { Spacer(); ProgressView() }
+                        }
+                    }
+                    .disabled(busy || server.isEmpty || username.isEmpty || password.isEmpty)
+                    .accessibilityIdentifier("sign-in")
+                }
+            }
+            .navigationTitle("AgentHub")
+            .onAppear { server = hub.server?.absoluteString ?? server }
+        }
+    }
+
+    private func signIn() {
+        let url: URL
+        do { url = try ServerAddress.parse(server) } catch {
+            problem = error.localizedDescription
+            return
+        }
+        busy = true
+        Task {
+            defer { busy = false }
+            do {
+                try await hub.signIn(server: url, username: username, password: password)
+                password = ""
+                problem = nil
+            } catch {
+                problem = error.userMessage
+            }
+        }
+    }
+}
+
+struct SettingsView: View {
+    @Environment(Hub.self) private var hub
+    let user: HubUser
+
+    var body: some View {
+        Form {
+            Section("Signed in") {
+                LabeledContent("Name", value: user.displayName)
+                LabeledContent("Server", value: hub.server?.host() ?? "")
+                LabeledContent("Connection", value: connectionText)
+            }
+            Section {
+                LabeledContent("Notifications", value: PushRegistrar.shared.pushEnabled
+                    ? String(localized: "Push") : String(localized: "While the app runs"))
+            } footer: {
+                if !PushRegistrar.shared.pushEnabled {
+                    Text("This copy of the app was built without push notifications, which need a paid Apple developer membership. New questions show up while AgentHub runs and when iOS lets it refresh in the background.")
+                }
+            }
+            Section {
+                Button("Sign out", role: .destructive) { Task { await hub.signOut() } }
+            }
+        }
+        .navigationTitle("Settings")
+    }
+
+    private var connectionText: String {
+        switch hub.connection {
+        case .connecting: String(localized: "Connecting…")
+        case .online: String(localized: "Online")
+        case .offline(let reason): String(localized: "Offline: \(reason)")
+        case .needsAccessLogin: String(localized: "Cloudflare Access login needed")
+        case .replaced: String(localized: "Screen sharing has the connection")
+        case .refused(let reason): String(localized: "Refused: \(reason)")
+        case .disabled: String(localized: "Paused")
+        }
+    }
+}

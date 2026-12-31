@@ -31,7 +31,7 @@ impl ScreenImage {
     /// A black screen.
     pub fn new(width: u32, height: u32) -> Self {
         let mut bgra = vec![0; width as usize * height as usize * 4];
-        bgra.chunks_exact_mut(4).for_each(|pixel| pixel[3] = 255);
+        bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|pixel| pixel[3] = 255);
         Self { width, height, bgra }
     }
 
@@ -109,7 +109,7 @@ mod tests {
     fn a_viewer_ends_with_the_senders_screen() {
         let (width, height) = (300u32, 140u32);
         let mut pixels = vec![0u8; (width * height * 4) as usize];
-        for (index, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+        for (index, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let shade = if (index as u32 % width) < 150 { 40 } else { 200 };
             pixel.copy_from_slice(&[shade, shade, shade, 255]);
         }
@@ -131,6 +131,6 @@ mod tests {
         assert!(matches!(image.apply(&rects), Err(Error::Image(_))));
         rects[0].jpeg.truncate(20);
         assert!(matches!(ScreenImage::new(64, 64).apply(&rects), Err(Error::Image(_))));
-        assert!(image.bgra().chunks_exact(4).all(|p| p == [0, 0, 0, 255]));
+        assert!(image.bgra().as_chunks::<4>().0.iter().all(|p| *p == [0, 0, 0, 255]));
     }
 }

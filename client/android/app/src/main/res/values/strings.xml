@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AgentHub</string>
+    <string name="control_service_label">AgentHub control</string>
+    <string name="control_service_summary">Lets you and the agents you allow use this phone from your other devices.</string>
+    <string name="control_service_description">AgentHub control lets you, and agents working for you, use this phone from your other devices: it reads what is on the screen (never the text of password fields), touches and types. It only acts while you allowed control or agents in AgentHub, shows a visible sign the whole time, and stops at once when you touch the screen. It is not an assistive tool.</string>
+</resources>

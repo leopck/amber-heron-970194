@@ -60,6 +60,13 @@ final class ScreenshotTests: XCTestCase {
         app.secureTextFields["password"].typeText(password)
         snapshot("0-sign-in")
         app.buttons["sign-in"].tap()
+        allowNotifications()
+    }
+
+    /// After signing in the app asks to send notifications; the system's alert belongs to SpringBoard.
+    private func allowNotifications() {
+        let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow"]
+        if allow.waitForExistence(timeout: 10) { allow.tap() }
     }
 
     private func goBackToConversations() {

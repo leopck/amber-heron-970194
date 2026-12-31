@@ -40,16 +40,16 @@ final class BlockRenderer {
 
     private func render(_ block: MdBlock) -> RenderedBlock {
         switch block {
-        case .code(let code):
-            return .preformatted(Self.code(code), caption: code.lang)
-        case .table(let table):
-            return .preformatted(table.attributed(), caption: nil)
-        case .image(let image):
-            return .image(url: image.url, alt: image.alt)
+        case .code(let lang, let text, let tokens, _):
+            return .preformatted(Self.code(text, tokens: tokens), caption: lang)
+        case .table(let align, let header, let rows):
+            return .preformatted(Self.table(align: align, header: header, rows: rows), caption: nil)
+        case .image(let url, let alt, _):
+            return .image(url: url, alt: alt)
         case .rule:
             return .rule
-        case .question(let question):
-            return .question(text: question.question, options: question.options)
+        case .question(let question, let options):
+            return .question(text: question, options: options)
         default:
             let text = NSMutableAttributedString()
             append(block, depth: 0, to: text)
@@ -66,32 +66,32 @@ final class BlockRenderer {
             text.append(inline(content, style: .body, indent: depth))
         case .heading(let level, let content):
             text.append(inline(content, style: Self.headingStyle(level), indent: depth, bold: true))
-        case .list(let list):
-            appendList(list, depth: depth, to: text)
+        case .list(let start, let items):
+            appendList(start: start, items: items, depth: depth, to: text)
         case .quote(let blocks):
             let quoted = NSMutableAttributedString()
             for inner in blocks { append(inner, depth: depth + 1, to: quoted) }
             quoted.addAttribute(.foregroundColor, value: UIColor.secondaryLabel, range: NSRange(location: 0, length: quoted.length))
             text.append(quoted)
-        case .code(let code):
-            text.append(Self.code(code))
-        case .table(let table):
-            text.append(table.attributed())
-        case .image(let image):
-            text.append(NSAttributedString(string: image.alt, attributes: [.font: UIFont.preferredFont(forTextStyle: .body)]))
+        case .code(_, let code, let tokens, _):
+            text.append(Self.code(code, tokens: tokens))
+        case .table(let align, let header, let rows):
+            text.append(Self.table(align: align, header: header, rows: rows))
+        case .image(_, let alt, _):
+            text.append(NSAttributedString(string: alt, attributes: [.font: UIFont.preferredFont(forTextStyle: .body)]))
         case .rule:
             text.append(NSAttributedString(string: "———", attributes: [.foregroundColor: UIColor.separator]))
-        case .question(let question):
-            text.append(NSAttributedString(string: question.question, attributes: [.font: UIFont.preferredFont(forTextStyle: .body)]))
+        case .question(let question, _):
+            text.append(NSAttributedString(string: question, attributes: [.font: UIFont.preferredFont(forTextStyle: .body)]))
         }
     }
 
-    private func appendList(_ list: MdList, depth: Int, to text: NSMutableAttributedString) {
-        for (index, item) in list.items.enumerated() {
+    private func appendList(start: UInt64?, items: [MdListItem], depth: Int, to text: NSMutableAttributedString) {
+        for (index, item) in items.enumerated() {
             let marker: String
             if let done = item.task {
                 marker = done ? "☑︎" : "☐"
-            } else if let start = list.start {
+            } else if let start {
                 marker = "\(start + UInt64(index))."
             } else {
                 marker = "•"
@@ -121,18 +121,17 @@ final class BlockRenderer {
     }
 
     private func attributes(_ span: MdSpan, base: UIFont, links: [String]) -> [NSAttributedString.Key: Any] {
-        let style = MdStyle(rawValue: span.style)
         var traits: UIFontDescriptor.SymbolicTraits = []
-        if style.contains(.bold) { traits.insert(.traitBold) }
-        if style.contains(.italic) { traits.insert(.traitItalic) }
+        if span.bold { traits.insert(.traitBold) }
+        if span.italic { traits.insert(.traitItalic) }
         var attributes: [NSAttributedString.Key: Any] = [:]
-        if style.contains(.code) {
+        if span.code {
             attributes[.font] = UIFont.monospacedSystemFont(ofSize: base.pointSize * 0.92, weight: .regular)
             attributes[.backgroundColor] = UIColor.secondarySystemFill
         } else if !traits.isEmpty {
             attributes[.font] = base.adding(traits)
         }
-        if style.contains(.strike) { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
+        if span.strike { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
         if let index = span.link.map(Int.init), index < links.count, let url = URL(string: links[index], relativeTo: linkBase) {
             attributes[.link] = url.absoluteURL
         }
@@ -141,11 +140,11 @@ final class BlockRenderer {
 
     // MARK: Code
 
-    static func code(_ code: MdCode) -> NSAttributedString {
+    static func code(_ code: String, tokens: [MdToken]) -> NSAttributedString {
         let font = UIFontMetrics(forTextStyle: .body).scaledFont(for: .monospacedSystemFont(ofSize: 14, weight: .regular))
-        let text = NSMutableAttributedString(string: code.text, attributes: [.font: font, .foregroundColor: UIColor.label])
-        let offsets = TextOffsets.utf16Offsets(in: code.text, utf8Offsets: code.spans.flatMap { [Int($0.start), Int($0.end)] })
-        for (index, token) in code.spans.enumerated() {
+        let text = NSMutableAttributedString(string: code, attributes: [.font: font, .foregroundColor: UIColor.label])
+        let offsets = TextOffsets.utf16Offsets(in: code, utf8Offsets: tokens.flatMap { [Int($0.start), Int($0.end)] })
+        for (index, token) in tokens.enumerated() {
             let range = NSRange(location: offsets[index * 2], length: offsets[index * 2 + 1] - offsets[index * 2])
             guard range.length > 0 else { continue }
             text.addAttribute(.foregroundColor, value: color(token.kind), range: range)
@@ -153,7 +152,7 @@ final class BlockRenderer {
         return text
     }
 
-    private static func color(_ kind: TokenKind) -> UIColor {
+    private static func color(_ kind: MdTokenKind) -> UIColor {
         switch kind {
         case .keyword: .systemPink
         case .type: .systemTeal
@@ -194,16 +193,6 @@ private final class Box {
     init(_ value: RenderedBlock) { self.value = value }
 }
 
-/// The core's style bits (`markdown::Style`).
-struct MdStyle: OptionSet {
-    let rawValue: UInt8
-    static let bold = MdStyle(rawValue: 1)
-    static let italic = MdStyle(rawValue: 2)
-    static let strike = MdStyle(rawValue: 4)
-    static let code = MdStyle(rawValue: 8)
-    static let link = MdStyle(rawValue: 16)
-}
-
 private extension UIFont {
     func adding(_ traits: UIFontDescriptor.SymbolicTraits) -> UIFont {
         guard let descriptor = fontDescriptor.withSymbolicTraits(fontDescriptor.symbolicTraits.union(traits)) else { return self }
@@ -211,9 +200,9 @@ private extension UIFont {
     }
 }
 
-private extension MdTable {
+extension BlockRenderer {
     /// Columns padded to their widest cell in a monospaced font, so the table keeps its shape and scrolls sideways.
-    func attributed() -> NSAttributedString {
+    static func table(align: [MdAlign], header: [MdInline]?, rows: [[MdInline]]) -> NSAttributedString {
         let allRows = (header.map { [$0] } ?? []) + rows
         let columns = allRows.map(\.count).max() ?? 0
         var widths = [Int](repeating: 0, count: columns)
@@ -230,7 +219,8 @@ private extension MdTable {
                 return pad(value, to: widths[column], align: column < align.count ? align[column] : .none)
             }
             if text.length > 0 { text.append(NSAttributedString(string: "\n")) }
-            text.append(NSAttributedString(string: cells.joined(separator: "  │  "), attributes: [.font: isHeader ? bold : font, .foregroundColor: UIColor.label]))
+            text.append(NSAttributedString(string: cells.joined(separator: "  │  "),
+                                           attributes: [.font: isHeader ? bold : font, .foregroundColor: UIColor.label]))
             if isHeader {
                 let rule = widths.map { String(repeating: "─", count: $0) }.joined(separator: "──┼──")
                 text.append(NSAttributedString(string: "\n" + rule, attributes: [.font: font, .foregroundColor: UIColor.separator]))
@@ -239,7 +229,7 @@ private extension MdTable {
         return text
     }
 
-    private func pad(_ value: String, to width: Int, align: MdAlign) -> String {
+    private static func pad(_ value: String, to width: Int, align: MdAlign) -> String {
         let room = max(0, width - value.count)
         switch align {
         case .right: return String(repeating: " ", count: room) + value

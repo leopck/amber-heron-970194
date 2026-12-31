@@ -30,7 +30,6 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = E8022523849191781EF07182;
 			buildSettings = {
-
 			};
 			name = Release;
 		};
@@ -47,7 +46,6 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = 8E0205CD89BF271E3726B26F;
 			buildSettings = {
-
 			};
 			name = Debug;
 		};
@@ -145,7 +143,6 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = FB0BEFB99389D97D61CA9565;
 			buildSettings = {
-
 			};
 			name = Release;
 		};
@@ -170,7 +167,6 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = 94EC159F4B2D84EEA0456E82;
 			buildSettings = {
-
 			};
 			name = Debug;
 		};
@@ -228,6 +224,7 @@
 			);
 			fileSystemSynchronizedGroups = (
 				64B98B0E408DAE0BFBAA2E37,
+				817FC6A68F875D37F6391924,
 				C544766369CF431AA9162317,
 			);
 			name = AgentHubBroadcast;
@@ -260,7 +257,6 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = FB0BEFB99389D97D61CA9565;
 			buildSettings = {
-
 			};
 			name = Debug;
 		};
@@ -290,6 +286,11 @@
 		7C1041C8AF6A7747C283F9BF = {
 			isa = XCSwiftPackageProductDependency;
 			productName = AgentHubKit;
+		};
+		817FC6A68F875D37F6391924 = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Shared;
+			sourceTree = "<group>";
 		};
 		81F31879437340D5CD6ED968 = {
 			isa = PBXFileReference;
@@ -396,7 +397,6 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = 8E0205CD89BF271E3726B26F;
 			buildSettings = {
-
 			};
 			name = Release;
 		};
@@ -415,6 +415,7 @@
 				61A3D92B83C290530E60356D,
 				64B98B0E408DAE0BFBAA2E37,
 				C544766369CF431AA9162317,
+				817FC6A68F875D37F6391924,
 				255B8AB2F91CEDDBC620FFA4,
 				9B559F57AE78FD64C82512FA,
 				A21181FFD10A7725DC16A588,
@@ -471,6 +472,7 @@
 			);
 			fileSystemSynchronizedGroups = (
 				61A3D92B83C290530E60356D,
+				817FC6A68F875D37F6391924,
 				C544766369CF431AA9162317,
 			);
 			name = AgentHub;
@@ -485,7 +487,6 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = 94EC159F4B2D84EEA0456E82;
 			buildSettings = {
-
 			};
 			name = Release;
 		};
@@ -503,7 +504,6 @@
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = E8022523849191781EF07182;
 			buildSettings = {
-
 			};
 			name = Debug;
 		};

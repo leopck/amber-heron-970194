@@ -35,7 +35,6 @@ sealed interface Call {
     /** Run `actions` in order, wait until the screen settled, answer like Look; with `confirm` a person allows it first. */
     data class Act(val edge: Int, val actions: List<AgentAction>, val confirm: String?) : Call
     data class Show(val text: String, val marks: List<Mark>) : Call
-    data class Confirm(val text: String) : Call
     /** An ordinary agent asks once per run before it may use this phone. */
     data class Approve(val agent: String, val task: String) : Call
 }

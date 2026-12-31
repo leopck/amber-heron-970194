@@ -19,7 +19,9 @@ pub enum StopReason {
 
 #[derive(Debug, thiserror::Error)]
 pub enum DeviceError {
-    #[error("{0} is not allowed for AgentHub on this device; its owner can turn it on in the system settings")]
+    #[error(
+        "{0} is not allowed for AgentHub on this device; its owner can turn it on in the system settings"
+    )]
     PermissionMissing(Permission),
     #[error("element {0} is not in the last list; look again")]
     UnknownElement(u32),
@@ -45,7 +47,10 @@ pub enum DeviceError {
 
 impl DeviceError {
     pub(crate) fn os(call: &'static str, detail: impl ToString) -> Self {
-        DeviceError::Os { call, detail: detail.to_string() }
+        DeviceError::Os {
+            call,
+            detail: detail.to_string(),
+        }
     }
 }
 
@@ -59,7 +64,9 @@ impl From<DeviceError> for CoreError {
     fn from(error: DeviceError) -> Self {
         match error {
             DeviceError::Stopped(StopReason::Cancelled) => CoreError::Cancelled,
-            DeviceError::Refused | DeviceError::Blocked(_) | DeviceError::Stopped(_) => CoreError::Refused(error.to_string()),
+            DeviceError::Refused | DeviceError::Blocked(_) | DeviceError::Stopped(_) => {
+                CoreError::Refused(error.to_string())
+            }
             other => CoreError::Device(other.to_string()),
         }
     }

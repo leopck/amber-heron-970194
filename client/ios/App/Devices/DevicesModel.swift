@@ -8,46 +8,36 @@ import UIKit
 @MainActor
 @Observable
 final class DevicesModel {
-    private(set) var devices: [Device] = []
+    private(set) var devices: [HubDevice] = []
     private(set) var problem: String?
     private(set) var isBroadcasting = false
     private(set) var remote: RemoteSessionModel?
     private(set) var assistant: AssistantModel?
     let settings: SharedSettings
-    private weak var client: Client?
+    private weak var client: HubClient?
     @ObservationIgnored private var signals: [DarwinSignal] = []
     @ObservationIgnored private var leaseCheck: Task<Void, Never>?
-
-    private enum Key {
-        static let allowControl = "device.allowControl"
-        static let allowAgents = "device.allowAgents"
-    }
 
     init(settings: SharedSettings) {
         self.settings = settings
     }
 
-    /// Others may watch this iPhone's screen while it is shared (the server's "Allow control"; an iPhone takes no input).
-    var allowViewing: Bool { settings.defaults.bool(forKey: Key.allowControl) }
-    /// Agents may look at the shared screen.
-    var allowAgents: Bool { settings.defaults.bool(forKey: Key.allowAgents) }
+    var allowViewing: Bool { settings.allowViewing }
+    var allowAgents: Bool { settings.allowAgents }
 
-    func thisDevice(push: PushRegistration) -> DeviceInfo {
-        DeviceInfo(
-            id: settings.deviceID(), name: settings.deviceName ?? UIDevice.current.name, platform: .ios,
-            caps: [.screen], allowControl: allowViewing, allowAgents: allowAgents, push: push)
+    func thisDevice(push: HubPush) -> HubDeviceInfo {
+        settings.deviceInfo(name: UIDevice.current.name, push: push)
     }
 
-    func setAllow(viewing: Bool, agents: Bool) async {
-        settings.defaults.set(viewing, forKey: Key.allowControl)
-        settings.defaults.set(agents, forKey: Key.allowAgents)
-        guard let client else { return }
-        do { try await client.setDevice(allowControl: viewing, allowAgents: agents) } catch { problem = error.localizedDescription }
+    func setAllow(viewing: Bool, agents: Bool) {
+        settings.allowViewing = viewing
+        settings.allowAgents = agents
+        client?.setDevice(allowControl: viewing, allowAgents: agents)
     }
 
     // MARK: Lifetime
 
-    func attach(_ client: Client) {
+    func attach(_ client: HubClient) {
         self.client = client
         signals = BroadcastSignal.allCases.map { signal in
             DarwinSignal(signal.rawValue) { Task { @MainActor [weak self] in self?.checkBroadcast() } }
@@ -72,15 +62,15 @@ final class DevicesModel {
             devices = try await client.devices()
             problem = nil
         } catch {
-            problem = error.localizedDescription
+            problem = error.userMessage
         }
     }
 
-    func update(_ list: [Device]) {
+    func update(_ list: [HubDevice]) {
         devices = list
     }
 
-    var otherDevices: [Device] {
+    var otherDevices: [HubDevice] {
         let me = settings.deviceID()
         return devices.filter { $0.id != me }
     }
@@ -106,7 +96,7 @@ final class DevicesModel {
 
     // MARK: Remote screens and the assistant
 
-    func open(_ device: Device, control: Bool) {
+    func open(_ device: HubDevice, control: Bool) {
         guard let client else { return }
         remote?.close()
         let session = RemoteSessionModel(device: device, control: control, client: client)
@@ -119,11 +109,7 @@ final class DevicesModel {
         remote = nil
     }
 
-    func handle(_ event: SessionEvent) {
-        remote?.handle(event)
-    }
-
-    func assistant(for device: Device) -> AssistantModel? {
+    func assistant(for device: HubDevice) -> AssistantModel? {
         guard let client else { return nil }
         if let assistant, assistant.device.id == device.id { return assistant }
         let model = AssistantModel(device: device, client: client)

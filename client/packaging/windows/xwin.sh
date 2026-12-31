@@ -6,6 +6,11 @@
 #   client/packaging/windows/xwin.sh check -p agenthub-device
 #   client/packaging/windows/xwin.sh clippy --workspace -- -D warnings
 #   client/packaging/windows/xwin.sh build --release -p agenthub
+#
+# gpui compiles its Direct3D shaders with fxc.exe, which exists only on Windows. Debug builds from here get empty
+# placeholder shaders: fine for check, clippy and linking, but such an exe cannot draw. A release build needs the
+# compiled shaders: download the `gpui-d3d11-shaders` artifact of a CI run (.github/workflows/client.yml) into
+# ~/.cache/agenthub-client/gpui-d3d11-shaders, or point GPUI_SHADERS_DIR at them.
 set -euo pipefail
 
 cache="${AGENTHUB_CLIENT_CACHE:-$HOME/.cache/agenthub-client}"
@@ -31,6 +36,9 @@ export PATH="$tools/bin:$llvm_bin:$PATH"
 export RC_x86_64_pc_windows_msvc="$client_dir/packaging/windows/rc.py"
 export XWIN_CACHE_DIR="$cache/xwin"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$cache/target-windows}"
+if [[ -z "${GPUI_SHADERS_DIR:-}" && -d "$cache/gpui-d3d11-shaders" ]]; then
+  export GPUI_SHADERS_DIR="$cache/gpui-d3d11-shaders"
+fi
 
 command="$1"
 shift

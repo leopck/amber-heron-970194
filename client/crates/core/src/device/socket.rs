@@ -52,6 +52,9 @@ enum Ended {
     Closed { code: u16, reason: String },
 }
 
+/// An `open` waiting for its answer: the device asked for, and where the screen goes.
+type PendingOpen = (String, oneshot::Sender<Result<RemoteScreen>>);
+
 #[derive(Clone)]
 pub(crate) struct DeviceSocket {
     shared: Arc<Shared>,
@@ -66,7 +69,7 @@ struct Shared {
     outbox: Outbox,
     hosting: Hosting,
     viewing: Viewing,
-    opens: Mutex<HashMap<u32, (String, oneshot::Sender<Result<RemoteScreen>>)>>,
+    opens: Mutex<HashMap<u32, PendingOpen>>,
     assists: Mutex<HashMap<u32, oneshot::Sender<Result<String>>>>,
     devices: Mutex<Vec<Device>>,
     next_req: AtomicU32,
@@ -336,9 +339,8 @@ fn refused_upgrade(shared: &Shared, url: &Url, response: &tungstenite::http::Res
         emit(shared, ConnectionState::NeedsAccessLogin { url: target.clone() });
         return Error::NeedsAccessLogin(target);
     }
-    if status.as_u16() == 401 {
-        return Error::SignedOut;
-    }
+    // A 401 here is not proof the login ended: a person still on a temporary password is refused too. The REST
+    // API (and close code 4401 on an open socket) tells for certain; until then this is a retry.
     let body = response.body().as_deref().map(String::from_utf8_lossy).unwrap_or_default();
     Error::Server { status: status.as_u16(), message: body.chars().take(200).collect() }
 }
@@ -346,7 +348,6 @@ fn refused_upgrade(shared: &Shared, url: &Url, response: &tungstenite::http::Res
 async fn connect_and_serve(shared: &Arc<Shared>, failures: &mut u32) -> Ended {
     let socket = match tokio::time::timeout(CONNECT_TIMEOUT, handshake(shared)).await {
         Err(_) => return Ended::Lost("the server did not answer".into()),
-        Ok(Err(Error::SignedOut)) => return Ended::Closed { code: 4401, reason: "sign in again".into() },
         Ok(Err(e)) => return Ended::Lost(e.to_string()),
         Ok(Ok(socket)) => socket,
     };

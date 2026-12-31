@@ -18,7 +18,11 @@ pub(crate) struct Interrupt {
 
 impl Interrupt {
     pub fn new(cancel: CancelToken) -> Self {
-        Self { reason: Mutex::new(None), wake: Condvar::new(), cancel }
+        Self {
+            reason: Mutex::new(None),
+            wake: Condvar::new(),
+            cancel,
+        }
     }
 
     pub fn stop(&self, reason: StopReason) {
@@ -48,7 +52,11 @@ impl Interrupt {
             }
             let reason = self.reason.lock().unwrap_or_else(PoisonError::into_inner);
             if reason.is_none() {
-                drop(self.wake.wait_timeout(reason, left.min(CANCEL_CHECK)).unwrap_or_else(PoisonError::into_inner));
+                drop(
+                    self.wake
+                        .wait_timeout(reason, left.min(CANCEL_CHECK))
+                        .unwrap_or_else(PoisonError::into_inner),
+                );
             }
         }
     }
@@ -70,7 +78,10 @@ mod tests {
             thread::sleep(Duration::from_millis(30));
             stopper.stop(StopReason::PersonMoved);
         });
-        assert_eq!(interrupt.sleep(Duration::from_secs(5)), Err(StopReason::PersonMoved));
+        assert_eq!(
+            interrupt.sleep(Duration::from_secs(5)),
+            Err(StopReason::PersonMoved)
+        );
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
@@ -80,7 +91,10 @@ mod tests {
         let interrupt = Interrupt::new(cancel.clone());
         assert_eq!(interrupt.check(), Ok(()));
         cancel.cancel();
-        assert_eq!(interrupt.sleep(Duration::from_secs(5)), Err(StopReason::Cancelled));
+        assert_eq!(
+            interrupt.sleep(Duration::from_secs(5)),
+            Err(StopReason::Cancelled)
+        );
     }
 
     #[test]

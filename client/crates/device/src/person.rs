@@ -37,7 +37,11 @@ impl MonitorState {
 
 impl PersonMonitor {
     pub fn new(platform: Arc<dyn Platform>, overlay: Arc<dyn Overlay>) -> Self {
-        Self { platform, overlay, state: Arc::default() }
+        Self {
+            platform,
+            overlay,
+            state: Arc::default(),
+        }
     }
 
     /// Registers the running call for Esc twice until the returned value is dropped.
@@ -77,7 +81,8 @@ impl PersonMonitor {
         if state.watch.is_none() {
             let state_for_watch = Arc::downgrade(&self.state);
             let overlay = Arc::clone(&self.overlay);
-            let report = Arc::new(move |input| on_person_input(&state_for_watch, overlay.as_ref(), input));
+            let report =
+                Arc::new(move |input| on_person_input(&state_for_watch, overlay.as_ref(), input));
             state.watch = Some(self.platform.watch_person(report)?);
         }
         Ok(())
@@ -124,7 +129,9 @@ fn note_escape(state: &mut MonitorState, input: PersonInput) -> bool {
     match input {
         PersonInput::KeyDown(KeyKind::Escape) => {
             let now = Instant::now();
-            let twice = state.last_escape.is_some_and(|last| now.duration_since(last) < ESCAPE_TWICE_WITHIN);
+            let twice = state
+                .last_escape
+                .is_some_and(|last| now.duration_since(last) < ESCAPE_TWICE_WITHIN);
             state.last_escape = if twice { None } else { Some(now) };
             twice
         }

@@ -3,7 +3,7 @@ import Foundation
 import Observation
 import UIKit
 
-/// The signed-in state of the app and the one core `Client` behind it. Events from the core arrive on the core's
+/// The signed-in state of the app and the one `HubClient` behind it. Events from the core arrive on the core's
 /// threads, are queued, and are applied here on the main actor, one after another.
 @MainActor
 @Observable
@@ -13,12 +13,12 @@ final class Hub {
         case signedOut
         /// A login is saved but the server could not be asked whether it still holds.
         case unreachable(message: String)
-        case signedIn(User)
+        case signedIn(HubUser)
     }
 
     private(set) var phase: Phase = .starting
-    private(set) var connection: ConnectionState = .connecting
-    private(set) var meta: Meta?
+    private(set) var connection: HubConnectionState = .connecting
+    private(set) var meta: HubMeta?
     /// Set when Cloudflare Access wants a login before the server can be reached.
     var accessLogin: URL?
     /// Where a tapped notification leads; the root view consumes it.
@@ -27,7 +27,7 @@ final class Hub {
     let settings: SharedSettings
     let notifications = NotificationsModel()
     let devices: DevicesModel
-    private(set) var client: Client?
+    private(set) var client: HubClient?
     private var openConversations: [String: WeakConversation] = [:]
     private var eventTask: Task<Void, Never>?
 
@@ -56,7 +56,7 @@ final class Hub {
         } catch CoreError.SignedOut {
             phase = .signedOut
         } catch {
-            phase = .unreachable(message: error.localizedDescription)
+            phase = .unreachable(message: error.userMessage)
         }
     }
 
@@ -76,9 +76,15 @@ final class Hub {
         phase = .signedOut
     }
 
-    func finishAccessLogin(cookie: String) {
+    func finishAccessLogin(cookie: String) async {
         accessLogin = nil
-        client?.setAccessCookie(value: cookie)
+        guard let client else { return }
+        do {
+            try await client.setAccessCookie(value: cookie)
+            await refreshMeta()
+        } catch {
+            phase = .unreachable(message: error.userMessage)
+        }
     }
 
     func refreshMeta() async {
@@ -93,16 +99,17 @@ final class Hub {
 
     // MARK: Setup
 
-    private func makeClient(server: URL) throws -> Client {
+    private func makeClient(server: URL) throws -> HubClient {
         tearDown()
-        let (stream, continuation) = AsyncStream.makeStream(of: Event.self)
-        let config = ClientConfig(
+        let (stream, continuation) = AsyncStream.makeStream(of: HubEvent.self)
+        let config = HubConfig(
             server: server.absoluteString,
             dataDir: settings.dataDirectory.path(percentEncoded: false),
-            device: devices.thisDevice(push: .keep),
-            secrets: CoreSecrets(keychain: Keychain(accessGroup: settings.keychainGroup))
+            device: devices.thisDevice(push: .keep)
         )
-        let client = try Client(config: config, listener: EventRelay(continuation: continuation))
+        let client = try HubClient(
+            config: config, listener: EventRelay(continuation: continuation),
+            secrets: CoreSecrets(keychain: Keychain(accessGroup: settings.keychainGroup)))
         self.client = client
         eventTask = Task { [weak self] in
             for await event in stream { self?.handle(event) }
@@ -110,7 +117,7 @@ final class Hub {
         return client
     }
 
-    private func signedIn(_ user: User, with client: Client) {
+    private func signedIn(_ user: HubUser, with client: HubClient) {
         phase = .signedIn(user)
         devices.attach(client)
         notifications.attach(client)
@@ -129,13 +136,13 @@ final class Hub {
 
     // MARK: Events
 
-    private func handle(_ event: Event) {
+    private func handle(_ event: HubEvent) {
         switch event {
         case .connection(let state):
             connection = state
             if case .needsAccessLogin(let url) = state { accessLogin = URL(string: url) }
-        case .conversation(let id, let change):
-            conversation(id)?.apply(change)
+        case .conversation(let id, let page):
+            conversation(id)?.applyNewest(page)
         case .turn(let conversationID, let turn, let change):
             conversation(conversationID)?.apply(turn, change: change)
         case .notification(let notification):
@@ -143,8 +150,15 @@ final class Hub {
             LocalNotifier.announce(notification)
         case .devices(let list):
             devices.update(list)
-        case .session(let sessionEvent):
-            devices.handle(sessionEvent)
+        case .screenChanged(let session):
+            devices.remote?.screenChanged(session)
+        case .screenResized(let session, let size):
+            devices.remote?.screenResized(session, to: size)
+        case .sessionClosed(let session, let reason):
+            devices.remote?.sessionClosed(session, reason: reason)
+        case .hosting:
+            // While the app holds the connection it refuses every session (AppDeviceHost), so nobody is hosted here.
+            break
         case .assist(let assist, let assistEvent):
             devices.assistant?.handle(assistEvent, of: assist)
         case .signedOut:
@@ -168,14 +182,14 @@ private struct WeakConversation {
 }
 
 /// Hands the core's events to the main actor in the order they happened.
-private final class EventRelay: EventListener {
-    private let continuation: AsyncStream<Event>.Continuation
+private final class EventRelay: HubEventListener {
+    private let continuation: AsyncStream<HubEvent>.Continuation
 
-    init(continuation: AsyncStream<Event>.Continuation) {
+    init(continuation: AsyncStream<HubEvent>.Continuation) {
         self.continuation = continuation
     }
 
-    func onEvent(event: Event) {
+    func onEvent(event: HubEvent) {
         continuation.yield(event)
     }
 

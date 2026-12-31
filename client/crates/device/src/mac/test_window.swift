@@ -1,0 +1,160 @@
+// The window that mac/live_tests.rs works against, on a disposable Mac only. It reports what reaches it as one JSON
+// object per line on standard output and takes commands, one per line, on standard input.
+//
+// Reports: ready (with frames in global points, origin top left of the main display), down, up, rightdown, scroll,
+// key, text, send, field, flashed. Commands: flash, field, focus-field, focus-pad, quit.
+import AppKit
+
+func emit(_ object: [String: Any]) {
+    guard let data = try? JSONSerialization.data(withJSONObject: object), let line = String(data: data, encoding: .utf8) else { return }
+    print(line)
+    fflush(stdout)
+}
+
+/// A rectangle in global points with the origin at the top left of the main display, as CGEvent and AX use them.
+func globalFrame(of view: NSView) -> [Double] {
+    guard let window = view.window, let main = NSScreen.screens.first else { return [] }
+    let onScreen = window.convertToScreen(view.convert(view.bounds, to: nil))
+    return [onScreen.minX, main.frame.maxY - onScreen.maxY, onScreen.width, onScreen.height].map { Double($0) }
+}
+
+func modifiers(_ event: NSEvent) -> [String: Bool] {
+    let flags = event.modifierFlags
+    return ["cmd": flags.contains(.command), "shift": flags.contains(.shift), "ctrl": flags.contains(.control), "alt": flags.contains(.option)]
+}
+
+/// Clicks, drags, scrolling and keys; turns red on every press so the capture can see input take effect.
+final class Pad: NSView {
+    var pressed = false
+    var dragged = false
+
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        (pressed ? NSColor.systemRed : NSColor.systemBlue).setFill()
+        bounds.fill()
+    }
+
+    func location(_ event: NSEvent) -> [String: Any] {
+        let point = convert(event.locationInWindow, from: nil)
+        return ["x": Double(point.x), "y": Double(point.y), "clicks": event.clickCount]
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        dragged = false
+        pressed.toggle()
+        needsDisplay = true
+        emit(["ev": "down"].merging(location(event)) { a, _ in a })
+    }
+
+    override func mouseDragged(with event: NSEvent) { dragged = true }
+
+    override func mouseUp(with event: NSEvent) {
+        emit(["ev": "up", "dragged": dragged].merging(location(event)) { a, _ in a })
+    }
+
+    override func rightMouseDown(with event: NSEvent) { emit(["ev": "rightdown"].merging(location(event)) { a, _ in a }) }
+
+    override func scrollWheel(with event: NSEvent) {
+        emit(["ev": "scroll", "dx": Double(event.scrollingDeltaX), "dy": Double(event.scrollingDeltaY),
+              "inverted": event.isDirectionInvertedFromDevice])
+    }
+
+    override func keyDown(with event: NSEvent) { report(event, equivalent: false) }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard window?.firstResponder === self else { return false }
+        report(event, equivalent: true)
+        return true
+    }
+
+    func report(_ event: NSEvent, equivalent: Bool) {
+        let key: [String: Any] = ["ev": "key", "chars": event.charactersIgnoringModifiers ?? "", "code": Int(event.keyCode), "equivalent": equivalent]
+        emit(key.merging(modifiers(event)) { a, _ in a })
+    }
+}
+
+/// A strip that the "flash" command turns from black to white and back.
+final class Strip: NSView {
+    var on = false
+    override func draw(_ dirtyRect: NSRect) {
+        (on ? NSColor.white : NSColor.black).setFill()
+        bounds.fill()
+    }
+}
+
+final class Controller: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 420), styleMask: [.titled], backing: .buffered, defer: false)
+    let pad = Pad(frame: NSRect(x: 20, y: 20, width: 300, height: 200))
+    let strip = Strip(frame: NSRect(x: 340, y: 300, width: 280, height: 40))
+    let field = NSTextField(frame: NSRect(x: 340, y: 240, width: 280, height: 24))
+    let password = NSSecureTextField(frame: NSRect(x: 340, y: 200, width: 280, height: 24))
+    let send = NSButton(title: "Send", target: nil, action: nil)
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        window.title = "AgentHub device test"
+        window.level = .floating
+        let content = window.contentView!
+        // Pad and strip use flipped coordinates of their own; the content view's origin is bottom left.
+        pad.frame = NSRect(x: 20, y: 180, width: 300, height: 220)
+        for view in [pad, strip, field, password, send] as [NSView] { content.addSubview(view) }
+        field.placeholderString = "Name"
+        field.delegate = self
+        password.stringValue = "hunter2"
+        password.placeholderString = "Password"
+        send.frame = NSRect(x: 340, y: 150, width: 120, height: 32)
+        send.bezelStyle = .rounded
+        send.keyEquivalent = "\r"
+        send.target = self
+        send.action = #selector(sendPressed)
+        window.setFrameTopLeftPoint(NSPoint(x: 120, y: (NSScreen.screens.first?.frame.maxY ?? 900) - 80))
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeFirstResponder(field)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self.ready() }
+        Thread.detachNewThread { self.readCommands() }
+    }
+
+    func ready() {
+        emit([
+            "ev": "ready", "key": window.isKeyWindow, "active": NSApp.isActive, "scale": Double(window.backingScaleFactor),
+            "pad": globalFrame(of: pad), "strip": globalFrame(of: strip), "field": globalFrame(of: field),
+            "password": globalFrame(of: password), "send": globalFrame(of: send),
+        ])
+    }
+
+    @objc func sendPressed() { emit(["ev": "send"]) }
+
+    func controlTextDidChange(_ notification: Notification) { emit(["ev": "text", "value": field.stringValue]) }
+
+    func readCommands() {
+        while let line = readLine() {
+            DispatchQueue.main.async { self.run(line.trimmingCharacters(in: .whitespaces)) }
+        }
+        DispatchQueue.main.async { NSApp.terminate(nil) }
+    }
+
+    func run(_ command: String) {
+        switch command {
+        case "flash":
+            strip.on.toggle()
+            strip.needsDisplay = true
+            strip.displayIfNeeded()
+            emit(["ev": "flashed"])
+        case "field": emit(["ev": "field", "value": field.stringValue])
+        case "focus-field": window.makeFirstResponder(field)
+        case "focus-pad": window.makeFirstResponder(pad)
+        case "quit": NSApp.terminate(nil)
+        default: emit(["ev": "unknown", "command": command])
+        }
+    }
+}
+
+let app = NSApplication.shared
+let controller = Controller()
+app.delegate = controller
+app.setActivationPolicy(.regular)
+app.run()

@@ -1,4 +1,6 @@
-use objc2_core_graphics::{CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGMainDisplayID};
+use objc2_core_graphics::{
+    CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGMainDisplayID,
+};
 
 use crate::error::{DeviceError, Result};
 use crate::geometry::{Display, OsPoint, PxSize};
@@ -8,15 +10,26 @@ use crate::geometry::{Display, OsPoint, PxSize};
 pub(super) fn main_display() -> Result<Display> {
     let id = CGMainDisplayID();
     let bounds = CGDisplayBounds(id);
-    let mode = CGDisplayCopyDisplayMode(id).ok_or_else(|| DeviceError::os("CGDisplayCopyDisplayMode", "no mode for the main display"))?;
+    let mode = CGDisplayCopyDisplayMode(id).ok_or_else(|| {
+        DeviceError::os("CGDisplayCopyDisplayMode", "no mode for the main display")
+    })?;
     let width = CGDisplayMode::pixel_width(Some(&mode));
     let height = CGDisplayMode::pixel_height(Some(&mode));
     if width == 0 || height == 0 || bounds.size.width <= 0.0 {
-        return Err(DeviceError::os("CGDisplayBounds", "the main display has no size"));
+        return Err(DeviceError::os(
+            "CGDisplayBounds",
+            "the main display has no size",
+        ));
     }
     Ok(Display {
-        origin: OsPoint { x: bounds.origin.x, y: bounds.origin.y },
-        size: PxSize { width: width as u32, height: height as u32 },
+        origin: OsPoint {
+            x: bounds.origin.x,
+            y: bounds.origin.y,
+        },
+        size: PxSize {
+            width: width as u32,
+            height: height as u32,
+        },
         scale: width as f64 / bounds.size.width,
     })
 }

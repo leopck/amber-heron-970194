@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Rust core makes its own HTTPS connections. This applies to the House web view, which only ever opens the
+     server the person entered; that address may use plain HTTP only when it is a private one (ServerAddress in kit),
+     and a name such as a private IP cannot be listed here. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

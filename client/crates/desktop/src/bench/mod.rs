@@ -147,10 +147,9 @@ struct Report {
     rows: usize,
     generate: Duration,
     shown_after: Duration,
-    memory_turns: u64,
-    memory_loaded: u64,
-    memory_end: u64,
-    heap_end: Option<u64>,
+    memory_turns: MemoryAt,
+    memory_loaded: MemoryAt,
+    memory_end: MemoryAt,
     image_bytes: usize,
     images: usize,
 }
@@ -166,8 +165,8 @@ struct BenchRoot {
     started: Instant,
     generate: Duration,
     shown_after: Duration,
-    memory_turns: u64,
-    memory_loaded: u64,
+    memory_turns: MemoryAt,
+    memory_loaded: MemoryAt,
 }
 
 struct StreamState {
@@ -193,7 +192,7 @@ impl BenchRoot {
             }
             Step::Settling(n) if n < SETTLE_FRAMES => self.step = Step::Settling(n + 1),
             Step::Settling(_) => {
-                self.memory_loaded = process_memory_bytes();
+                self.memory_loaded = MemoryAt::now();
                 self.start_phase(0, cx);
             }
             Step::Running { phase, frame } if frame >= self.options.frames_per_phase => {
@@ -260,8 +259,7 @@ impl BenchRoot {
             shown_after: self.shown_after,
             memory_turns: self.memory_turns,
             memory_loaded: self.memory_loaded,
-            memory_end: process_memory_bytes(),
-            heap_end: heap_bytes(),
+            memory_end: MemoryAt::now(),
             image_bytes: images.used_bytes(),
             images: images.ready_count(),
         };
@@ -325,7 +323,7 @@ fn check_text_shaping(window: &Window, cx: &App) -> Result<(), NoGlyphs> {
             underline: None,
             strikethrough: None,
         };
-        let line = window.text_system().layout_line(sample, px(14.), &[run], None);
+        let line = window.text_system().layout_line(*sample, px(14.), &[run], None);
         if line.runs.iter().all(|r| r.glyphs.is_empty()) {
             return Err(NoGlyphs(sample));
         }
@@ -391,15 +389,39 @@ fn mib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
 }
 
+/// The process's memory at one moment.
+#[derive(Clone, Copy, Debug, Default)]
+struct MemoryAt {
+    footprint: u64,
+    heap: Option<u64>,
+}
+
+impl MemoryAt {
+    fn now() -> Self {
+        Self { footprint: process_memory_bytes(), heap: heap_bytes() }
+    }
+}
+
+impl std::fmt::Display for MemoryAt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:>5.0} MiB", mib(self.footprint))?;
+        match self.heap {
+            Some(heap) => write!(f, " / {:>5.0} MiB", mib(heap)),
+            None => write!(f, " / heap not measured"),
+        }
+    }
+}
+
 /// Prints the numbers, marking phases whose p99 is over the budget.
 fn print_report(r: &Report, phases: &[(Phase, Samples)]) {
     println!("agenthub --bench-scroll");
     println!("conversation: {} turns, {} rows", r.turns, r.rows);
     println!("generated and parsed off the drawing thread in {:.0} ms; first frame with rows after {:.0} ms", ms(r.generate), ms(r.shown_after));
-    println!("memory: {:.0} MiB with the turns in memory, {:.0} MiB with rows drawn, {:.0} MiB at the end; pictures {:.1} MiB in {} decoded", mib(r.memory_turns), mib(r.memory_loaded), mib(r.memory_end), mib(r.image_bytes as u64), r.images);
-    if let Some(heap) = r.heap_end {
-        println!("heap in use at the end (the app's own data): {:.0} MiB", mib(heap));
-    }
+    println!("memory (whole process / heap in use, i.e. the app's own data):");
+    println!("  turns generated     {}", r.memory_turns);
+    println!("  rows drawn          {}", r.memory_loaded);
+    println!("  end                 {}", r.memory_end);
+    println!("  pictures            {:.1} MiB in {} decoded", mib(r.image_bytes as u64), r.images);
     println!("budget: {:.0} ms per frame on the drawing thread", ms(BUDGET));
     for (phase, samples) in phases {
         println!("{}:", phase.name());
@@ -445,8 +467,8 @@ pub fn run(options: Options, cx: &mut App) {
                     started,
                     generate: Duration::ZERO,
                     shown_after: Duration::ZERO,
-                    memory_turns: 0,
-                    memory_loaded: 0,
+                    memory_turns: MemoryAt::default(),
+                    memory_loaded: MemoryAt::default(),
                 }
             })
         },
@@ -468,7 +490,7 @@ pub fn run(options: Options, cx: &mut App) {
         window
             .update(cx, |root, _, cx| {
                 root.generate = took;
-                root.memory_turns = process_memory_bytes();
+                root.memory_turns = MemoryAt::now();
                 root.model.update(cx, |model, cx| model.open(conversation, false, cx));
             })
             .ok();

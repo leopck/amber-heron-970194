@@ -6,22 +6,22 @@ import Observation
 @MainActor
 @Observable
 final class BrowseModel {
-    private(set) var projects: [Project] = []
-    private(set) var conversations: [Conversation] = []
-    private(set) var searchHits: [SearchHit] = []
+    private(set) var projects: [HubProject] = []
+    private(set) var conversations: [HubConversation] = []
+    private(set) var searchHits: [HubSearchHit] = []
     private(set) var problem: String?
     var projectID: String?
     var conversationID: String?
     var query = ""
 
-    private let client: Client
+    private let client: HubClient
 
-    init(client: Client) {
+    init(client: HubClient) {
         self.client = client
     }
 
-    var project: Project? { projects.first { $0.id == projectID } }
-    var conversation: Conversation? { conversations.first { $0.id == conversationID } }
+    var project: HubProject? { projects.first { $0.id == projectID } }
+    var conversation: HubConversation? { conversations.first { $0.id == conversationID } }
 
     func loadProjects() async {
         await attempt { projects = try await client.projects() }
@@ -54,7 +54,7 @@ final class BrowseModel {
         conversationID = conversation
     }
 
-    func open(_ hit: SearchHit) async {
+    func open(_ hit: HubSearchHit) async {
         await open(.conversation(project: hit.projectId, conversation: hit.conversationId))
     }
 
@@ -63,7 +63,7 @@ final class BrowseModel {
             try await work()
             problem = nil
         } catch {
-            problem = error.localizedDescription
+            problem = error.userMessage
         }
     }
 }

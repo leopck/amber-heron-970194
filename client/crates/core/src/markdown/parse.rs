@@ -201,7 +201,7 @@ impl OpenFence {
             Some(language) => highlight::highlight(language, &code, self.piece_carry),
             None => (Vec::new(), Carry::Nothing),
         };
-        let block = CodeBlock { lang: self.lang.clone(), text: code, spans, first_line: self.piece_first_line };
+        let block = CodeBlock { lang: self.lang.clone(), text: Arc::from(code), spans, first_line: self.piece_first_line };
         Some((Block::Code(block), carry))
     }
 }
@@ -341,7 +341,7 @@ impl Converter<'_, '_> {
             Tag::Table(align) => vec![Block::Table(self.table(&align))],
             Tag::HtmlBlock => {
                 let text = self.plain_text();
-                vec![Block::Paragraph(Inline { text: text.trim_end().to_string(), ..Inline::default() })]
+                vec![Block::Paragraph(Inline { text: Arc::from(text.trim_end()), ..Inline::default() })]
             }
             _ => {
                 self.skip_to_end();
@@ -457,7 +457,7 @@ fn code_block(lang: Option<String>, text: String) -> Block {
         Some(language) => highlight::highlight(language, &text, Carry::Nothing).0,
         None => Vec::new(),
     };
-    Block::Code(CodeBlock { lang, text, spans, first_line: 0 })
+    Block::Code(CodeBlock { lang, text: Arc::from(text), spans, first_line: 0 })
 }
 
 fn question(text: &str) -> Question {
@@ -472,7 +472,10 @@ fn question(text: &str) -> Question {
 
 #[derive(Default)]
 struct InlineBuilder {
-    inline: Inline,
+    text: String,
+    spans: Vec<Span>,
+    /// Link targets of the finished inline.
+    targets: Vec<String>,
     styles: Vec<Style>,
     links: Vec<Option<u32>>,
     /// Open inline tags, so an `End` can be told apart from the block's own.
@@ -549,8 +552,8 @@ impl InlineBuilder {
     }
 
     fn add_link(&mut self, url: String) -> u32 {
-        self.inline.links.push(url);
-        self.inline.links.len() as u32 - 1
+        self.targets.push(url);
+        self.targets.len() as u32 - 1
     }
 
     fn text(&mut self, text: &str, extra: Style) {
@@ -563,20 +566,20 @@ impl InlineBuilder {
         }
         let style = self.style().with(extra);
         let link = self.link();
-        let start = self.inline.text.len() as u32;
-        self.inline.text.push_str(text);
-        let end = self.inline.text.len() as u32;
+        let start = self.text.len() as u32;
+        self.text.push_str(text);
+        let end = self.text.len() as u32;
         if style == Style::PLAIN && link.is_none() {
             return;
         }
-        match self.inline.spans.last_mut() {
+        match self.spans.last_mut() {
             Some(last) if last.end == start && last.style == style && last.link == link => last.end = end,
-            _ => self.inline.spans.push(Span { start, end, style, link }),
+            _ => self.spans.push(Span { start, end, style, link }),
         }
     }
 
     fn into_inline(self) -> Inline {
-        self.inline
+        Inline { text: Arc::from(self.text), spans: self.spans, links: self.targets }
     }
 }
 
@@ -639,7 +642,7 @@ fn split_code(code: CodeBlock) -> Vec<Block> {
             let spans = clip(&code.spans, start, end, |t, s, e| Token { start: s, end: e, ..*t });
             Block::Code(CodeBlock {
                 lang: code.lang.clone(),
-                text: code.text[start..end].to_string(),
+                text: Arc::from(&code.text[start..end]),
                 spans,
                 first_line: code.first_line + (index * MAX_BLOCK_LINES) as u32,
             })
@@ -651,7 +654,7 @@ fn split_lines(inline: &Inline) -> Vec<Inline> {
     line_groups(&inline.text)
         .into_iter()
         .map(|(start, end)| Inline {
-            text: inline.text[start..end].to_string(),
+            text: Arc::from(&inline.text[start..end]),
             spans: clip(&inline.spans, start, end, |s, a, b| Span { start: a, end: b, ..*s }),
             links: inline.links.clone(),
         })
@@ -758,7 +761,7 @@ mod tests {
         let doc = Document::parse(SAMPLE);
         assert_eq!(kinds(&doc), ["h", "p", "list", "quote", "table", "hr", "img", "code", "q"]);
         let Block::Paragraph(inline) = &*doc.blocks()[1] else { panic!() };
-        assert_eq!(inline.text, "Some bold and it with code and a link.");
+        assert_eq!(&*inline.text, "Some bold and it with code and a link.");
         let styled = |s: &Span| (&inline.text[s.start as usize..s.end as usize], s.style);
         let spans: Vec<_> = inline.spans.iter().map(styled).collect();
         assert_eq!(spans, [("bold", Style::BOLD), ("it", Style::ITALIC), ("code", Style::CODE), ("a link", Style::LINK)]);
@@ -815,7 +818,7 @@ mod tests {
     fn a_half_written_closing_fence_is_not_shown_as_code() {
         let mut doc = Document::parse("```\nline\n``");
         let Block::Code(code) = &*doc.blocks()[0] else { panic!() };
-        assert_eq!(code.text, "line\n");
+        assert_eq!(&*code.text, "line\n");
         doc.push("`\nafter");
         assert_eq!(kinds(&doc), ["code", "p"]);
     }

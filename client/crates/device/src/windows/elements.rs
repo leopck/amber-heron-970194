@@ -44,6 +44,8 @@ pub struct UiaElement {
 fn role_of(control_type: i32, password: bool) -> Option<Role> {
     use control_type::*;
     let role = match control_type {
+        // A split button's main part acts at once ("Send" with a drop-down beside it), so it must count as a button
+        // for the check of consequential labels.
         BUTTON | SPLIT_BUTTON | HEADER_ITEM => Role::Button,
         CHECK_BOX => Role::CheckBox,
         COMBO_BOX => Role::ComboBox,

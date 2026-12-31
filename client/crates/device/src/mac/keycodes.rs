@@ -152,13 +152,23 @@ mod tests {
 
     #[test]
     fn no_two_keys_share_a_number() {
-        let numbers: Vec<u16> = KeyCode::ALL.iter().filter_map(|&key| virtual_key(key)).collect();
+        let numbers: Vec<u16> = KeyCode::ALL
+            .iter()
+            .filter_map(|&key| virtual_key(key))
+            .collect();
         assert_eq!(numbers.iter().collect::<HashSet<_>>().len(), numbers.len());
     }
 
     #[test]
     fn only_keys_missing_from_mac_keyboards_have_no_number() {
-        let missing: Vec<KeyCode> = KeyCode::ALL.iter().copied().filter(|&key| virtual_key(key).is_none()).collect();
-        assert_eq!(missing, vec![KeyCode::ScrollLock, KeyCode::Pause, KeyCode::PrintScreen]);
+        let missing: Vec<KeyCode> = KeyCode::ALL
+            .iter()
+            .copied()
+            .filter(|&key| virtual_key(key).is_none())
+            .collect();
+        assert_eq!(
+            missing,
+            vec![KeyCode::ScrollLock, KeyCode::Pause, KeyCode::PrintScreen]
+        );
     }
 }

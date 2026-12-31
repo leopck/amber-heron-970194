@@ -1,5 +1,6 @@
 package com.agenthub.kit.control
 
+import com.agenthub.kit.AnswerElement
 import com.agenthub.kit.PixelSize
 
 /** A rectangle in display pixels, right and bottom exclusive (as Android's `Rect`). */
@@ -53,10 +54,11 @@ data class ScreenElement(
 ) {
     val isPressable: Boolean get() = role in PRESSABLE_ROLES
 
-    /** The centre in pixels of a picture of the whole display that is `picture` large. */
-    fun centreIn(display: PixelSize, picture: PixelSize): Pair<Int, Int> {
-        val centre = bounds.centre
-        return Pair((centre.x * picture.width / display.width).toInt(), (centre.y * picture.height / display.height).toInt())
+    /** The element as an agent gets it: top left corner and size in captured pixels. */
+    fun toAnswer(geometry: CaptureGeometry): AnswerElement {
+        val (x, y) = geometry.toCapture(DisplayPoint(bounds.left.toFloat(), bounds.top.toFloat()))
+        val (right, bottom) = geometry.toCapture(DisplayPoint(bounds.right.toFloat(), bounds.bottom.toFloat()))
+        return AnswerElement(id, role, label, value, focused, x, y, maxOf(1, right - x), maxOf(1, bottom - y))
     }
 
     companion object {

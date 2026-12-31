@@ -12,7 +12,8 @@ ROOT = pathlib.Path(__file__).resolve().parent
 PROJECT = ROOT / "AgentHub.xcodeproj"
 
 APP, BROADCAST, UITESTS = "AgentHub", "AgentHubBroadcast", "AgentHubUITests"
-# Folders compiled by each target. Shared is code of both the app and its extension; Core/Swift holds the UniFFI bindings that scripts/build-core.sh generates.
+# Folders compiled by each target. Shared is code of both the app and its extension; Core/Swift holds the UniFFI
+# bindings that scripts/build-core.sh generates.
 TARGET_FOLDERS = {APP: ["App", "Shared", "Core/Swift"], BROADCAST: ["Broadcast", "Shared", "Core/Swift"], UITESTS: ["UITests"]}
 CONFIG_FILES = ["Base.xcconfig", "App.xcconfig", "Broadcast.xcconfig", "UITests.xcconfig"]
 SUPPORT_FILES = ["App-Info.plist", "App.entitlements", "AppPush.entitlements", "Broadcast-Info.plist", "Broadcast.entitlements"]

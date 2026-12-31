@@ -12,7 +12,6 @@ slices=${1:-all}
 ios=$(cd "$(dirname "$0")/.." && pwd)
 client=$(cd "$ios/.." && pwd)
 target_dir=${CARGO_TARGET_DIR:-$HOME/.cache/agenthub-client/target-ios}
-tools=${AGENTHUB_TOOLS:-$HOME/.cache/agenthub-client/tools}
 profile=${CORE_PROFILE:-release}
 crate=agenthub_core
 work=$(mktemp -d)
@@ -25,14 +24,6 @@ device) triples="aarch64-apple-ios" ;;
 *) echo "usage: $0 [all|simulator|device]" >&2; exit 2 ;;
 esac
 
-# The generator must be the same UniFFI version as the core's dependency.
-uniffi_version=$(cargo metadata --manifest-path "$client/Cargo.toml" --format-version 1 --locked |
-  jq -r '.packages[] | select(.name == "uniffi") | .version')
-bindgen="$tools/bin/uniffi-bindgen-swift"
-if [ ! -x "$bindgen" ] || [ "$("$bindgen" --version | awk '{print $2}')" != "$uniffi_version" ]; then
-  cargo install --locked --root "$tools" uniffi --version "=$uniffi_version" --features cli --bin uniffi-bindgen-swift
-fi
-
 for triple in $triples; do
   IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build --manifest-path "$client/Cargo.toml" --locked -p agenthub-core \
     --features bindings --lib --profile "$profile" --target "$triple" --target-dir "$target_dir"
@@ -41,10 +32,13 @@ done
 first_triple=${triples%% *}
 library_dir() { echo "$target_dir/$1/$([ "$profile" = dev ] && echo debug || echo "$profile")"; }
 
+# The core's own `uniffi-bindgen` reads the exported API from the built library, so the Swift always matches it.
 mkdir -p "$work/headers" "$ios/Core/Swift"
-"$bindgen" --swift-sources --headers --modulemap --module-name AgentHubCoreFFI --modulemap-filename module.modulemap \
-  "$(library_dir "$first_triple")/lib$crate.a" "$work/generated"
-mv "$work/generated"/*.h "$work/generated/module.modulemap" "$work/headers/"
+cargo run --manifest-path "$client/Cargo.toml" --locked --release -p agenthub-core --features bindgen --bin uniffi-bindgen \
+  --target-dir "$target_dir" -- \
+  generate --library "$(library_dir "$first_triple")/lib$crate.a" --language swift --out-dir "$work/generated"
+mv "$work/generated"/*.h "$work/headers/"
+mv "$work/generated"/*.modulemap "$work/headers/module.modulemap"
 rm -f "$ios/Core/Swift"/*.swift
 mv "$work/generated"/*.swift "$ios/Core/Swift/"
 

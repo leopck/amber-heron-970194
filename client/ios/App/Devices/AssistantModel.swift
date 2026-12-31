@@ -19,15 +19,15 @@ final class AssistantModel {
         var text: String
     }
 
-    let device: Device
+    let device: HubDevice
     private(set) var entries: [Entry] = []
     private(set) var isWorking = false
     private(set) var assistID: String?
     var draft = ""
     var accountID: String?
-    private let client: Client
+    private let client: HubClient
 
-    init(device: Device, client: Client) {
+    init(device: HubDevice, client: HubClient) {
         self.device = device
         self.client = client
     }
@@ -40,24 +40,24 @@ final class AssistantModel {
         isWorking = true
         do {
             if let assistID {
-                try await client.assistSay(assist: assistID, text: text)
+                try client.assistSay(assist: assistID, text: text)
             } else {
                 assistID = try await client.assistStart(device: device.id, account: accountID, model: nil, text: text)
             }
         } catch {
-            entries.append(Entry(kind: .problem, text: error.localizedDescription))
+            entries.append(Entry(kind: .problem, text: error.userMessage))
             isWorking = false
         }
     }
 
-    func stop() async {
+    func stop() {
         guard let assistID else { return }
-        do { try await client.assistStop(assist: assistID) } catch {
-            entries.append(Entry(kind: .problem, text: error.localizedDescription))
+        do { try client.assistStop(assist: assistID) } catch {
+            entries.append(Entry(kind: .problem, text: error.userMessage))
         }
     }
 
-    func handle(_ event: AssistEvent, of assist: String) {
+    func handle(_ event: HubAssistEvent, of assist: String) {
         guard assist == assistID else { return }
         switch event {
         case .started:

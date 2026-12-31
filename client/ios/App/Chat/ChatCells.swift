@@ -77,7 +77,7 @@ final class PromptCell: ChatCell {
         ])
     }
 
-    func show(prompt: String, attachments: [Attachment]) {
+    func show(prompt: String, attachments: [HubAttachment]) {
         let files = attachments.map { "📎 \($0.name)" }.joined(separator: "\n")
         label.text = files.isEmpty ? prompt : "\(prompt)\n\(files)"
     }
@@ -96,7 +96,7 @@ final class HeaderCell: ChatCell {
         pin(row)
     }
 
-    func show(label text: String, model: String?, status: Status) {
+    func show(label text: String, model: String?, status: HubStatus) {
         label.text = [text, model].compactMap { $0 }.joined(separator: " · ") + (status.isFinished ? "" : " — \(status.label)")
         if status.isFinished { spinner.stopAnimating() } else { spinner.startAnimating() }
     }

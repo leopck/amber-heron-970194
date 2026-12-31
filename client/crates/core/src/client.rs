@@ -10,7 +10,7 @@ use url::Url;
 
 use crate::api::{
     Account, Attachment, Conversation, Device, Image, Meta, NotificationFilter, NotificationList, Part, PixelFormat, Project,
-    SearchHit, Turn, TurnPage, User,
+    SearchHit, Turn, TurnPage, TurnSummary, User,
 };
 use crate::config::{ClientConfig, PushRegistration};
 use crate::device::RemoteScreen;
@@ -310,6 +310,48 @@ impl Client {
         .await
     }
 
+    /// Every stored turn of the conversation, oldest first, without content. Missing history is fetched in the
+    /// background; [`ConversationChange::IndexGrew`] says when to ask again.
+    pub async fn turn_index(&self, conversation: &str) -> Result<Vec<TurnSummary>> {
+        let conversation = conversation.to_string();
+        let shared = self.shared();
+        self.spawn(async move {
+            let id = conversation.clone();
+            let rows = shared.on_blocking(move |store| store.index(&id)).await?;
+            tokio::spawn(fetch_history(shared.clone(), conversation));
+            Ok(rows
+                .into_iter()
+                .map(|r| TurnSummary { id: r.id, created_at: r.created_at, weight: r.weight, status: turns::status(&r.status) })
+                .collect())
+        })
+        .await
+    }
+
+    /// These turns, in the order asked: from the local store, and from the server for any it lacks.
+    pub async fn turns(&self, ids: &[String]) -> Result<Vec<Arc<Turn>>> {
+        let ids = ids.to_vec();
+        let shared = self.shared();
+        self.spawn(async move {
+            let wanted = ids.clone();
+            let mut found = shared.on_blocking(move |store| store.turns_by_id(&wanted)).await?;
+            let missing: Vec<&String> = ids.iter().filter(|id| !found.iter().any(|t| t["id"].as_str() == Some(id.as_str()))).collect();
+            let mut fetched = Vec::new();
+            for id in missing {
+                fetched.push(shared.http().get::<Value>(&format!("/api/turns/{id}")).await?);
+            }
+            if !fetched.is_empty() {
+                let saved = fetched.clone();
+                shared.on_blocking(move |store| store.save_turns(&saved)).await?;
+                found.extend(fetched);
+            }
+            let parsed = tokio::task::spawn_blocking(move || turns_from_json(&found)).await.map_err(|e| Error::Store(e.to_string()))?;
+            let ordered: Vec<Arc<Turn>> = ids.iter().filter_map(|id| parsed.iter().find(|t| t.id == *id).cloned()).collect();
+            shared.follow_running(&ordered);
+            Ok(ordered)
+        })
+        .await
+    }
+
     /// Sends a message on `accounts` (account ids; none: the person's first account) with uploaded `attachments`.
     /// The new turn is followed live.
     pub async fn send(&self, conversation: &str, prompt: &str, accounts: &[String], attachments: &[String]) -> Result<Arc<Turn>> {
@@ -479,6 +521,52 @@ impl Client {
     pub fn assist_stop(&self, assist: &str) -> Result<()> {
         self.inner.shared.socket.assist_stop(assist)
     }
+}
+
+/// Pages of history the server sends at most.
+const HISTORY_PAGE: usize = 200;
+
+/// Brings the conversation's history into the store, newest first: until the pages reach turns already stored
+/// (once the whole history was stored before), or the first turn.
+async fn fetch_history(shared: Arc<Shared>, id: String) {
+    if let Err(e) = fetch_history_pages(&shared, &id).await {
+        log::info!("the history of conversation {id} could not be fetched: {e}");
+    }
+}
+
+async fn fetch_history_pages(shared: &Arc<Shared>, id: &str) -> Result<()> {
+    let complete_before = { let id = id.to_string(); shared.on_blocking(move |store| store.is_history_complete(&id)).await? };
+    let mut before: Option<String> = None;
+    let mut grew = false;
+    loop {
+        let anchor = before.as_ref().map(|b| format!("&before={b}")).unwrap_or_default();
+        let answer: Value = shared.http().get(&format!("/api/conversations/{id}/turns?limit={HISTORY_PAGE}{anchor}")).await?;
+        let rows = array(&answer, "turns");
+        let has_more = answer["hasMore"].as_bool().unwrap_or(false);
+        let first = rows.first().and_then(|t| t["id"].as_str()).map(str::to_string);
+        let saved = rows.clone();
+        let (new_rows, reached_stored) = shared
+            .on_blocking(move |store| {
+                let known: Vec<bool> = saved.iter().map(|t| store.has_turn(t["id"].as_str().unwrap_or_default())).collect::<Result<_>>()?;
+                store.save_turns(&saved)?;
+                Ok((known.iter().filter(|k| !**k).count(), known.iter().any(|k| *k)))
+            })
+            .await?;
+        grew |= new_rows > 0;
+        if !has_more {
+            let id = id.to_string();
+            shared.on_blocking(move |store| store.mark_history_complete(&id)).await?;
+            break;
+        }
+        if (complete_before && reached_stored) || first.is_none() {
+            break;
+        }
+        before = first;
+    }
+    if grew {
+        shared.live.events.as_ref()(Event::Conversation { id: id.to_string(), change: ConversationChange::IndexGrew });
+    }
+    Ok(())
 }
 
 /// Fetches a conversation's newest turns, keeps them, tells the app, and follows the running ones.

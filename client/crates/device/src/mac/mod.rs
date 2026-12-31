@@ -4,6 +4,8 @@ mod display;
 mod elements;
 mod input;
 mod keycodes;
+#[cfg(test)]
+mod live_tests;
 mod open;
 mod permissions;
 mod watch;
@@ -13,7 +15,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::error::Result;
 use crate::geometry::Display;
 use crate::platform::{
-    CaptureStream, Focus, Foreground, FrameReceiver, OpenTarget, OsInput, Permission, Permissions, PersonInput, PersonWatch, Platform,
+    CaptureStream, Focus, Foreground, FrameReceiver, OpenTarget, OsInput, Permission, Permissions,
+    PersonInput, PersonWatch, Platform,
 };
 
 pub(crate) struct MacPlatform {
@@ -22,7 +25,9 @@ pub(crate) struct MacPlatform {
 
 impl MacPlatform {
     pub fn new() -> Self {
-        Self { injector: Mutex::new(input::Injector::default()) }
+        Self {
+            injector: Mutex::new(input::Injector::default()),
+        }
     }
 }
 
@@ -39,7 +44,11 @@ impl Platform for MacPlatform {
         display::main_display()
     }
 
-    fn start_capture(&self, display: &Display, frames: Arc<dyn FrameReceiver>) -> Result<Box<dyn CaptureStream>> {
+    fn start_capture(
+        &self,
+        display: &Display,
+        frames: Arc<dyn FrameReceiver>,
+    ) -> Result<Box<dyn CaptureStream>> {
         Ok(Box::new(capture::MacCapture::start(display, frames)?))
     }
 
@@ -60,7 +69,10 @@ impl Platform for MacPlatform {
         open::open(target)
     }
 
-    fn watch_person(&self, report: Arc<dyn Fn(PersonInput) + Send + Sync>) -> Result<Box<dyn PersonWatch>> {
+    fn watch_person(
+        &self,
+        report: Arc<dyn Fn(PersonInput) + Send + Sync>,
+    ) -> Result<Box<dyn PersonWatch>> {
         Ok(Box::new(watch::EventTapWatch::start(report)?))
     }
 }

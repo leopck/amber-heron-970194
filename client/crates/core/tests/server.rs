@@ -1,0 +1,161 @@
+#![cfg(unix)]
+//! The client against a real local AgentHub (see tests/common). Each test boots its own server.
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use agenthub_core::api::{NotificationFilter, Part, PixelFormat, Status};
+use agenthub_core::{ConversationChange, Error, Event, TurnChange};
+use common::{Server, client, client_in, device, sign_in, words};
+
+const TURN_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn answer_text(turn: &agenthub_core::api::Turn) -> String {
+    turn.responses
+        .iter()
+        .flat_map(|r| r.parts.iter())
+        .find_map(|p| match p {
+            Part::Text { id, text, .. } if id == "answer" => Some(text.to_string()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signs_in_keeps_the_login_and_signs_out() {
+    let server = Server::start();
+    let (client, events, data_dir) = client(&server, "a", device("core-test-device-a", "A"));
+    assert!(!client.is_signed_in());
+    assert!(matches!(client.me().await, Err(Error::SignedOut)));
+    sign_in(&client).await;
+    assert_eq!(client.me().await.unwrap().username, common::ADMIN);
+    let session_file = data_dir.join("secrets/session");
+    let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&session_file).unwrap().permissions());
+    assert_eq!(mode & 0o777, 0o600);
+    drop(client);
+
+    let (again, _) = client_in(&server, &data_dir, device("core-test-device-a", "A"));
+    assert!(again.is_signed_in(), "the saved login is restored");
+    assert_eq!(again.me().await.unwrap().username, common::ADMIN);
+    let meta = again.meta().await.unwrap();
+    assert!(meta.accounts.iter().any(|a| a.provider == "claude"));
+    again.logout().await.unwrap();
+    assert!(!again.is_signed_in());
+    assert!(!session_file.exists());
+    drop(events);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_live_stream_loses_and_repeats_nothing() {
+    let server = Server::start();
+    let (client, events, _) = client(&server, "a", device("core-test-device-a", "A"));
+    sign_in(&client).await;
+    let project = client.create_project("Core test").await.unwrap();
+    let conversation = client.create_conversation(&project.id, None).await.unwrap();
+    let turn = client.send(&conversation.id, "chunks=60 delay=40", &[], &[]).await.unwrap();
+
+    let mut replaced = 0;
+    let mut texts = Vec::new();
+    let mut cut = false;
+    let finished = events.wait_for("the turn to finish", TURN_TIMEOUT, |event| {
+        let Event::Turn { turn: current, change, .. } = event else { return None };
+        if current.id != turn.id {
+            return None;
+        }
+        let text = answer_text(current);
+        if !cut && text.contains("w010") {
+            server.drop_streams();
+            cut = true;
+        }
+        match change {
+            TurnChange::Replaced => replaced += 1,
+            TurnChange::Finished(status) => return Some((status.clone(), current.clone())),
+            TurnChange::Parts(_) => {}
+        }
+        texts.push(text);
+        None
+    });
+    assert!(cut, "the stream was cut while the turn ran");
+    assert!(server.log().contains("dropping 1 stream connection"), "the server cut a stream:\n{}", server.log());
+    assert_eq!(finished.0, Status::Done);
+    assert_eq!(answer_text(&finished.1), words(60));
+    // Every state the app saw is a prefix of the answer: nothing lost, nothing twice.
+    let full = words(60);
+    for text in &texts {
+        assert!(full.starts_with(text.as_str()), "not a prefix of the answer: {text:?}");
+    }
+    // The first snapshot on connect and the final one: a reconnect that had to start over would add one.
+    assert_eq!(replaced, 2, "the reconnect resumed instead of starting over");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversation_opens_from_the_store_then_from_the_server() {
+    let server = Server::start();
+    let (client, events, data_dir) = client(&server, "a", device("core-test-device-a", "A"));
+    sign_in(&client).await;
+    let project = client.create_project("Store").await.unwrap();
+    let conversation = client.create_conversation(&project.id, Some("Kept")).await.unwrap();
+    for n in [3, 4] {
+        let turn = client.send(&conversation.id, &format!("chunks={n} delay=5"), &[], &[]).await.unwrap();
+        events.wait_for("the turn to finish", TURN_TIMEOUT, |e| match e {
+            Event::Turn { turn: t, change: TurnChange::Finished(_), .. } if t.id == turn.id => Some(()),
+            _ => None,
+        });
+    }
+    assert!(client.projects().await.unwrap().iter().any(|p| p.id == project.id));
+    assert_eq!(client.conversations(&project.id).await.unwrap()[0].title, "Kept");
+    drop(client);
+
+    let (again, events) = client_in(&server, &data_dir, device("core-test-device-a", "A"));
+    let local = again.open_conversation(&conversation.id).await.unwrap();
+    let texts: Vec<String> = local.turns.iter().map(|t| answer_text(t)).collect();
+    assert_eq!(texts, [words(3), words(4)], "the finished turns come from the local store at once");
+    let newest = events.wait_for("the server's page", TURN_TIMEOUT, |e| match e {
+        Event::Conversation { id, change: ConversationChange::Newest(page) } if *id == conversation.id => Some(page.clone()),
+        _ => None,
+    });
+    assert_eq!(newest.turns.len(), 2);
+    assert!(!newest.has_more);
+    let earlier = again.earlier_turns(&conversation.id, &newest.turns[1].id).await.unwrap();
+    assert_eq!(earlier.turns.iter().map(|t| t.id.clone()).collect::<Vec<_>>(), [newest.turns[0].id.clone()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_a_file_and_shows_its_picture() {
+    let server = Server::start();
+    let (client, _events, data_dir) = client(&server, "a", device("core-test-device-a", "A"));
+    sign_in(&client).await;
+    let project = client.create_project("Files").await.unwrap();
+    let conversation = client.create_conversation(&project.id, None).await.unwrap();
+    let picture = image::RgbaImage::from_fn(300, 150, |x, _| image::Rgba([(x % 256) as u8, 10, 20, 255]));
+    let path = data_dir.join("picture.png");
+    picture.save(&path).unwrap();
+    let size = std::fs::metadata(&path).unwrap().len();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let progress = seen.clone();
+    let attachment = client.upload(&conversation.id, &path, move |sent| progress.lock().unwrap().push(sent)).await.unwrap();
+    assert_eq!((attachment.name.as_str(), attachment.size), ("picture.png", size));
+    assert_eq!(seen.lock().unwrap().last(), Some(&size));
+
+    let preview = attachment.preview_url.clone().expect("a PNG has a preview");
+    let shown = client.image(&preview, 100, PixelFormat::Bgra).await.unwrap();
+    assert_eq!((shown.width, shown.height, shown.pixels.len()), (100, 50, 100 * 50 * 4));
+    let turn = client.send(&conversation.id, "chunks=2 delay=5", &[], std::slice::from_ref(&attachment.id)).await.unwrap();
+    assert_eq!(turn.attachments.iter().map(|a| a.id.clone()).collect::<Vec<_>>(), [attachment.id]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lists_notifications_and_searches() {
+    let server = Server::start();
+    let (client, _events, _) = client(&server, "a", device("core-test-device-a", "A"));
+    sign_in(&client).await;
+    let project = client.create_project("Search").await.unwrap();
+    let conversation = client.create_conversation(&project.id, Some("Findable title")).await.unwrap();
+    let hits = client.search("Findable").await.unwrap();
+    assert_eq!(hits.iter().map(|h| h.conversation_id.clone()).collect::<Vec<_>>(), [conversation.id]);
+    let list = client.notifications(NotificationFilter::All).await.unwrap();
+    assert_eq!(list.unread as usize, list.items.iter().filter(|n| !n.read).count());
+    client.read_all_notifications().await.unwrap();
+    assert_eq!(client.notifications(NotificationFilter::Unread).await.unwrap().unread, 0);
+}

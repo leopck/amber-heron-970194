@@ -1,9 +1,10 @@
 //! Tests against the real desktop: they capture the screen, move the pointer, type and read UI Automation, all in a test
 //! window this file opens. They are ignored by default and run only on a disposable Windows machine (the CI runner):
 //!
-//!   cargo test -p agenthub-device --lib windows::live_tests -- --ignored --test-threads=1
+//!   AGENTHUB_DEVICE_LIVE_TESTS=disposable-runner cargo test -p agenthub-device --lib windows::live_tests -- --ignored --test-threads=1
 //!
-//! One at a time, because they share the one pointer, keyboard focus and screen.
+//! One at a time, because they share the one pointer, keyboard focus and screen. Without that environment variable they
+//! refuse to start, so `--ignored` alone on someone's own PC does not take over their mouse and keyboard.
 
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
@@ -32,6 +33,17 @@ use crate::keys::KeyCode;
 use crate::platform::{MouseButton, OsInput, PersonInput};
 
 const SETTLE: Duration = Duration::from_secs(3);
+const LIVE_TESTS_VARIABLE: &str = "AGENTHUB_DEVICE_LIVE_TESTS";
+const DISPOSABLE_RUNNER: &str = "disposable-runner";
+
+/// Stops the test unless the machine was declared disposable: these tests move the pointer, type and capture the screen.
+fn require_disposable_machine() {
+    let value = std::env::var(LIVE_TESTS_VARIABLE).unwrap_or_default();
+    assert_eq!(
+        value, DISPOSABLE_RUNNER,
+        "these tests take over the mouse, keyboard and screen; run them only on a disposable machine with {LIVE_TESTS_VARIABLE}={DISPOSABLE_RUNNER}"
+    );
+}
 const TITLE: &str = "AgentHub device test";
 const SECRET: &str = "hunter2";
 
@@ -58,6 +70,7 @@ struct TestWindow {
     thread: Option<JoinHandle<()>>,
     field: isize,
     password: isize,
+    send: isize,
 }
 
 fn hwnd(raw: isize) -> HWND {
@@ -85,7 +98,7 @@ fn child(parent: HWND, class: PCWSTR, text: &str, style: i32, x: i32) -> HWND {
     }
 }
 
-fn run_window(created: mpsc::SyncSender<(u32, isize, isize)>) {
+fn run_window(created: mpsc::SyncSender<(u32, isize, isize, isize)>) {
     // SAFETY: registers a class and creates windows owned by this thread, then pumps their messages until WM_QUIT.
     unsafe {
         let instance = GetModuleHandleW(PCWSTR::null()).expect("module handle");
@@ -108,10 +121,10 @@ fn run_window(created: mpsc::SyncSender<(u32, isize, isize)>) {
         .expect("the test window is created");
         let field = child(window, w!("EDIT"), "", ES_AUTOHSCROLL, 10);
         let password = child(window, w!("EDIT"), SECRET, ES_PASSWORD | ES_AUTOHSCROLL, 170);
-        child(window, w!("BUTTON"), "Send", 0, 330);
+        let send = child(window, w!("BUTTON"), "Send", 0, 330);
         let _ = ShowWindow(window, SW_SHOW);
         let _ = SetForegroundWindow(window);
-        created.send((GetCurrentThreadId(), field.0 as isize, password.0 as isize)).expect("the test waits");
+        created.send((GetCurrentThreadId(), field.0 as isize, password.0 as isize, send.0 as isize)).expect("the test waits");
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&message);
@@ -123,10 +136,11 @@ fn run_window(created: mpsc::SyncSender<(u32, isize, isize)>) {
 
 impl TestWindow {
     fn open() -> Self {
+        require_disposable_machine();
         let (created_tx, created_rx) = mpsc::sync_channel(1);
         let thread = std::thread::spawn(move || run_window(created_tx));
-        let (thread_id, field, password) = created_rx.recv().expect("the window thread reports its window");
-        let test_window = Self { thread_id, thread: Some(thread), field, password };
+        let (thread_id, field, password, send) = created_rx.recv().expect("the window thread reports its window");
+        let test_window = Self { thread_id, thread: Some(thread), field, password, send };
         // Clicking the window makes it the foreground window even when this process was not allowed to take focus.
         test_window.click(test_window.field);
         test_window
@@ -198,13 +212,27 @@ fn ui_automation_lists_the_controls_and_never_a_password() {
     let foreground = Automation::default().foreground(display, 150).expect("UI Automation answers");
     assert_eq!(foreground.title.as_deref(), Some(TITLE));
     let find = |role: Role| foreground.elements.iter().find(|element| element.role == role);
-    let button = find(Role::Button).expect("the button is listed");
-    assert_eq!(button.label, "Send");
-    assert!(button.frame.w > 0.0 && button.frame.h > 0.0);
+    // The title bar's Minimize, Maximize and Close are buttons too.
+    let send = foreground.elements.iter().find(|element| element.role == Role::Button && element.label == "Send");
+    let send = send.expect("the Send button is listed");
+    assert!(send.frame.w > 0.0 && send.frame.h > 0.0);
     assert_eq!(find(Role::TextField).expect("the text field is listed").value.as_deref(), Some("visible text"));
     let password = find(Role::PasswordField).expect("the password field is listed");
     assert_eq!(password.value, None);
     assert!(!format!("{foreground:?}").contains(SECRET));
+}
+
+#[test]
+#[ignore = "needs a Windows desktop; see the module documentation"]
+fn focus_names_the_focused_button_and_this_executable() {
+    let window = TestWindow::open();
+    window.click(window.send);
+    let automation = Automation::default();
+    assert!(eventually(|| automation.focus().is_ok_and(|focus| focus.focused_button.as_deref() == Some("Send"))));
+    let focus = automation.focus().expect("UI Automation answers");
+    assert!(focus.executable.is_some_and(|exe| exe.to_lowercase().ends_with(".exe")));
+    window.click(window.field);
+    assert!(eventually(|| automation.focus().is_ok_and(|focus| focus.focused_button.is_none())));
 }
 
 #[test]
@@ -262,6 +290,7 @@ fn capture_delivers_the_whole_screen_first_and_then_what_changed() {
 #[test]
 #[ignore = "needs a Windows desktop; see the module documentation"]
 fn the_start_menu_lists_notepad() {
+    require_disposable_machine();
     let apps = super::apps::on_shell_thread(super::apps::installed_apps).expect("the Apps folder can be listed");
     let names: Vec<&str> = apps.iter().map(|app| app.name.as_str()).collect();
     assert!(super::app_names::best_app("notepad", names.iter().copied()).is_some(), "apps: {names:?}");

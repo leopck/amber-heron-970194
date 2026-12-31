@@ -19,6 +19,9 @@ pub(super) fn open(target: &OpenTarget) -> Result<()> {
     }
     match target {
         OpenTarget::App(name) => Err(DeviceError::AppNotFound(name.clone())),
-        OpenTarget::Web(_) => Err(DeviceError::os("open", String::from_utf8_lossy(&output.stderr).trim())),
+        OpenTarget::Web(_) => Err(DeviceError::os(
+            "open",
+            String::from_utf8_lossy(&output.stderr).trim(),
+        )),
     }
 }

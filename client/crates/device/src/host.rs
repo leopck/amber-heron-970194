@@ -2,7 +2,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use agenthub_core::host::{
-    Call, CallAnswer, CancelToken, DeviceHost, FrameSink, InputEvent, MouseButton, ScreenSize, SessionInfo, SessionKind,
+    Call, CallAnswer, CancelToken, DeviceHost, FrameSink, InputEvent, MouseButton, ScreenSize,
+    SessionInfo, SessionKind,
 };
 
 use crate::calls::{Calls, Timing};
@@ -27,12 +28,22 @@ pub struct DesktopHost {
 impl DesktopHost {
     #[cfg(target_os = "macos")]
     pub fn new(overlay: Arc<dyn Overlay>) -> Result<Self> {
-        Ok(Self::with_platform(Arc::new(crate::mac::MacPlatform::new()), overlay, ScreenFeed::new, Timing::STANDARD))
+        Ok(Self::with_platform(
+            Arc::new(crate::mac::MacPlatform::new()),
+            overlay,
+            ScreenFeed::new,
+            Timing::STANDARD,
+        ))
     }
 
     #[cfg(windows)]
     pub fn new(overlay: Arc<dyn Overlay>) -> Result<Self> {
-        Ok(Self::with_platform(Arc::new(crate::windows::WindowsPlatform::new()?), overlay, ScreenFeed::new, Timing::STANDARD))
+        Ok(Self::with_platform(
+            Arc::new(crate::windows::WindowsPlatform::new()?),
+            overlay,
+            ScreenFeed::new,
+            Timing::STANDARD,
+        ))
     }
 
     pub(crate) fn with_platform(
@@ -42,9 +53,25 @@ impl DesktopHost {
         timing: Timing,
     ) -> Self {
         let feed = feed(Arc::clone(&platform));
-        let person = Arc::new(PersonMonitor::new(Arc::clone(&platform), Arc::clone(&overlay)));
-        let calls = Calls::new(Arc::clone(&platform), Arc::clone(&feed), Arc::clone(&overlay), Arc::clone(&person), timing);
-        Self { platform, feed, person, overlay, calls, clicks: Mutex::default() }
+        let person = Arc::new(PersonMonitor::new(
+            Arc::clone(&platform),
+            Arc::clone(&overlay),
+        ));
+        let calls = Calls::new(
+            Arc::clone(&platform),
+            Arc::clone(&feed),
+            Arc::clone(&overlay),
+            Arc::clone(&person),
+            timing,
+        );
+        Self {
+            platform,
+            feed,
+            person,
+            overlay,
+            calls,
+            clicks: Mutex::default(),
+        }
     }
 
     /// What AgentHub may do on this computer now. Never prompts.
@@ -58,27 +85,66 @@ impl DesktopHost {
     }
 
     fn require(&self, permission: Permission) -> Result<()> {
-        if self.platform.permissions().has(permission) { Ok(()) } else { Err(DeviceError::PermissionMissing(permission)) }
+        if self.platform.permissions().has(permission) {
+            Ok(())
+        } else {
+            Err(DeviceError::PermissionMissing(permission))
+        }
     }
 
-    fn os_input(&self, display: &Display, event: &InputEvent, into: &mut Vec<OsInput>) -> Result<()> {
+    fn os_input(
+        &self,
+        display: &Display,
+        event: &InputEvent,
+        into: &mut Vec<OsInput>,
+    ) -> Result<()> {
         let at = |x, y| display.to_os(PxPoint { x, y });
         match event {
             InputEvent::Move { x, y } => into.push(OsInput::Move(at(*x, *y))),
             InputEvent::Down { x, y, button } => {
-                let clicks = self.clicks.lock().unwrap_or_else(PoisonError::into_inner).press(*button, PxPoint { x: *x, y: *y }, Instant::now());
-                into.push(OsInput::Button { at: at(*x, *y), button: *button, down: true, clicks });
+                let clicks = self
+                    .clicks
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .press(*button, PxPoint { x: *x, y: *y }, Instant::now());
+                into.push(OsInput::Button {
+                    at: at(*x, *y),
+                    button: *button,
+                    down: true,
+                    clicks,
+                });
             }
             InputEvent::Up { x, y, button } => {
-                let clicks = self.clicks.lock().unwrap_or_else(PoisonError::into_inner).count();
-                into.push(OsInput::Button { at: at(*x, *y), button: *button, down: false, clicks });
+                let clicks = self
+                    .clicks
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .count();
+                into.push(OsInput::Button {
+                    at: at(*x, *y),
+                    button: *button,
+                    down: false,
+                    clicks,
+                });
             }
-            InputEvent::Wheel { x, y, dx, dy } => into.push(OsInput::Wheel { at: at(*x, *y), dx: dx.round() as i32, dy: dy.round() as i32 }),
-            InputEvent::Key { code, down } => into.push(OsInput::Key { key: KeyCode::from_code(code)?, down: *down }),
-            InputEvent::Text { text } => into.extend(text_pieces(text).into_iter().flat_map(|piece| match piece {
-                TextPiece::Chars(chars) => vec![OsInput::Text(chars.to_owned())],
-                TextPiece::Key(key) => vec![OsInput::Key { key, down: true }, OsInput::Key { key, down: false }],
-            })),
+            InputEvent::Wheel { x, y, dx, dy } => into.push(OsInput::Wheel {
+                at: at(*x, *y),
+                dx: dx.round() as i32,
+                dy: dy.round() as i32,
+            }),
+            InputEvent::Key { code, down } => into.push(OsInput::Key {
+                key: KeyCode::from_code(code)?,
+                down: *down,
+            }),
+            InputEvent::Text { text } => {
+                into.extend(text_pieces(text).into_iter().flat_map(|piece| match piece {
+                    TextPiece::Chars(chars) => vec![OsInput::Text(chars.to_owned())],
+                    TextPiece::Key(key) => vec![
+                        OsInput::Key { key, down: true },
+                        OsInput::Key { key, down: false },
+                    ],
+                }))
+            }
         }
         Ok(())
     }
@@ -87,7 +153,10 @@ impl DesktopHost {
 impl DeviceHost for DesktopHost {
     fn screen(&self) -> agenthub_core::Result<ScreenSize> {
         let size = self.platform.display()?.size;
-        Ok(ScreenSize { width: size.width, height: size.height })
+        Ok(ScreenSize {
+            width: size.width,
+            height: size.height,
+        })
     }
 
     fn start_capture(&self, sink: FrameSink) -> agenthub_core::Result<()> {
@@ -114,7 +183,11 @@ impl DeviceHost for DesktopHost {
     }
 
     fn session_changed(&self, sessions: &[SessionInfo]) {
-        self.person.set_sessions_active(sessions.iter().any(|s| matches!(s.kind, SessionKind::Agent | SessionKind::Control)));
+        self.person.set_sessions_active(
+            sessions
+                .iter()
+                .any(|s| matches!(s.kind, SessionKind::Agent | SessionKind::Control)),
+        );
         self.overlay.sessions_changed(sessions);
     }
 }
@@ -139,7 +212,11 @@ impl ClickCounter {
                 && (last_at.x - at.x).abs() <= MULTI_CLICK_DISTANCE
                 && (last_at.y - at.y).abs() <= MULTI_CLICK_DISTANCE
         });
-        self.count = if continues { self.count % MAX_CLICKS + 1 } else { 1 };
+        self.count = if continues {
+            self.count % MAX_CLICKS + 1
+        } else {
+            1
+        };
         self.last = Some((button, at, now));
         self.count
     }
@@ -161,10 +238,19 @@ mod tests {
         let at = PxPoint { x: 100, y: 100 };
         let near = PxPoint { x: 103, y: 98 };
         assert_eq!(counter.press(MouseButton::Left, at, start), 1);
-        assert_eq!(counter.press(MouseButton::Left, near, start + Duration::from_millis(200)), 2);
+        assert_eq!(
+            counter.press(MouseButton::Left, near, start + Duration::from_millis(200)),
+            2
+        );
         assert_eq!(counter.count(), 2);
-        assert_eq!(counter.press(MouseButton::Left, at, start + Duration::from_millis(400)), 3);
-        assert_eq!(counter.press(MouseButton::Left, at, start + Duration::from_millis(600)), 1);
+        assert_eq!(
+            counter.press(MouseButton::Left, at, start + Duration::from_millis(400)),
+            3
+        );
+        assert_eq!(
+            counter.press(MouseButton::Left, at, start + Duration::from_millis(600)),
+            1
+        );
     }
 
     #[test]
@@ -173,8 +259,25 @@ mod tests {
         let start = Instant::now();
         let at = PxPoint { x: 100, y: 100 };
         counter.press(MouseButton::Left, at, start);
-        assert_eq!(counter.press(MouseButton::Left, at, start + Duration::from_millis(700)), 1);
-        assert_eq!(counter.press(MouseButton::Left, PxPoint { x: 120, y: 100 }, start + Duration::from_millis(800)), 1);
-        assert_eq!(counter.press(MouseButton::Right, PxPoint { x: 120, y: 100 }, start + Duration::from_millis(900)), 1);
+        assert_eq!(
+            counter.press(MouseButton::Left, at, start + Duration::from_millis(700)),
+            1
+        );
+        assert_eq!(
+            counter.press(
+                MouseButton::Left,
+                PxPoint { x: 120, y: 100 },
+                start + Duration::from_millis(800)
+            ),
+            1
+        );
+        assert_eq!(
+            counter.press(
+                MouseButton::Right,
+                PxPoint { x: 120, y: 100 },
+                start + Duration::from_millis(900)
+            ),
+            1
+        );
     }
 }

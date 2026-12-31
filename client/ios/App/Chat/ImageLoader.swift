@@ -14,11 +14,11 @@ enum ImageLoaderError: Error, LocalizedError {
 /// they are shown, so the main thread only wraps the pixels.
 @MainActor
 final class ImageLoader {
-    private let client: Client
+    private let client: HubClient
     private let cache = NSCache<NSString, UIImage>()
     private var loading: [NSString: Task<UIImage, Error>] = [:]
 
-    init(client: Client) {
+    init(client: HubClient) {
         self.client = client
         cache.totalCostLimit = 64 * 1024 * 1024
     }
@@ -46,12 +46,11 @@ final class ImageLoader {
         "\(maxPixels)@\(url)" as NSString
     }
 
-    private nonisolated static func uiImage(_ decoded: DecodedImage) throws -> UIImage {
+    /// The core hands over premultiplied RGBA with rows packed.
+    private nonisolated static func uiImage(_ decoded: HubImage) throws -> UIImage {
         let width = Int(decoded.width), height = Int(decoded.height)
-        let order: CGBitmapInfo = decoded.format == .bgra
-            ? [.byteOrder32Little, CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue)]
-            : [.byteOrder32Big, CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)]
-        guard decoded.pixels.count == width * height * 4, let provider = CGDataProvider(data: decoded.pixels as CFData),
+        let order: CGBitmapInfo = [.byteOrder32Big, CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)]
+        guard decoded.rgba.count == width * height * 4, let provider = CGDataProvider(data: decoded.rgba as CFData),
               let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
                                   space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: order, provider: provider,
                                   decode: nil, shouldInterpolate: true, intent: .defaultIntent) else {

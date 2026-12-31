@@ -43,20 +43,6 @@ impl KeyCode {
             .find(|key| key.code() == code)
             .ok_or_else(|| DeviceError::UnknownKey(code.to_owned()))
     }
-
-    pub fn is_modifier(self) -> bool {
-        matches!(
-            self,
-            KeyCode::ShiftLeft
-                | KeyCode::ShiftRight
-                | KeyCode::ControlLeft
-                | KeyCode::ControlRight
-                | KeyCode::AltLeft
-                | KeyCode::AltRight
-                | KeyCode::MetaLeft
-                | KeyCode::MetaRight
-        )
-    }
 }
 
 /// Modifiers held while `key` is pressed, in the order they go down.
@@ -77,8 +63,17 @@ impl KeyCombo {
             None => (lower.as_str(), false),
         };
         let mut parts: Vec<&str> = names.split('+').map(str::trim).collect();
-        let last = if plus_key { "plus" } else { parts.pop().filter(|p| !p.is_empty()).ok_or_else(unknown)? };
-        let mut modifiers = parts.into_iter().filter(|p| !p.is_empty()).map(modifier_named).collect::<Option<Vec<_>>>().ok_or_else(unknown)?;
+        let last = if plus_key {
+            "plus"
+        } else {
+            parts.pop().filter(|p| !p.is_empty()).ok_or_else(unknown)?
+        };
+        let mut modifiers = parts
+            .into_iter()
+            .filter(|p| !p.is_empty())
+            .map(modifier_named)
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(unknown)?;
         let key = key_named(last).ok_or_else(unknown)?;
         if last == "plus" && !modifiers.contains(&KeyCode::ShiftLeft) {
             modifiers.push(KeyCode::ShiftLeft);
@@ -88,13 +83,23 @@ impl KeyCombo {
 
     /// The presses and releases that make this combination.
     pub fn strokes(&self) -> Vec<(KeyCode, bool)> {
-        let downs = self.modifiers.iter().map(|&m| (m, true)).chain([(self.key, true), (self.key, false)]);
-        downs.chain(self.modifiers.iter().rev().map(|&m| (m, false))).collect()
+        let downs = self
+            .modifiers
+            .iter()
+            .map(|&m| (m, true))
+            .chain([(self.key, true), (self.key, false)]);
+        downs
+            .chain(self.modifiers.iter().rev().map(|&m| (m, false)))
+            .collect()
     }
 }
 
 /// The key agents mean by "cmd": they write cmd+c for copy everywhere, which is Ctrl+C on Windows.
-const COMMAND: KeyCode = if cfg!(windows) { KeyCode::ControlLeft } else { KeyCode::MetaLeft };
+const COMMAND: KeyCode = if cfg!(windows) {
+    KeyCode::ControlLeft
+} else {
+    KeyCode::MetaLeft
+};
 
 fn modifier_named(name: &str) -> Option<KeyCode> {
     Some(match name {
@@ -110,7 +115,12 @@ fn modifier_named(name: &str) -> Option<KeyCode> {
 fn key_named(name: &str) -> Option<KeyCode> {
     named_key(name)
         .or_else(|| single_character_key(name))
-        .or_else(|| KeyCode::ALL.iter().copied().find(|key| key.code().eq_ignore_ascii_case(name)))
+        .or_else(|| {
+            KeyCode::ALL
+                .iter()
+                .copied()
+                .find(|key| key.code().eq_ignore_ascii_case(name))
+        })
         .or_else(|| modifier_named(name))
 }
 
@@ -139,7 +149,9 @@ fn named_key(name: &str) -> Option<KeyCode> {
 /// The key that types `name` on a US layout without Shift.
 fn single_character_key(name: &str) -> Option<KeyCode> {
     let mut chars = name.chars();
-    let (c, None) = (chars.next()?, chars.next()) else { return None };
+    let (c, None) = (chars.next()?, chars.next()) else {
+        return None;
+    };
     let index = |base: char| (c as u32 - base as u32) as usize;
     Some(match c {
         'a'..='z' => KeyCode::ALL[index('a')],
@@ -214,17 +226,32 @@ mod tests {
 
     #[test]
     fn unknown_web_codes_are_refused() {
-        assert!(matches!(KeyCode::from_code("keya"), Err(DeviceError::UnknownKey(code)) if code == "keya"));
+        assert!(
+            matches!(KeyCode::from_code("keya"), Err(DeviceError::UnknownKey(code)) if code == "keya")
+        );
         assert!(KeyCode::from_code("Hyper").is_err());
     }
 
     #[test]
     fn a_combination_presses_modifiers_first_and_releases_them_last() {
         let combo = KeyCombo::parse("ctrl+shift+t").unwrap();
-        assert_eq!(combo, KeyCombo { modifiers: vec![ControlLeft, ShiftLeft], key: KeyT });
+        assert_eq!(
+            combo,
+            KeyCombo {
+                modifiers: vec![ControlLeft, ShiftLeft],
+                key: KeyT
+            }
+        );
         assert_eq!(
             combo.strokes(),
-            vec![(ControlLeft, true), (ShiftLeft, true), (KeyT, true), (KeyT, false), (ShiftLeft, false), (ControlLeft, false)]
+            vec![
+                (ControlLeft, true),
+                (ShiftLeft, true),
+                (KeyT, true),
+                (KeyT, false),
+                (ShiftLeft, false),
+                (ControlLeft, false)
+            ]
         );
     }
 
@@ -234,8 +261,20 @@ mod tests {
         assert_eq!(key("enter").key, Enter);
         assert_eq!(key("Return").key, Enter);
         assert_eq!(key("escape").key, Escape);
-        assert_eq!(key("ctrl+c"), KeyCombo { modifiers: vec![ControlLeft], key: KeyC });
-        assert_eq!(key("option+left"), KeyCombo { modifiers: vec![AltLeft], key: ArrowLeft });
+        assert_eq!(
+            key("ctrl+c"),
+            KeyCombo {
+                modifiers: vec![ControlLeft],
+                key: KeyC
+            }
+        );
+        assert_eq!(
+            key("option+left"),
+            KeyCombo {
+                modifiers: vec![AltLeft],
+                key: ArrowLeft
+            }
+        );
         assert_eq!(key("alt+f4").key, F4);
         assert_eq!(key("cmd+5").key, Digit5);
         assert_eq!(key("cmd+/").key, Slash);
@@ -248,20 +287,47 @@ mod tests {
     #[test]
     fn cmd_is_the_command_key_on_a_mac_and_ctrl_on_windows() {
         let expected = if cfg!(windows) { ControlLeft } else { MetaLeft };
-        assert_eq!(KeyCombo::parse("cmd+c").unwrap(), KeyCombo { modifiers: vec![expected], key: KeyC });
-        assert_eq!(KeyCombo::parse("win+d").unwrap(), KeyCombo { modifiers: vec![MetaLeft], key: KeyD });
+        assert_eq!(
+            KeyCombo::parse("cmd+c").unwrap(),
+            KeyCombo {
+                modifiers: vec![expected],
+                key: KeyC
+            }
+        );
+        assert_eq!(
+            KeyCombo::parse("win+d").unwrap(),
+            KeyCombo {
+                modifiers: vec![MetaLeft],
+                key: KeyD
+            }
+        );
     }
 
     #[test]
     fn the_plus_key_is_shift_and_equal() {
-        assert_eq!(KeyCombo::parse("alt++").unwrap(), KeyCombo { modifiers: vec![AltLeft, ShiftLeft], key: Equal });
-        assert_eq!(KeyCombo::parse("ctrl+plus").unwrap(), KeyCombo { modifiers: vec![ControlLeft, ShiftLeft], key: Equal });
+        assert_eq!(
+            KeyCombo::parse("alt++").unwrap(),
+            KeyCombo {
+                modifiers: vec![AltLeft, ShiftLeft],
+                key: Equal
+            }
+        );
+        assert_eq!(
+            KeyCombo::parse("ctrl+plus").unwrap(),
+            KeyCombo {
+                modifiers: vec![ControlLeft, ShiftLeft],
+                key: Equal
+            }
+        );
     }
 
     #[test]
     fn unknown_names_are_refused() {
         for keys in ["", "cmd+", "hyper+a", "cmd+banana", "+"] {
-            assert!(matches!(KeyCombo::parse(keys), Err(DeviceError::UnknownKey(_))), "{keys:?}");
+            assert!(
+                matches!(KeyCombo::parse(keys), Err(DeviceError::UnknownKey(_))),
+                "{keys:?}"
+            );
         }
     }
 
@@ -269,10 +335,20 @@ mod tests {
     fn line_breaks_and_tabs_become_key_presses() {
         assert_eq!(
             text_pieces("Hi\r\nthere\tyou\n"),
-            vec![TextPiece::Chars("Hi"), TextPiece::Key(Enter), TextPiece::Chars("there"), TextPiece::Key(Tab), TextPiece::Chars("you"), TextPiece::Key(Enter)]
+            vec![
+                TextPiece::Chars("Hi"),
+                TextPiece::Key(Enter),
+                TextPiece::Chars("there"),
+                TextPiece::Key(Tab),
+                TextPiece::Chars("you"),
+                TextPiece::Key(Enter)
+            ]
         );
         assert_eq!(text_pieces("你好 👋"), vec![TextPiece::Chars("你好 👋")]);
-        assert_eq!(text_pieces("\n\n"), vec![TextPiece::Key(Enter), TextPiece::Key(Enter)]);
+        assert_eq!(
+            text_pieces("\n\n"),
+            vec![TextPiece::Key(Enter), TextPiece::Key(Enter)]
+        );
         assert!(text_pieces("").is_empty());
     }
 }

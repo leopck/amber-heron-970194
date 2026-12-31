@@ -1,0 +1,748 @@
+//! Tests against a real Mac desktop: they capture the screen, move the real pointer, press keys and read the
+//! Accessibility API, all in a test window (`test_window.swift`) they open. They run only on a disposable Mac (the CI
+//! runner), never on a person's computer: besides being ignored by default, each one refuses to start unless
+//! `AGENTHUB_DEVICE_LIVE_TESTS=disposable-runner` is set.
+//!
+//!   AGENTHUB_DEVICE_LIVE_TESTS=disposable-runner \
+//!     cargo test -p agenthub-device --lib mac::live_tests -- --ignored --test-threads=1 --nocapture
+//!
+//! One at a time, because they share the one pointer, keyboard focus and screen. They use only the permissions the
+//! machine already has and print what they measured (and add it to the GitHub job summary when there is one).
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use agenthub_core::host::CancelToken;
+use agenthub_core::screen::{DEFAULT_QUALITY, Rect, ScreenEncoder};
+use objc2_core_graphics::{
+    CGEvent, CGEventField, CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGEventType,
+    CGMouseButton, CGPreflightListenEventAccess,
+};
+use serde_json::Value;
+
+use super::MacPlatform;
+use super::capture::MacCapture;
+use super::display::main_display;
+use super::elements::{focus, foreground};
+use super::input::Injector;
+use super::permissions;
+use super::watch::EventTapWatch;
+use crate::elements::Role;
+use crate::error::DeviceError;
+use crate::feed::ScreenFeed;
+use crate::geometry::{Display, OsPoint, OsRect, PxRect};
+use crate::interrupt::Interrupt;
+use crate::keys::KeyCode;
+use crate::platform::{
+    CapturedFrame, FrameReceiver, KeyKind, MouseButton, OsInput, PersonInput, Platform,
+};
+
+const GATE: &str = "AGENTHUB_DEVICE_LIVE_TESTS";
+const GATE_VALUE: &str = "disposable-runner";
+const WAIT: Duration = Duration::from_secs(10);
+const ROUNDS: usize = 7;
+const WINDOW_NAME: &str = "agenthub-test-window";
+const TYPED: &str = "Héllo 你好 👋";
+/// kVK_Escape.
+const ESCAPE_KEY: u16 = 0x35;
+
+fn require_disposable_mac() {
+    assert_eq!(
+        std::env::var(GATE).as_deref(),
+        Ok(GATE_VALUE),
+        "refusing to run: these tests capture the screen and drive the real pointer and keyboard. Run them only on a \
+         disposable Mac, with {GATE}={GATE_VALUE}"
+    );
+}
+
+/// Prints a finding, and adds it to the GitHub job summary when running there.
+fn report(line: String) {
+    println!("{line}");
+    if let Ok(summary) = std::env::var("GITHUB_STEP_SUMMARY") {
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(summary);
+        file.and_then(|mut f| writeln!(f, "- {line}"))
+            .expect("the job summary is writable");
+    }
+}
+
+fn milliseconds(durations: &mut [Duration]) -> String {
+    durations.sort();
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    format!(
+        "median {:.1} ms, max {:.1} ms over {}",
+        ms(durations[durations.len() / 2]),
+        ms(durations[durations.len() - 1]),
+        durations.len()
+    )
+}
+
+// ---------------------------------------------------------------- the test window
+
+/// The test window, built once per test run.
+static TEST_WINDOW: LazyLock<PathBuf> = LazyLock::new(build_test_window);
+
+fn build_test_window() -> PathBuf {
+    let directory = std::env::temp_dir().join(format!("agenthub-live-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).expect("a temporary directory");
+    let binary = directory.join(WINDOW_NAME);
+    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/src/mac/test_window.swift");
+    let status = Command::new("xcrun")
+        .args(["swiftc", "-Onone", "-o"])
+        .arg(&binary)
+        .arg(source)
+        .status()
+        .expect("xcrun runs");
+    assert!(status.success(), "swiftc could not build the test window");
+    binary
+}
+
+struct TestWindow {
+    child: Child,
+    stdin: ChildStdin,
+    events: Receiver<Value>,
+    ready: Value,
+}
+
+impl TestWindow {
+    fn open() -> Self {
+        let mut child = Command::new(&*TEST_WINDOW)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("the test window starts");
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (send, events) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let event = serde_json::from_str::<Value>(&line)
+                    .unwrap_or_else(|_| panic!("the test window wrote {line:?}"));
+                if send.send(event).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut window = Self {
+            child,
+            stdin,
+            events,
+            ready: Value::Null,
+        };
+        window.ready = window.next("ready");
+        report(format!(
+            "test window: key {}, app active {}, backing scale {}",
+            window.ready["key"], window.ready["active"], window.ready["scale"]
+        ));
+        window
+    }
+
+    fn command(&mut self, command: &str) {
+        writeln!(self.stdin, "{command}").expect("the test window reads commands");
+    }
+
+    /// The next report of kind `ev`; earlier reports of other kinds are skipped.
+    fn next(&self, ev: &str) -> Value {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let event = self
+                .events
+                .recv_timeout(left)
+                .unwrap_or_else(|_| panic!("the test window did not report {ev:?} in time"));
+            if event["ev"] == ev {
+                return event;
+            }
+        }
+    }
+
+    fn skip_pending(&self) {
+        while self.events.try_recv().is_ok() {}
+    }
+
+    fn frame(&self, name: &str) -> OsRect {
+        let numbers: Vec<f64> = self.ready[name]
+            .as_array()
+            .expect("a frame")
+            .iter()
+            .map(|n| n.as_f64().expect("a number"))
+            .collect();
+        OsRect {
+            x: numbers[0],
+            y: numbers[1],
+            w: numbers[2],
+            h: numbers[3],
+        }
+    }
+}
+
+impl Drop for TestWindow {
+    fn drop(&mut self) {
+        // The window may already be gone after a failed test; killing it is then a no-op.
+        writeln!(self.stdin, "quit").ok();
+        thread::sleep(Duration::from_millis(200));
+        self.child.kill().ok();
+        self.child.wait().ok();
+    }
+}
+
+fn centre(rect: OsRect) -> OsPoint {
+    OsPoint {
+        x: rect.x + rect.w / 2.0,
+        y: rect.y + rect.h / 2.0,
+    }
+}
+
+fn assert_near(actual: &Value, expected: f64, what: &str) {
+    let actual = actual
+        .as_f64()
+        .unwrap_or_else(|| panic!("{what} is a number"));
+    assert!(
+        (actual - expected).abs() <= 2.0,
+        "{what}: {actual} instead of {expected}"
+    );
+}
+
+// ---------------------------------------------------------------- recording frames
+
+#[derive(Clone)]
+struct Arrival {
+    at: Instant,
+    dirty: Option<Vec<Rect>>,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Default)]
+struct Recorder {
+    arrivals: Mutex<Vec<Arrival>>,
+    arrived: Condvar,
+    newest: Mutex<Option<Arc<dyn CapturedFrame>>>,
+}
+
+impl FrameReceiver for Recorder {
+    fn receive(&self, frame: Arc<dyn CapturedFrame>) {
+        let view = frame.frame();
+        let arrival = Arrival {
+            at: Instant::now(),
+            dirty: view.dirty.map(<[Rect]>::to_vec),
+            width: view.width,
+            height: view.height,
+        };
+        *self.newest.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&frame));
+        self.arrivals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(arrival);
+        self.arrived.notify_all();
+    }
+}
+
+impl Recorder {
+    fn count(&self) -> usize {
+        self.arrivals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// The first frame after the first `skip` ones that `matches`.
+    fn wait_for(&self, skip: usize, matches: impl Fn(&Arrival) -> bool) -> Option<Arrival> {
+        let deadline = Instant::now() + WAIT;
+        let mut arrivals = self.arrivals.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(found) = arrivals.iter().skip(skip).find(|a| matches(a)) {
+                return Some(found.clone());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            arrivals = self
+                .arrived
+                .wait_timeout(arrivals, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    fn newest(&self) -> Arc<dyn CapturedFrame> {
+        self.newest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .expect("a frame arrived")
+    }
+}
+
+fn overlaps(rect: &Rect, area: PxRect) -> bool {
+    let (left, top) = (area.x as u32, area.y as u32);
+    rect.x < left + area.w
+        && left < rect.x + rect.w
+        && rect.y < top + area.h
+        && top < rect.y + rect.h
+}
+
+/// The bounding box of the changed rectangles that touch `area`.
+fn changed_around(arrival: &Arrival, area: PxRect) -> Option<Rect> {
+    let touching: Vec<&Rect> = arrival
+        .dirty
+        .as_ref()?
+        .iter()
+        .filter(|r| overlaps(r, area))
+        .collect();
+    let first = touching.first()?;
+    let (mut left, mut top, mut right, mut bottom) =
+        (first.x, first.y, first.x + first.w, first.y + first.h);
+    for r in touching {
+        (left, top, right, bottom) = (
+            left.min(r.x),
+            top.min(r.y),
+            right.max(r.x + r.w),
+            bottom.max(r.y + r.h),
+        );
+    }
+    Some(Rect {
+        x: left,
+        y: top,
+        w: right - left,
+        h: bottom - top,
+    })
+}
+
+fn covers(outer: Rect, inner: PxRect) -> bool {
+    let (x, y) = (inner.x as u32, inner.y as u32);
+    outer.x <= x
+        && outer.y <= y
+        && outer.x + outer.w >= x + inner.w
+        && outer.y + outer.h >= y + inner.h
+}
+
+fn start_capture(display: &Display) -> (MacCapture, Arc<Recorder>) {
+    let recorder = Arc::new(Recorder::default());
+    let capture = MacCapture::start(display, Arc::clone(&recorder) as _)
+        .expect("ScreenCaptureKit starts (is Screen Recording granted?)");
+    let first = recorder.wait_for(0, |_| true).expect("a first frame");
+    assert_eq!(
+        (first.width, first.height),
+        (display.size.width, display.size.height),
+        "frames have the display's pixel size"
+    );
+    assert!(
+        first.dirty.is_none(),
+        "the first frame counts as wholly changed"
+    );
+    (capture, recorder)
+}
+
+// ---------------------------------------------------------------- capture
+
+#[test]
+#[ignore = "needs a disposable Mac desktop; see the module documentation"]
+fn changed_rectangles_are_frame_pixels_around_the_change_and_capture_stops_when_dropped() {
+    require_disposable_mac();
+    let display = main_display().expect("the main display");
+    report(format!(
+        "main display: {}x{} pixels at {} pixels per point",
+        display.size.width, display.size.height, display.scale
+    ));
+    let mut window = TestWindow::open();
+    let (capture, recorder) = start_capture(&display);
+    thread::sleep(Duration::from_millis(500));
+    let strip = display
+        .rect_to_px(window.frame("strip"))
+        .expect("the strip is on the main display");
+    let mut encoder = ScreenEncoder::new(DEFAULT_QUALITY);
+    encoder
+        .encode(&recorder.newest().frame())
+        .expect("the whole screen encodes");
+    let (mut to_frame, mut to_encoded) = (Vec::new(), Vec::new());
+    for round in 0..ROUNDS {
+        thread::sleep(Duration::from_millis(150));
+        let before = recorder.count();
+        let flashed_at = Instant::now();
+        window.command("flash");
+        let arrival = recorder
+            .wait_for(before, |a| changed_around(a, strip).is_some())
+            .expect("a frame with the strip changed");
+        let around = changed_around(&arrival, strip).expect("rectangles touch the strip");
+        assert!(
+            covers(around, strip),
+            "round {round}: the changed rectangles {around:?} do not cover the strip {strip:?}"
+        );
+        if round == 0 {
+            let strip_area = f64::from(strip.w * strip.h);
+            report(format!(
+                "strip {strip:?} (pixels); changed rectangles around it {around:?}, {:.2}x its area; all rectangles of that frame: {:?}",
+                f64::from(around.w * around.h) / strip_area,
+                arrival.dirty
+            ));
+        }
+        to_frame.push(arrival.at - flashed_at);
+        let encoding = Instant::now();
+        encoder
+            .encode(&recorder.newest().frame())
+            .expect("the change encodes");
+        to_encoded.push(arrival.at - flashed_at + encoding.elapsed());
+    }
+    report(format!(
+        "change on screen to captured frame: {}",
+        milliseconds(&mut to_frame)
+    ));
+    report(format!(
+        "change on screen to encoded rectangles: {}",
+        milliseconds(&mut to_encoded)
+    ));
+
+    let stopping = Instant::now();
+    drop(capture);
+    report(format!(
+        "stopping the capture took {:.1} ms",
+        stopping.elapsed().as_secs_f64() * 1000.0
+    ));
+    let after_stop = recorder.count();
+    window.command("flash");
+    window.next("flashed");
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        recorder.count(),
+        after_stop,
+        "no frames arrive after the capture was dropped"
+    );
+}
+
+#[test]
+#[ignore = "needs a disposable Mac desktop; see the module documentation"]
+fn the_capture_ends_after_the_idle_time_following_a_call() {
+    require_disposable_mac();
+    let mut window = TestWindow::open();
+    let platform: Arc<dyn Platform> = Arc::new(MacPlatform::new());
+    let feed = ScreenFeed::with_linger(platform, Duration::from_secs(1));
+    let interrupt = Interrupt::new(CancelToken::new());
+    {
+        let _call = feed.begin_call().expect("the capture starts");
+        feed.latest_frame(WAIT, &interrupt)
+            .expect("a frame arrives");
+    }
+    thread::sleep(Duration::from_millis(1600));
+    window.command("flash");
+    window.next("flashed");
+    let after_idle = feed.latest_frame(Duration::from_millis(700), &interrupt);
+    assert!(
+        matches!(after_idle, Err(DeviceError::NoPicture(_))),
+        "the capture still ran after the idle time"
+    );
+}
+
+// ---------------------------------------------------------------- input
+
+fn click(injector: &mut Injector, at: OsPoint, button: MouseButton, clicks: u8) {
+    for input in [
+        OsInput::Move(at),
+        OsInput::Button {
+            at,
+            button,
+            down: true,
+            clicks,
+        },
+        OsInput::Button {
+            at,
+            button,
+            down: false,
+            clicks,
+        },
+    ] {
+        injector.inject(&input).expect("the click is posted");
+    }
+}
+
+fn press(injector: &mut Injector, keys: &[KeyCode], key: KeyCode) {
+    let downs = keys
+        .iter()
+        .map(|&k| (k, true))
+        .chain([(key, true), (key, false)]);
+    for (key, down) in downs.chain(keys.iter().rev().map(|&k| (k, false))) {
+        injector
+            .inject(&OsInput::Key { key, down })
+            .expect("the key is posted");
+    }
+}
+
+fn watch_person() -> (EventTapWatch, Arc<Mutex<Vec<PersonInput>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let watch = EventTapWatch::start(Arc::new(move |input| {
+        sink.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(input)
+    }))
+    .expect("the event tap starts (is Accessibility granted?)");
+    (watch, seen)
+}
+
+#[test]
+#[ignore = "needs a disposable Mac desktop; see the module documentation"]
+fn injected_input_arrives_in_the_window_and_never_counts_as_the_persons() {
+    require_disposable_mac();
+    let mut window = TestWindow::open();
+    let (watch, seen) = watch_person();
+    let mut injector = Injector::default();
+    let pad = window.frame("pad");
+    let on_pad = |x: f64, y: f64| OsPoint {
+        x: pad.x + x,
+        y: pad.y + y,
+    };
+
+    click(&mut injector, on_pad(50.0, 40.0), MouseButton::Left, 1);
+    let down = window.next("down");
+    assert_eq!(down["clicks"], 1);
+    assert_near(&down["x"], 50.0, "click x");
+    assert_near(&down["y"], 40.0, "click y");
+    window.next("up");
+
+    thread::sleep(Duration::from_millis(600));
+    click(&mut injector, on_pad(70.0, 70.0), MouseButton::Left, 1);
+    click(&mut injector, on_pad(70.0, 70.0), MouseButton::Left, 2);
+    window.next("down");
+    assert_eq!(
+        window.next("down")["clicks"],
+        2,
+        "the second press is a double click"
+    );
+
+    click(&mut injector, on_pad(80.0, 80.0), MouseButton::Right, 1);
+    window.next("rightdown");
+
+    let (from, to) = (on_pad(20.0, 20.0), on_pad(150.0, 100.0));
+    injector.inject(&OsInput::Move(from)).unwrap();
+    injector
+        .inject(&OsInput::Button {
+            at: from,
+            button: MouseButton::Left,
+            down: true,
+            clicks: 1,
+        })
+        .unwrap();
+    for step in 1..=10 {
+        let along = f64::from(step) / 10.0;
+        injector
+            .inject(&OsInput::Move(OsPoint {
+                x: from.x + (to.x - from.x) * along,
+                y: from.y + (to.y - from.y) * along,
+            }))
+            .unwrap();
+        thread::sleep(Duration::from_millis(10));
+    }
+    injector
+        .inject(&OsInput::Button {
+            at: to,
+            button: MouseButton::Left,
+            down: false,
+            clicks: 1,
+        })
+        .unwrap();
+    window.skip_pending();
+    let up = window.next("up");
+    assert_eq!(up["dragged"], true, "the window saw a drag");
+    assert_near(&up["x"], 150.0, "drag end x");
+    assert_near(&up["y"], 100.0, "drag end y");
+
+    injector
+        .inject(&OsInput::Wheel {
+            at: on_pad(100.0, 100.0),
+            dx: 0,
+            dy: 40,
+        })
+        .unwrap();
+    let scroll = window.next("scroll");
+    report(format!("scrolling down by 40 pixels arrived as {scroll}"));
+    assert!(
+        scroll["dy"].as_f64().expect("dy") < 0.0,
+        "a scroll down reaches AppKit with a negative deltaY"
+    );
+
+    press(
+        &mut injector,
+        &[KeyCode::MetaLeft, KeyCode::ShiftLeft],
+        KeyCode::KeyK,
+    );
+    let shortcut = window.next("key");
+    assert_eq!(
+        (shortcut["cmd"].as_bool(), shortcut["shift"].as_bool()),
+        (Some(true), Some(true)),
+        "{shortcut}"
+    );
+    assert_eq!(
+        shortcut["chars"].as_str().map(str::to_lowercase).as_deref(),
+        Some("k"),
+        "{shortcut}"
+    );
+    press(&mut injector, &[KeyCode::ControlLeft], KeyCode::KeyA);
+    let control = window.next("key");
+    assert_eq!(
+        (control["ctrl"].as_bool(), control["cmd"].as_bool()),
+        (Some(true), Some(false)),
+        "{control}"
+    );
+
+    window.command("focus-field");
+    thread::sleep(Duration::from_millis(200));
+    injector.inject(&OsInput::Text(TYPED.into())).unwrap();
+    thread::sleep(Duration::from_millis(300));
+    window.skip_pending();
+    window.command("field");
+    assert_eq!(window.next("field")["value"], TYPED);
+
+    press(&mut injector, &[], KeyCode::Enter);
+    window.next("send");
+
+    drop(watch);
+    let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert!(
+        seen.is_empty(),
+        "injected input was reported as the person's: {seen:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs a disposable Mac desktop; see the module documentation"]
+fn time_from_injected_click_to_changed_frame() {
+    require_disposable_mac();
+    let display = main_display().expect("the main display");
+    let window = TestWindow::open();
+    let (_capture, recorder) = start_capture(&display);
+    let pad = window.frame("pad");
+    let pad_px = display
+        .rect_to_px(pad)
+        .expect("the pad is on the main display");
+    let mut injector = Injector::default();
+    let mut latencies = Vec::new();
+    for _ in 0..ROUNDS {
+        thread::sleep(Duration::from_millis(600));
+        let before = recorder.count();
+        let clicked_at = Instant::now();
+        click(&mut injector, centre(pad), MouseButton::Left, 1);
+        let arrival = recorder.wait_for(before, |a| {
+            changed_around(a, pad_px).is_some_and(|r| r.w * r.h > pad_px.w * pad_px.h / 2)
+        });
+        latencies.push(arrival.expect("the pad's change was captured").at - clicked_at);
+    }
+    report(format!(
+        "injected click to captured frame with the change: {}",
+        milliseconds(&mut latencies)
+    ));
+}
+
+// ---------------------------------------------------------------- watching the person
+
+#[test]
+#[ignore = "needs a disposable Mac desktop; see the module documentation"]
+fn the_event_tap_hears_unmarked_mouse_and_keys() {
+    require_disposable_mac();
+    let granted = permissions::current();
+    let listen = CGPreflightListenEventAccess();
+    report(format!(
+        "permissions: Accessibility {}, Screen Recording {}, Input Monitoring {listen}",
+        granted.control, granted.screen_capture
+    ));
+    let window = TestWindow::open();
+    let (watch, seen) = watch_person();
+    // Events from a source without our mark stand in for the person's mouse and keyboard.
+    let source = CGEventSource::new(CGEventSourceStateID::Private).expect("an event source");
+    let at = centre(window.frame("pad"));
+    let mouse = CGEvent::new_mouse_event(
+        Some(&source),
+        CGEventType::MouseMoved,
+        objc2_core_foundation::CGPoint { x: at.x, y: at.y },
+        CGMouseButton::Left,
+    )
+    .expect("a mouse event");
+    CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&mouse));
+    for down in [true, false] {
+        let key =
+            CGEvent::new_keyboard_event(Some(&source), ESCAPE_KEY, down).expect("a key event");
+        assert_eq!(
+            CGEvent::integer_value_field(Some(&key), CGEventField::EventSourceUserData),
+            0
+        );
+        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&key));
+    }
+    thread::sleep(Duration::from_millis(700));
+    drop(watch);
+    let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    report(format!("the listen-only tap heard {seen:?}"));
+    assert!(
+        seen.contains(&PersonInput::MouseMoved),
+        "the tap hears the mouse"
+    );
+    assert!(
+        seen.contains(&PersonInput::KeyDown(KeyKind::Escape)),
+        "the tap heard no key with Accessibility {} and Input Monitoring {listen}: watching keys needs Input Monitoring",
+        granted.control
+    );
+}
+
+// ---------------------------------------------------------------- elements
+
+#[test]
+#[ignore = "needs a disposable Mac desktop; see the module documentation"]
+fn elements_include_the_fields_without_the_password_and_the_default_button() {
+    require_disposable_mac();
+    let display = main_display().expect("the main display");
+    let window = TestWindow::open();
+    // A click makes the window's app the active one even when macOS declined its own activation.
+    click(
+        &mut Injector::default(),
+        centre(window.frame("pad")),
+        MouseButton::Left,
+        1,
+    );
+    window.next("down");
+    let found = foreground(&display, crate::elements::MAX_ELEMENTS).expect("the elements are read");
+    report(format!(
+        "foreground app {:?}, window {:?}, {} elements",
+        found.app,
+        found.title,
+        found.elements.len()
+    ));
+    let with_role = |role: Role| {
+        found
+            .elements
+            .iter()
+            .find(|e| e.role == role)
+            .unwrap_or_else(|| panic!("a {role:?} in {:?}", found.elements))
+    };
+    let field = with_role(Role::TextField);
+    assert_eq!(field.label, "Name");
+    let password = with_role(Role::PasswordField);
+    assert_eq!(
+        password.value, None,
+        "the password field's value is not read"
+    );
+    let send = found
+        .elements
+        .iter()
+        .find(|e| e.role == Role::Button && e.label == "Send")
+        .expect("the Send button");
+    let expected = window.frame("send");
+    assert!(
+        (send.frame.x - expected.x).abs() <= 2.0 && (send.frame.y - expected.y).abs() <= 2.0,
+        "{:?} vs {expected:?}",
+        send.frame
+    );
+    assert!(
+        !format!("{found:?}").contains("hunter2"),
+        "the password appears nowhere"
+    );
+
+    let focused = focus().expect("the focus is read");
+    report(format!("focus: {focused:?}"));
+    assert_eq!(focused.executable.as_deref(), Some(WINDOW_NAME));
+    assert_eq!(focused.default_button.as_deref(), Some("Send"));
+}
