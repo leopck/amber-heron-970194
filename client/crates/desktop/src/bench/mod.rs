@@ -17,11 +17,12 @@ use agenthub_core::{
 };
 use gpui::{
     App, AppContext, Bounds, Context, Entity, IntoElement, ListOffset, ParentElement, Render, SharedString, Styled,
-    Window, WindowBounds, WindowOptions, canvas, div, px, size,
+    Window, WindowBounds, WindowOptions, div, px, size,
 };
 
 use crate::{
     chat::{
+        admission::ShapingBudget,
         model::ConversationModel,
         row::TurnState,
         source::{SourceError, SourceFuture, TurnSource, TurnSummary},
@@ -39,6 +40,10 @@ pub const BUDGET: Duration = Duration::from_millis(8);
 const FLING_PX_PER_FRAME: f32 = 40.0;
 const STREAM_CHARS_PER_FRAME: usize = 24;
 const SETTLE_FRAMES: usize = 30;
+/// Frames the empty window draws before its memory is read: the first frames set up the GPU and fonts.
+const EMPTY_FRAMES: usize = 10;
+/// A jump waits at most this many frames for its rows before the next jump.
+const JUMP_WAIT_FRAMES: usize = 90;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -46,11 +51,14 @@ pub struct Options {
     pub frames_per_phase: usize,
     /// A picture of the window at the end of every phase.
     pub pictures: Pictures,
+    /// `--unbounded-shaping`: every loaded row is let into the list at once, as before shaping was spread over
+    /// frames, to compare with.
+    pub unbounded_shaping: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { turns: 10_000, frames_per_phase: 600, pictures: Pictures::default() }
+        Self { turns: 10_000, frames_per_phase: 600, pictures: Pictures::default(), unbounded_shaping: false }
     }
 }
 
@@ -81,18 +89,28 @@ impl Phase {
 
 const PHASES: [Phase; 3] = [Phase::Fling, Phase::Jump, Phase::Stream];
 
-#[derive(Default)]
-struct Samples {
-    wall: Vec<Duration>,
-    cpu: Vec<Duration>,
+/// One drawn frame of a phase.
+#[derive(Clone, Copy, Debug)]
+struct FrameSample {
+    /// The drawing thread's CPU time from this frame's start to the next one's, presenting included.
+    cpu: Duration,
+    /// Wall time of the conversation's own render, layout and paint.
+    conversation: Option<Duration>,
+    /// Bytes of newly loaded text the frame shaped.
+    shaped: usize,
 }
 
-/// Frame times collected by [`BenchRoot`]: wall time from the start of rendering to the end of painting, and the
-/// drawing thread's CPU time from one frame to the next (which includes presenting).
+#[derive(Default)]
+struct Samples {
+    frames: Vec<FrameSample>,
+    /// Jump frames that shaped no newly loaded rows (only placeholders moved); not counted.
+    uncounted: usize,
+}
+
+/// Frame times collected by [`BenchRoot`].
 #[derive(Default)]
 struct FrameLog {
     phase: Option<Phase>,
-    render_started: Option<Instant>,
     last_cpu: Option<Duration>,
     samples: Vec<(Phase, Samples)>,
 }
@@ -106,21 +124,20 @@ impl FrameLog {
         self.samples.last_mut().map(|(_, s)| s)
     }
 
-    fn frame_started(&mut self) {
+    /// A frame starts; the previous one, which `shaped` bytes and took `conversation` to draw, is recorded. A jump
+    /// frame counts only when it shaped newly loaded rows, so frames that merely moved placeholders do not make a
+    /// jump look cheap.
+    fn frame_started(&mut self, shaped: usize, conversation: Option<Duration>) {
         let now = thread_cpu_time();
+        let phase = self.phase;
         if let (Some(last), Some(samples)) = (self.last_cpu, self.current()) {
-            samples.cpu.push(now.saturating_sub(last));
-        }
-        self.last_cpu = Some(now);
-    }
-
-    fn painted(&mut self) {
-        if let Some(started) = self.render_started.take() {
-            let elapsed = started.elapsed();
-            if let Some(samples) = self.current() {
-                samples.wall.push(elapsed);
+            if phase == Some(Phase::Jump) && shaped == 0 {
+                samples.uncounted += 1;
+            } else {
+                samples.frames.push(FrameSample { cpu: now.saturating_sub(last), conversation, shaped });
             }
         }
+        self.last_cpu = Some(now);
     }
 }
 
@@ -144,6 +161,8 @@ impl ImageLoader for BenchImages {
 }
 
 enum Step {
+    /// The window without a conversation, for the memory of an empty window.
+    Empty(usize),
     Loading,
     Settling(usize),
     Running { phase: usize, frame: usize },
@@ -170,10 +189,13 @@ struct BenchRoot {
     step: Step,
     rng: Rng,
     stream: Option<StreamState>,
+    /// When the conversation was opened.
     started: Instant,
     shown_after: Duration,
-    memory_empty: Option<MemoryAt>,
+    memory_empty: MemoryAt,
     memory_loaded: MemoryAt,
+    /// Frames since the last jump.
+    since_jump: usize,
 }
 
 struct StreamState {
@@ -185,16 +207,25 @@ struct StreamState {
 
 impl BenchRoot {
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.log.borrow_mut().frame_started();
+        let (shaped, conversation) = self.chat.read(cx).last_frame();
+        self.log.borrow_mut().frame_started(shaped, conversation);
         match self.step {
-            Step::Loading => {
+            Step::Empty(0) => {
                 if let Err(e) = check_text_shaping(window, cx) {
                     eprintln!("agenthub --bench-scroll: {e}");
                     std::process::exit(3);
                 }
-                if self.memory_empty.is_none() {
-                    self.memory_empty = Some(MemoryAt::now());
-                }
+                self.step = Step::Empty(1);
+            }
+            Step::Empty(n) if n < EMPTY_FRAMES => self.step = Step::Empty(n + 1),
+            Step::Empty(_) => {
+                self.memory_empty = MemoryAt::now();
+                self.started = Instant::now();
+                let source: Arc<dyn TurnSource> = Arc::new(GeneratedTurns { count: self.options.turns });
+                self.model.update(cx, |model, cx| model.open(source, cx));
+                self.step = Step::Loading;
+            }
+            Step::Loading => {
                 if self.model.read(cx).loaded_count() > 0 {
                     self.shown_after = self.started.elapsed();
                     self.step = Step::Settling(0);
@@ -249,8 +280,13 @@ impl BenchRoot {
         match phase {
             Phase::Fling => list.scroll_by(px(-FLING_PX_PER_FRAME)),
             Phase::Jump => {
-                let items = self.chat.read(cx).item_count();
-                list.scroll_to(ListOffset { item_ix: self.rng.below(items.max(1)), offset_in_item: px(0.) });
+                self.since_jump += 1;
+                let settled = self.chat.read(cx).is_settled();
+                if self.since_jump > 1 && (settled || self.since_jump >= JUMP_WAIT_FRAMES) {
+                    let items = self.chat.read(cx).item_count();
+                    list.scroll_to(ListOffset { item_ix: self.rng.below(items.max(1)), offset_in_item: px(0.) });
+                    self.since_jump = 0;
+                }
             }
             Phase::Stream => {
                 let Some(stream) = self.stream.as_mut() else { return };
@@ -267,7 +303,7 @@ impl BenchRoot {
             items: self.chat.read(cx).item_count(),
             loaded_turns: self.model.read(cx).loaded_count(),
             shown_after: self.shown_after,
-            memory_empty: self.memory_empty.unwrap_or_default(),
+            memory_empty: self.memory_empty,
             memory_loaded: self.memory_loaded,
             memory_end: MemoryAt::now(),
             image_bytes: images.used_bytes(),
@@ -305,12 +341,7 @@ impl StreamState {
 
 impl Render for BenchRoot {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        self.log.borrow_mut().render_started = Some(Instant::now());
-        let log = self.log.clone();
-        div()
-            .size_full()
-            .child(self.chat.clone())
-            .child(canvas(|_, _, _| (), move |_, _, _, _| log.borrow_mut().painted()).absolute().size_0())
+        div().size_full().child(self.chat.clone())
     }
 }
 
@@ -478,16 +509,36 @@ fn print_report(r: &Report, phases: &[(Phase, Samples)]) {
     println!("  pictures            {:.1} MiB in {} decoded", mib(r.image_bytes as u64), r.images);
     println!("budget: {:.0} ms per frame on the drawing thread", ms(BUDGET));
     for (phase, samples) in phases {
-        println!("{}:", phase.name());
-        for (label, values) in [("  render to paint (wall)", &samples.wall), ("  drawing thread CPU   ", &samples.cpu)] {
-            match Percentiles::of(values) {
-                Some(p) => {
-                    let flag = if p.over_budget(BUDGET) { "  OVER BUDGET" } else { "" };
-                    println!("{label} {p}{flag}");
-                }
-                None => println!("{label} no frames"),
+        print_phase(*phase, samples);
+    }
+}
+
+fn print_phase(phase: Phase, samples: &Samples) {
+    match phase {
+        Phase::Jump => println!("{} (frames that shaped newly loaded rows; {} placeholder-only frames not counted):", phase.name(), samples.uncounted),
+        _ => println!("{}:", phase.name()),
+    }
+    let cpu: Vec<Duration> = samples.frames.iter().map(|f| f.cpu).collect();
+    let conversation: Vec<Duration> = samples.frames.iter().filter_map(|f| f.conversation).collect();
+    for (label, values) in [("  drawing thread CPU      ", &cpu), ("  conversation draw (wall)", &conversation)] {
+        match Percentiles::of(values) {
+            Some(p) => {
+                let flag = if p.over_budget(BUDGET) { "  OVER BUDGET" } else { "" };
+                println!("{label} {p}{flag}");
             }
+            None => println!("{label} no frames"),
         }
+    }
+    if let Some(slowest) = samples.frames.iter().max_by_key(|f| f.cpu) {
+        let shaped_frames = samples.frames.iter().filter(|f| f.shaped > 0).count();
+        let shaped_max = samples.frames.iter().map(|f| f.shaped).max().unwrap_or(0);
+        println!(
+            "  slowest frame {:.2} ms CPU after shaping {} bytes; {} frames shaped new text, at most {} bytes in one",
+            ms(slowest.cpu),
+            slowest.shaped,
+            shaped_frames,
+            shaped_max
+        );
     }
 }
 
@@ -496,17 +547,22 @@ fn ms(d: Duration) -> f64 {
 }
 
 pub fn run(options: Options, cx: &mut App) {
-    let turns = options.turns;
     let mode = Mode::from_appearance(cx.window_appearance());
     cx.set_global(Theme::new(mode));
     crate::chat::view::bind_keys(cx);
-    let started = Instant::now();
     let bounds = Bounds::centered(None, size(px(1280.), px(860.)), cx);
+    let unbounded = options.unbounded_shaping;
     let open = cx.open_window(
         WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), focus: true, ..Default::default() },
         move |window, cx| {
             let images = cx.new(|_| ImageStore::new(Arc::new(BenchImages), PICTURE_BUDGET_BYTES));
-            let chat = cx.new(|cx| ChatView::new(images, cx));
+            let chat = cx.new(|cx| {
+                let mut chat = ChatView::new(images, cx);
+                if unbounded {
+                    chat.set_shaping_budget(ShapingBudget::unbounded());
+                }
+                chat
+            });
             let model = cx.new(|cx| ConversationModel::new(chat.clone(), cx));
             cx.new(|cx| {
                 cx.on_next_frame(window, |this: &mut BenchRoot, window, cx| this.tick(window, cx));
@@ -515,31 +571,23 @@ pub fn run(options: Options, cx: &mut App) {
                     model,
                     log: Rc::default(),
                     options,
-                    step: Step::Loading,
+                    step: Step::Empty(0),
                     rng: Rng::new(42),
                     stream: None,
-                    started,
+                    started: Instant::now(),
                     shown_after: Duration::ZERO,
-                    memory_empty: None,
+                    memory_empty: MemoryAt::default(),
                     memory_loaded: MemoryAt::default(),
+                    since_jump: 0,
                 }
             })
         },
     );
-    cx.spawn(async move |cx| {
-        let window = match open.await {
-            Ok(w) => w,
-            Err(e) => {
-                eprintln!("agenthub --bench-scroll: cannot open a window: {e:#}");
-                std::process::exit(2);
-            }
-        };
-        window
-            .update(cx, |root, _, cx| {
-                let source: Arc<dyn TurnSource> = Arc::new(GeneratedTurns { count: turns });
-                root.model.update(cx, |model, cx| model.open(source, cx));
-            })
-            .ok();
+    cx.spawn(async move |_| {
+        if let Err(e) = open.await {
+            eprintln!("agenthub --bench-scroll: cannot open a window: {e:#}");
+            std::process::exit(2);
+        }
     })
     .detach();
     cx.activate(true);

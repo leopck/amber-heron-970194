@@ -172,10 +172,26 @@ async fn uploads_a_file_and_shows_its_picture() {
     assert_eq!((shown.width, shown.height, shown.pixels.len()), (100, 50, 100 * 50 * 4));
     assert!(data_dir.join("images").read_dir().unwrap().next().is_some(), "the picture is kept on disk");
     let copy = data_dir.join("copy.png");
-    let saved = client.download(&attachment.url, &copy, |_| {}).await.unwrap();
+    let marked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_marks = marked.clone();
+    let mark = move |file: &std::path::Path, from: &url::Url| {
+        assert!(file.to_string_lossy().ends_with(".part"), "marked before the final name");
+        seen_marks.lock().unwrap().push(from.path().to_string());
+        Ok(())
+    };
+    let saved = client.download(&attachment.url, &copy, |_| {}, mark).await.unwrap();
     assert_eq!((saved.bytes, saved.filename.as_deref()), (size, Some("picture.png")));
     assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&path).unwrap());
-    let elsewhere = client.download("https://example.com/x", &data_dir.join("x"), |_| {}).await;
+    assert_eq!(*marked.lock().unwrap(), std::slice::from_ref(&attachment.url));
+    // Nothing is overwritten, and a failing mark leaves nothing behind.
+    let again = client.download(&attachment.url, &copy, |_| {}, |_, _| Ok(())).await;
+    assert!(matches!(again, Err(Error::Io(_))), "{again:?}");
+    assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&path).unwrap());
+    let unmarked = data_dir.join("unmarked.png");
+    let refused = client.download(&attachment.url, &unmarked, |_| {}, |_, _| Err(Error::Io("no mark".into()))).await;
+    assert!(refused.is_err() && !unmarked.exists());
+    assert!(!std::fs::read_dir(&data_dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".part")));
+    let elsewhere = client.download("https://example.com/x", &data_dir.join("x"), |_| {}, |_, _| Ok(())).await;
     assert!(matches!(elsewhere, Err(Error::Refused(_))), "{elsewhere:?}");
     let turn = client.send(&conversation.id, "chunks=2 delay=5", &[], std::slice::from_ref(&attachment.id)).await.unwrap();
     assert_eq!(turn.attachments.iter().map(|a| a.id.clone()).collect::<Vec<_>>(), [attachment.id]);
@@ -241,7 +257,9 @@ const APNS_TOKEN: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b
 fn stored_push_token(server: &Server, device: &str) -> Option<String> {
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
     let db = rusqlite::Connection::open_with_flags(server.database(), flags).unwrap();
-    db.query_row("SELECT push_token FROM devices WHERE id = ?1", [device], |r| r.get(0)).unwrap()
+    // No row yet: the device has not said hello.
+    let row = db.query_row("SELECT push_token FROM devices WHERE id = ?1", [device], |r| r.get::<_, Option<String>>(0));
+    rusqlite::OptionalExtension::optional(row).unwrap().flatten()
 }
 
 async fn wait_push_token(server: &Server, device: &str, want: Option<&str>) {
@@ -339,4 +357,103 @@ async fn a_question_arrives_once_and_is_marked_answered() {
         _ => None,
     });
     assert_eq!(answered, NotificationStatus::Answered);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_restart_only_questions_not_yet_told_arrive() {
+    let server = Server::start();
+    let (client, events, data_dir) = client(&server, "a", device("core-test-device-a", "A"));
+    sign_in(&client).await;
+    let project = client.create_project("Questions").await.unwrap();
+    let first = client.create_conversation(&project.id, None).await.unwrap().id;
+    client.send(&first, "chunks=2 delay=5 e2e:question", &[], &[]).await.unwrap();
+    let told = events.wait_for("the first question", TURN_TIMEOUT, |e| match e {
+        Event::Notification(n) if n.conversation_id.as_deref() == Some(first.as_str()) => Some(n.id.clone()),
+        _ => None,
+    });
+    let conversation = client.create_conversation(&project.id, None).await.unwrap();
+    drop(client);
+
+    // While the app is closed, the agent asks again (through another client of the same person).
+    let (other, other_events, _) = common::client(&server, "other", device("core-test-device-b", "B"));
+    sign_in(&other).await;
+    let turn = other.send(&conversation.id, "chunks=2 delay=5 e2e:question", &[], &[]).await.unwrap();
+    other_events.wait_for("the second question's turn", TURN_TIMEOUT, |e| match e {
+        Event::Turn { turn: t, change: TurnChange::Finished(_), .. } if t.id == turn.id => Some(()),
+        _ => None,
+    });
+
+    // The app starts again: the new question arrives once, the one it was told about before does not.
+    let (_again, events) = client_in(&server, &data_dir, device("core-test-device-a", "A"));
+    let mut seen = Vec::new();
+    events.wait_for("the question asked while closed", TURN_TIMEOUT, |e| match e {
+        Event::Notification(n) => {
+            seen.push(n.id.clone());
+            (n.conversation_id.as_deref() == Some(conversation.id.as_str())).then_some(())
+        }
+        _ => None,
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    events.wait_for_none("more notifications", Duration::from_millis(500), |e| match e {
+        Event::Notification(n) => {
+            seen.push(n.id.clone());
+            Some(())
+        }
+        _ => None,
+    });
+    assert!(!seen.contains(&told), "the question told before the restart did not arrive again: {seen:?}");
+    assert_eq!(seen.len(), 1, "{seen:?}");
+}
+
+const QUICK_POLL: agenthub_core::PollIntervals =
+    agenthub_core::PollIntervals { normal: Duration::from_secs(2), power_saving: Duration::from_secs(10) };
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_the_device_link_questions_are_read_every_interval_once() {
+    // The user's server as released: no /device/ws (it hangs up), notifications only through the API.
+    let server = Server::start_in(&common::released_tree("df795cc"), &[]);
+    let (client, events, _) = common::client_with_config(&server, "a", |c| c.notification_poll = QUICK_POLL, &server.url(), device("core-test-device-a", "A"));
+    sign_in(&client).await;
+    events.wait_for("the device link to be unavailable", TURN_TIMEOUT, |e| {
+        matches!(e, Event::Connection(agenthub_core::ConnectionState::Unavailable { .. })).then_some(())
+    });
+    let (other, other_events, _) = common::client(&server, "other", device("core-test-device-b", "B"));
+    sign_in(&other).await;
+    let project = other.create_project("Questions").await.unwrap();
+    let conversation = other.create_conversation(&project.id, None).await.unwrap();
+    let turn = other.send(&conversation.id, "chunks=2 delay=5 e2e:question", &[], &[]).await.unwrap();
+    other_events.wait_for("the question's turn", TURN_TIMEOUT, |e| match e {
+        Event::Turn { turn: t, change: TurnChange::Finished(_), .. } if t.id == turn.id => Some(()),
+        _ => None,
+    });
+    let asked = std::time::Instant::now();
+    let question = events.wait_for("the question", TURN_TIMEOUT, |e| match e {
+        Event::Notification(n) if n.conversation_id.as_deref() == Some(conversation.id.as_str()) => Some(n.id.clone()),
+        _ => None,
+    });
+    assert!(asked.elapsed() <= QUICK_POLL.normal + Duration::from_secs(1), "within one interval: {:?}", asked.elapsed());
+    events.wait_for_none("the same question again", QUICK_POLL.normal * 3, |e| match e {
+        Event::Notification(n) if n.id == question => Some(()),
+        _ => None,
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_polled_while_the_device_link_works() {
+    let server = Server::start();
+    let proxy = common::CountingProxy::start(server.port, "GET /api/notifications").await;
+    let (client, events, _) = common::client_with_config(&server, "a", |c| c.notification_poll = QUICK_POLL, &proxy.url(), device("core-test-device-a", "A"));
+    sign_in(&client).await;
+    events.wait_for("the device link", TURN_TIMEOUT, |e| matches!(e, Event::Connection(agenthub_core::ConnectionState::Online)).then_some(()));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let at_online = proxy.count();
+    assert!(at_online >= 1, "the catch-up after connecting went through the proxy");
+    client.refresh_notifications();
+    tokio::time::sleep(QUICK_POLL.normal * 3).await;
+    assert_eq!(proxy.count(), at_online, "no reads while the device link brings notifications");
+
+    // The link goes down: reading starts at once and repeats.
+    client.set_device_connection(false);
+    tokio::time::sleep(QUICK_POLL.normal * 2 + Duration::from_millis(500)).await;
+    assert!(proxy.count() >= at_online + 2, "reads while the link is down: {} after {at_online}", proxy.count());
 }

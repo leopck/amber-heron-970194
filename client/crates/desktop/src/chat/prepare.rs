@@ -177,10 +177,11 @@ fn response_rows(b: &mut Builder, ri: usize, response: &Response, cache: &BlockC
         }
     }
     flush_tools(b, ri, &mut tools, running);
-    if let Some(error) = &response.error
-        && state != TurnState::Done
-    {
-        b.push(&[5, ri], RowBody::Error(plain(error.clone().into(), Ink::Err)), gap::BLOCK);
+    match (&response.error, state) {
+        (Some(_), TurnState::Done) | (None, _) => {}
+        // Stopped on purpose: the head already says so; the server's reason is a quiet note, not an error.
+        (Some(reason), TurnState::Cancelled) => b.push(&[5, ri], RowBody::Note(reason.clone().into()), gap::BLOCK),
+        (Some(error), _) => b.push(&[5, ri], RowBody::Error(plain(error.clone().into(), Ink::Err)), gap::BLOCK),
     }
     if running {
         b.push(&[6, ri], RowBody::Working, gap::BLOCK);
@@ -248,7 +249,7 @@ fn tool_rows(b: &mut Builder, ri: usize, pi: usize, tool: &ToolPart) {
         return;
     }
     if !tool.input.is_empty() {
-        let text = plain(tool.input.clone().into(), Ink::Text2);
+        let text = plain_in(tool.input.clone().into(), Face::Mono, Ink::Text2);
         b.push(&[9, ri, pi, 0], RowBody::ToolOutput { label: Some("Input".into()), text, last: tool.output.is_empty() }, gap::CODE_PIECE);
     }
     output_rows(b, ri, pi, tool, &key);
@@ -269,7 +270,7 @@ fn output_rows(b: &mut Builder, ri: usize, pi: usize, tool: &ToolPart, key: &Sha
     let count = pieces.len();
     for (k, piece) in pieces.into_iter().enumerate() {
         let label = (k == 0).then(|| SharedString::from("Output"));
-        let text = plain(SharedString::from(piece.to_owned()), Ink::Text2);
+        let text = plain_in(SharedString::from(piece.to_owned()), Face::Mono, Ink::Text2);
         b.push(&[9, ri, pi, k + 1], RowBody::ToolOutput { label, text, last: k + 1 == count }, gap::CODE_PIECE);
     }
     let total = tool.output_length.max(output.chars().count() as u64);
@@ -481,7 +482,12 @@ fn run(len: usize, style: RunStyle) -> Run {
 
 /// Unstyled text in one colour.
 pub fn plain(text: SharedString, ink: Ink) -> RichText {
-    let runs = if text.is_empty() { Vec::new() } else { vec![run(text.len(), RunStyle::plain(Face::Ui, Weight::Normal, ink))] };
+    plain_in(text, Face::Ui, ink)
+}
+
+/// Unstyled text in one face and colour.
+fn plain_in(text: SharedString, face: Face, ink: Ink) -> RichText {
+    let runs = if text.is_empty() { Vec::new() } else { vec![run(text.len(), RunStyle::plain(face, Weight::Normal, ink))] };
     RichText { text, runs, links: Vec::new() }
 }
 

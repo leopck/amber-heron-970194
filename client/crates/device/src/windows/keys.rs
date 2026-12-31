@@ -15,11 +15,17 @@ pub struct ScanCode {
 }
 
 const fn plain(code: u16) -> ScanCode {
-    ScanCode { code, extended: false }
+    ScanCode {
+        code,
+        extended: false,
+    }
 }
 
 const fn extended(code: u16) -> ScanCode {
-    ScanCode { code, extended: true }
+    ScanCode {
+        code,
+        extended: true,
+    }
 }
 
 pub fn scan_code(key: KeyCode) -> ScanCode {

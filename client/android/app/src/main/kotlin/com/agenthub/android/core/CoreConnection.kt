@@ -61,6 +61,7 @@ class CoreConnection(private val context: Context, private val settings: Setting
             host = host,
             onEvent = ::onEvent,
         )
+        core.setPowerSaving(context.getSystemService(android.os.PowerManager::class.java).isPowerSaveMode)
         _core.value = core
         _signedIn.value = core.isSignedIn()
         if (settings.keepConnected) DeviceConnectionService.start(context)

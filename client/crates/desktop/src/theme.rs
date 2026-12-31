@@ -159,6 +159,11 @@ pub fn set_mode(mode: Mode, cx: &mut App) {
         c.caret = ours.accent;
         c.selection = ours.selection;
         c.primary = ours.accent;
+        c.primary_foreground = gpui::white();
+        c.button_primary = ours.accent;
+        c.button_primary_hover = ours.accent.opacity(0.9);
+        c.button_primary_active = ours.accent.opacity(0.8);
+        c.button_primary_foreground = gpui::white();
         c.muted_foreground = ours.muted;
         c.popover = ours.panel_2;
         c.popover_foreground = ours.text;

@@ -1,6 +1,8 @@
-//! The Cloudflare Access login, when the server sits behind Access: its login page in a web view that may show
-//! only the Access pages and the server. Once the browser view is back on the server with a `CF_Authorization`
-//! cookie, the cookie goes to the client and the window closes.
+//! The Cloudflare Access login, when the server sits behind Access: its login page in a web view of its own (its
+//! cookies are not the House's). Access sends people on to their identity provider (Google, Okta, …), so the view
+//! shows any https page, and plain http only on private networks; it opens no pop-ups, downloads or other schemes,
+//! and its title names the site it shows. Once the view is back on the server's own origin with a
+//! `CF_Authorization` cookie there, the cookie goes to the client and the window closes.
 
 use std::sync::Arc;
 
@@ -9,14 +11,12 @@ use gpui::{AnyWindowHandle, App, AsyncApp, Global, Task, WindowHandle, px, size}
 use url::Url;
 
 use super::{
-    address::same_origin,
-    webview::{self, WebEvent, WebWindow, WebWindowSpec},
+    address::{is_private_url, same_origin},
+    webview::{self, Outside, Profile, WebEvent, WebWindow, WebWindowSpec},
 };
 
 /// The cookie Cloudflare Access sets on the protected site.
 const ACCESS_COOKIE: &str = "CF_Authorization";
-/// Cloudflare Access team login pages live below this domain.
-const ACCESS_DOMAIN: &str = "cloudflareaccess.com";
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum AccessError {
@@ -28,13 +28,14 @@ pub enum AccessError {
     Keep(String),
 }
 
-/// Whether the login web view may show `url`: the server, or an https page of Cloudflare Access.
+/// Whether the login web view may show `url`: the server, any https page, or plain http on a private network.
 pub fn may_show(url: &Url, server: &Url) -> bool {
-    if same_origin(url, server) {
-        return true;
-    }
-    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-    url.scheme() == "https" && (host == ACCESS_DOMAIN || host.ends_with(&format!(".{ACCESS_DOMAIN}")))
+    same_origin(url, server) || url.scheme() == "https" || (url.scheme() == "http" && is_private_url(url))
+}
+
+/// The window's title while it shows `url`, so the person sees where they type their password.
+pub fn title_for(url: &Url) -> String {
+    format!("Sign in · {}", url.host_str().unwrap_or("…"))
 }
 
 /// The login in progress and everyone waiting for it to finish.
@@ -81,14 +82,20 @@ fn open_window(client: Client, login_url: Url, cx: &mut App) -> Task<Option<Wind
     let server = client.server();
     let allowed_server = server.clone();
     let spec = WebWindowSpec {
-        title: "Cloudflare Access".into(),
+        title: title_for(&login_url).into(),
         size: size(px(520.), px(720.)),
         url: login_url,
         cookies: Vec::new(),
         allowed: Arc::new(move |url| may_show(url, &allowed_server)),
+        outside: Outside::Blocked,
+        profile: Profile::AccessLogin,
     };
     let on_loaded = move |this: &mut WebWindow, event: WebEvent, window: &mut gpui::Window, cx: &mut gpui::Context<WebWindow>| {
-        let WebEvent::Loaded(url) = event;
+        let url = match event {
+            WebEvent::Opening(url) => return window.set_window_title(&title_for(&url)),
+            WebEvent::Loaded(url) => url,
+        };
+        window.set_window_title(&title_for(&url));
         if !same_origin(&url, &server) {
             return;
         }
@@ -131,14 +138,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shows_only_the_server_and_access_pages() {
+    fn shows_https_pages_the_server_and_private_http_only() {
         let server = Url::parse("https://hub.example.invalid/").unwrap();
         let show = |s: &str| may_show(&Url::parse(s).unwrap(), &server);
         assert!(show("https://hub.example.invalid/cdn-cgi/access/authorized?token=x"));
         assert!(show("https://team.cloudflareaccess.com/cdn-cgi/access/login/hub.example.invalid"));
-        assert!(!show("http://team.cloudflareaccess.com/"), "Access pages only over https");
-        assert!(!show("https://cloudflareaccess.com.example.invalid/"), "a look-alike host is not Access");
-        assert!(!show("https://accounts.example.invalid/o/oauth2/auth"));
-        assert!(!show("https://hub.example.invalid:8443/"), "another port is another site");
+        assert!(show("https://accounts.example.invalid/o/oauth2/auth"), "identity providers are https pages anywhere");
+        assert!(show("http://192.168.77.20:8080/login"), "plain http on a private network");
+        assert!(!show("http://idp.example.invalid/login"), "plain http on the internet");
+        assert!(!show("ftp://hub.example.invalid/"));
+        assert!(!show("file:///etc/hosts"));
+        assert!(!show("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn the_title_names_the_site_shown() {
+        assert_eq!(title_for(&Url::parse("https://accounts.example.invalid/x").unwrap()), "Sign in · accounts.example.invalid");
     }
 }

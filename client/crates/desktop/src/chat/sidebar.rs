@@ -45,6 +45,13 @@ impl ConversationList {
         Self { library, search, active: None, _subscriptions: subscriptions }
     }
 
+    /// Types `query` into the search field, as the person would.
+    #[cfg(all(debug_assertions, feature = "window-pictures"))]
+    pub fn search_for(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |input, cx| input.set_value(query, window, cx));
+        self.library.update(cx, |library, cx| library.set_search(query.to_owned().into(), cx));
+    }
+
     pub fn set_active(&mut self, conversation: Option<String>, cx: &mut Context<Self>) {
         if self.active != conversation {
             self.active = conversation;
@@ -105,7 +112,7 @@ impl ConversationList {
                         .py(px(5.))
                         .rounded(px(6.))
                         .cursor_pointer()
-                        .when(active, |d| d.bg(t.panel_3))
+                        .when(active, |d| d.bg(t.accent_soft))
                         .hover(|s| s.bg(t.panel_2))
                         .on_click(cx.listener(move |_, _, _, cx| cx.emit(ListEvent::OpenById(id.clone()))))
                         .child(div().text_size(px(13.)).text_color(t.text).truncate().child(hit.title.clone()))
@@ -186,7 +193,7 @@ impl ConversationList {
                         .text_size(px(13.))
                         .cursor_pointer()
                         .text_color(if active { t.text } else { t.text_2 })
-                        .when(active, |d| d.bg(t.panel_3))
+                        .when(active, |d| d.bg(t.accent_soft))
                         .hover(|s| s.bg(t.panel_2))
                         .on_click(cx.listener(move |_, _, _, cx| cx.emit(ListEvent::Open(conversation.clone()))))
                         .child(title)

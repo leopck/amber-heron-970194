@@ -14,7 +14,10 @@ pub struct SyntheticScreen {
     control: bool,
     image: Mutex<ScreenImage>,
     changed: Mutex<Vec<Rect>>,
-    presented: AtomicU64,
+    /// Pictures decoded so far: the sequence number of the newest.
+    decoded: AtomicU64,
+    /// The newest picture the view acknowledged, as core's `ack` does: everything decoded when it was presented.
+    acked: AtomicU64,
 }
 
 impl SyntheticScreen {
@@ -24,7 +27,8 @@ impl SyntheticScreen {
             control,
             image: Mutex::new(ScreenImage::new(size.width, size.height)?),
             changed: Mutex::new(Vec::new()),
-            presented: AtomicU64::new(0),
+            decoded: AtomicU64::new(0),
+            acked: AtomicU64::new(0),
         })
     }
 
@@ -32,12 +36,14 @@ impl SyntheticScreen {
     pub fn receive(&self, rects: &[EncodedRect]) -> agenthub_core::Result<()> {
         let drawn = self.image.lock().unwrap_or_else(std::sync::PoisonError::into_inner).apply(rects)?;
         self.changed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(drawn);
+        self.decoded.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
-    /// How many times the view said its pictures were shown.
-    pub fn presented_count(&self) -> u64 {
-        self.presented.load(Ordering::SeqCst)
+    /// Pictures decoded and not yet acknowledged, which a device counts against its limit.
+    pub fn in_flight(&self) -> u64 {
+        let acked = self.acked.load(Ordering::SeqCst);
+        self.decoded.load(Ordering::SeqCst) - acked
     }
 }
 
@@ -57,7 +63,7 @@ impl ScreenSource for SyntheticScreen {
     }
 
     fn presented(&self) {
-        self.presented.fetch_add(1, Ordering::SeqCst);
+        self.acked.fetch_max(self.decoded.load(Ordering::SeqCst), Ordering::SeqCst);
     }
 
     fn input(&self, _: &[InputEvent]) -> agenthub_core::Result<()> {
@@ -87,7 +93,13 @@ impl DesktopPainter {
     /// Frame `n` as changed JPEG rectangles; `None` when nothing changed.
     pub fn frame(&mut self, n: u64) -> agenthub_core::Result<Option<Vec<EncodedRect>>> {
         let dirty = self.paint(n);
-        let frame = Frame { width: self.size.width, height: self.size.height, stride: self.size.width as usize * 4, bgra: &self.pixels, dirty: dirty.as_deref() };
+        let frame = Frame {
+            width: self.size.width,
+            height: self.size.height,
+            stride: self.size.width as usize * 4,
+            bgra: &self.pixels,
+            dirty: dirty.as_deref(),
+        };
         self.encoder.encode(&frame)
     }
 
@@ -165,5 +177,20 @@ mod tests {
         screen.receive(&painter.frame(1).unwrap().unwrap()).unwrap();
         let small: u64 = screen.take_changes().iter().map(|p| u64::from(p.rect.w * p.rect.h)).sum();
         assert!(small < whole / 10, "{small}");
+    }
+
+    #[test]
+    fn one_presentation_of_two_merged_pictures_acknowledges_both() {
+        let size = ScreenSize { width: 640, height: 480 };
+        let mut painter = DesktopPainter::new(size);
+        let screen = SyntheticScreen::new(size, false).unwrap();
+        screen.receive(&painter.frame(0).unwrap().unwrap()).unwrap();
+        screen.receive(&painter.frame(1).unwrap().unwrap()).unwrap();
+        assert_eq!(screen.in_flight(), 2);
+        screen.take_changes();
+        screen.presented();
+        assert_eq!(screen.in_flight(), 0, "the device may send two more, as core's ack of the newest seq allows");
+        screen.presented();
+        assert_eq!(screen.in_flight(), 0);
     }
 }

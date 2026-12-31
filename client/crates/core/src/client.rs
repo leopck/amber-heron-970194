@@ -25,6 +25,7 @@ use crate::net::http::{EventSink, Http};
 use crate::secret::{FileSecretStore, SecretStore};
 use crate::store::Store;
 use crate::turns::{self, LiveTurn, turns_from_json};
+use crate::notifications::Poller;
 use crate::{download, notifications, upload};
 use crate::wire;
 
@@ -55,6 +56,7 @@ struct Shared {
     live: Arc<LiveContext>,
     socket: DeviceSocket,
     images: Images,
+    poller: Arc<Poller>,
 }
 
 impl Shared {
@@ -111,8 +113,8 @@ impl Client {
             config.secrets.clone().unwrap_or_else(|| Arc::new(FileSecretStore::new(config.data_dir.join("secrets"))));
         let credentials = Arc::new(Credentials::load(secrets)?);
         let app_events: EventSink = Arc::new(events);
-        let notified = Arc::new(std::sync::OnceLock::new());
-        let events = notifications::filtered(app_events.clone(), notified.clone());
+        let poller_slot = Arc::new(std::sync::OnceLock::new());
+        let events = notifications::filtered(app_events.clone(), poller_slot.clone());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(WORKER_THREADS)
             .thread_name("agenthub")
@@ -122,9 +124,11 @@ impl Client {
         let store = Store::open(&config.data_dir.join("store.sqlite"))?;
         let socket = DeviceSocket::start(config.server, config.device, credentials, events.clone(), runtime.handle().clone());
         let images = Images::new(http.clone(), config.data_dir.join("images"));
-        let _ = notified.set((http.clone(), store.clone()));
+        let poller = Poller::new(http.clone(), store.clone(), app_events.clone(), config.notification_poll);
+        let _ = poller_slot.set(poller.clone());
+        runtime.spawn(poller.clone().run());
         let live = Arc::new(LiveContext { http, store, events: app_events, following: Following::default() });
-        let shared = Arc::new(Shared { live, socket, images });
+        let shared = Arc::new(Shared { live, socket, images, poller });
         Ok(Self { inner: Arc::new(Inner { runtime: Some(runtime), shared }) })
     }
 
@@ -471,6 +475,18 @@ impl Client {
         .await
     }
 
+    /// Sync. The app came to the front or the computer woke up: notifications are read now if the device link
+    /// cannot bring them (nothing happens while it is up).
+    pub fn refresh_notifications(&self) {
+        self.inner.shared.poller.poll_now();
+    }
+
+    /// Sync. Power is short (low-power mode, battery saver): notifications are read less often while the device
+    /// link is down.
+    pub fn set_power_saving(&self, saving: bool) {
+        self.inner.shared.poller.set_power_saving(saving);
+    }
+
     pub async fn read_notification(&self, id: &str) -> Result<()> {
         self.post_empty(format!("/api/notifications/{id}/read")).await
     }
@@ -510,11 +526,19 @@ impl Client {
     }
 
     /// Saves a server path (a project file, a turn's files.zip, an attachment's `url`) to `dest` with the login,
-    /// streamed; `progress` gets the bytes written. Addresses elsewhere are refused.
-    pub async fn download(&self, path: &str, dest: &Path, progress: impl Fn(u64) + Send + Sync + 'static) -> Result<Download> {
+    /// streamed; `progress` gets the bytes written. Addresses elsewhere are refused. `dest` must not exist (nothing
+    /// is overwritten). `mark` must mark the finished file as coming from the internet (quarantine / Zone.Identifier)
+    /// before core gives it its final name; a failing mark fails the download and leaves nothing behind.
+    pub async fn download(
+        &self,
+        path: &str,
+        dest: &Path,
+        progress: impl Fn(u64) + Send + Sync + 'static,
+        mark: impl Fn(&Path, &Url) -> Result<()> + Send + Sync + 'static,
+    ) -> Result<Download> {
         let (path, dest) = (path.to_string(), dest.to_path_buf());
         let shared = self.shared();
-        self.spawn(async move { download::download(shared.http(), &path, &dest, &progress).await }).await
+        self.spawn(async move { download::download(shared.http(), &path, &dest, &progress, &mark).await }).await
     }
 
     /// A picture (an address on the server or elsewhere), decoded and scaled so its longest side is at most `max_px`.

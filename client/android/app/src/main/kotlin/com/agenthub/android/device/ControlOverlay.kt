@@ -10,6 +10,7 @@ import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -18,6 +19,8 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.view.OneShotPreDrawListener
+import com.agenthub.kit.control.AllowDelay
 import com.agenthub.kit.control.HostingIndicator
 import com.agenthub.kit.control.PixelRect
 import com.agenthub.kit.control.Prompts
@@ -105,7 +108,7 @@ class ControlOverlay(private val service: AccessibilityService, private val onOu
         card.addView(label(content.footnote, 12f, color = Color.GRAY).apply { setPadding(0, dp(12), 0, 0) })
         val buttons = LinearLayout(service).apply { gravity = Gravity.END }
         buttons.addView(Button(service).apply { text = Prompts.REFUSE; setOnClickListener { answer(false) } })
-        buttons.addView(Button(service).apply { text = Prompts.ALLOW; setOnClickListener { answer(true) } })
+        buttons.addView(allowButton())
         card.addView(buttons)
         val layout = params(dp(340), WindowManager.LayoutParams.WRAP_CONTENT, touchable = true, gravity = Gravity.CENTER)
         layout.dimAmount = 0.4f
@@ -113,6 +116,24 @@ class ControlOverlay(private val service: AccessibilityService, private val onOu
         windows.addView(card, layout)
         prompt = card
         promptAnswer = onAnswer
+    }
+
+    /**
+     * Allow, disabled until [AllowDelay] passed after the question was first drawn. A finger already down when it
+     * becomes enabled does not press it.
+     */
+    private fun allowButton(): Button {
+        val delay = AllowDelay()
+        val button = Button(service).apply {
+            text = Prompts.ALLOW
+            isEnabled = false
+            setOnClickListener { if (delay.isArmed(SystemClock.uptimeMillis())) answer(true) }
+        }
+        OneShotPreDrawListener.add(button) {
+            delay.drawn(SystemClock.uptimeMillis())
+            handler.postDelayed({ button.isEnabled = true }, AllowDelay.DELAY_MS)
+        }
+        return button
     }
 
     fun closePrompt() = answer(null)

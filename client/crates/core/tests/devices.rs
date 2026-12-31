@@ -329,21 +329,29 @@ struct ModelRequest {
     messages: serde_json::Value,
 }
 
-/// The instructions (not the screen updates the server adds) among the messages, oldest first.
-fn instructions(messages: &serde_json::Value) -> Vec<String> {
-    let text = |m: &serde_json::Value| match &m["content"] {
+/// A message's text, whether it carries a picture (a list of parts) or not.
+fn message_text(message: &serde_json::Value) -> String {
+    match &message["content"] {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
         _ => String::new(),
-    };
-    messages.as_array().unwrap().iter().filter(|m| m["role"] == "user").map(text).filter(|t| !t.starts_with("The screen now")).collect()
+    }
+}
+
+/// A message of the person (not a screen update the server adds after actions).
+fn is_instruction(message: &serde_json::Value) -> bool {
+    message["role"] == "user" && !message_text(message).starts_with("The screen now")
+}
+
+/// The instructions among the messages, oldest first.
+fn instructions(messages: &serde_json::Value) -> Vec<String> {
+    messages.as_array().unwrap().iter().filter(|m| is_instruction(m)).map(message_text).collect()
 }
 
 fn acted_since_last_instruction(messages: &serde_json::Value) -> bool {
     let list = messages.as_array().unwrap();
-    let last_instruction = list.iter().rposition(|m| m["role"] == "user" && !m["content"].as_str().is_some_and(|t| t.starts_with("The screen now")) && !m["content"].is_array());
-    let last_instruction = last_instruction.or_else(|| list.iter().rposition(|m| m["role"] == "user" && m["content"].is_array() && !m["content"][0]["text"].as_str().unwrap_or("").starts_with("The screen now")));
-    list.iter().skip(last_instruction.map_or(0, |i| i + 1)).any(|m| m["role"] == "tool")
+    let last = list.iter().rposition(is_instruction).map_or(0, |i| i + 1);
+    list[last..].iter().any(|m| m["role"] == "tool")
 }
 
 enum Reply {
@@ -504,10 +512,20 @@ async fn the_live_assistant_acts_takes_a_correction_and_keeps_a_record() {
     });
     let corrected_at = Instant::now();
     shown.assist_say(&assist, "No, press Cancel instead").unwrap();
-    assert_eq!(wait_idle("the corrected instruction to be done"), None);
+    let mut seen = Vec::new();
+    let idle = events.wait_for("the corrected instruction to be done", WAIT, |e| match e {
+        Event::Assist { assist: id, event: AssistEvent::Idle { error } } if *id == assist => Some(error.clone()),
+        Event::Assist { event, .. } => {
+            seen.push(format!("{event:?}"));
+            None
+        }
+        _ => None,
+    });
+    assert_eq!(idle, None);
     let calls = host.calls.lock().unwrap().clone();
     let acts: Vec<_> = calls.iter().filter_map(|c| match c { Call::Act { actions, .. } => Some(actions[0].clone()), _ => None }).collect();
-    assert_eq!(acts.len(), 2, "the slow answer led to no action: {calls:?}");
+    let asked: Vec<Vec<String>> = model.requests.lock().unwrap().iter().map(|r| instructions(&r.messages)).collect();
+    assert_eq!(acts.len(), 2, "the slow answer led to no action: {calls:?}\nmodel asked with: {asked:?}\nevents: {seen:?}");
     assert!(matches!(acts[1], agenthub_core::Action::Click { at: agenthub_core::Target::Element(2), .. }), "{acts:?}");
     let requests = model.requests.lock().unwrap().clone();
     let asked_again = requests.iter().find(|r| r.arrived > corrected_at).expect("asked again");
@@ -532,4 +550,89 @@ async fn the_live_assistant_acts_takes_a_correction_and_keeps_a_record() {
     assert_eq!(prompts[0], "Press OK");
     assert!(prompts[1].contains("slowly") && prompts[1].contains("Cancel instead"), "{prompts:?}");
     assert!(recorded.iter().all(|t| t.status == agenthub_core::api::Status::Done));
+}
+
+/// A WebSocket upgrade (the device link), not one of the API reads the client also makes.
+fn is_upgrade(request: &[u8]) -> bool {
+    String::from_utf8_lossy(request).to_ascii_lowercase().contains("upgrade: websocket")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_without_the_device_link_is_unavailable_and_not_stormed() {
+    // An older server: HTTP works, the upgrade is answered with a plain 404.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let attempts = Arc::new(AtomicU32::new(0));
+    let counted = attempts.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buffer = [0u8; 4096];
+            let n = stream.read(&mut buffer).await.unwrap_or(0);
+            if is_upgrade(&buffer[..n]) {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 9\r\nconnection: close\r\n\r\nNot Found").await;
+        }
+    });
+    let data_dir = std::env::temp_dir().join(format!("agenthub-unavailable-{}-{port}", std::process::id()));
+    agenthub_core::SecretStore::set(&agenthub_core::FileSecretStore::new(data_dir.join("secrets")), "session", "saved.login").unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let sender = Mutex::new(sender);
+    let config = agenthub_core::ClientConfig::new(format!("http://127.0.0.1:{port}/").parse().unwrap(), data_dir.clone(), device("core-test-old", "Old"));
+    let client = agenthub_core::Client::new(config, move |event| {
+        let _ = sender.lock().unwrap().send(event);
+    })
+    .unwrap();
+    let reason = loop {
+        match receiver.recv_timeout(WAIT).expect("a connection state") {
+            Event::Connection(ConnectionState::Unavailable { reason }) => break reason,
+            Event::Connection(ConnectionState::Offline { reason }) => panic!("reported as offline: {reason}"),
+            _ => {}
+        }
+    };
+    assert!(reason.contains("no device link"), "{reason}");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 1, "no retries right after the server's own refusal");
+    drop(client);
+    let _ = std::fs::remove_dir_all(data_dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_hangs_up_on_the_device_link_is_unavailable_after_two_tries() {
+    // The current main: it takes the connection and closes it for any WebSocket path it does not know.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let attempts = Arc::new(AtomicU32::new(0));
+    let counted = attempts.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            use tokio::io::AsyncReadExt;
+            let mut buffer = [0u8; 4096];
+            let n = stream.read(&mut buffer).await.unwrap_or(0);
+            if is_upgrade(&buffer[..n]) {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+            drop(stream);
+        }
+    });
+    let data_dir = std::env::temp_dir().join(format!("agenthub-hangup-{}-{port}", std::process::id()));
+    agenthub_core::SecretStore::set(&agenthub_core::FileSecretStore::new(data_dir.join("secrets")), "session", "saved.login").unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let sender = Mutex::new(sender);
+    let config = agenthub_core::ClientConfig::new(format!("http://127.0.0.1:{port}/").parse().unwrap(), data_dir.clone(), device("core-test-old", "Old"));
+    let client = agenthub_core::Client::new(config, move |event| {
+        let _ = sender.lock().unwrap().send(event);
+    })
+    .unwrap();
+    let reason = loop {
+        if let Event::Connection(ConnectionState::Unavailable { reason }) = receiver.recv_timeout(WAIT).expect("a connection state") {
+            break reason;
+        }
+    };
+    assert!(reason.contains("no device link"), "{reason}");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 2, "one retry for a possible restart, then quiet");
+    drop(client);
+    let _ = std::fs::remove_dir_all(data_dir);
 }

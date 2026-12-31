@@ -42,7 +42,10 @@ const NORMALIZED_SPAN: i64 = 65_536;
 /// the whole virtual desktop with 0..=65535 on each axis. Windows maps a normalised value `n` back to pixel
 /// `floor(n * size / 65536)`, so this aims at the pixel's centre to land on it after that rounding.
 pub fn normalized_point(x: i32, y: i32, desktop: PixelRect) -> (i32, i32) {
-    (normalize(x - desktop.left, desktop.width()), normalize(y - desktop.top, desktop.height()))
+    (
+        normalize(x - desktop.left, desktop.width()),
+        normalize(y - desktop.top, desktop.height()),
+    )
 }
 
 fn normalize(offset: i32, size: i32) -> i32 {
@@ -81,7 +84,12 @@ mod tests {
     use super::*;
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> PixelRect {
-        PixelRect { left, top, right, bottom }
+        PixelRect {
+            left,
+            top,
+            right,
+            bottom,
+        }
     }
 
     /// What Windows does with a normalised coordinate, as documented for `MOUSEINPUT`.
@@ -91,7 +99,10 @@ mod tests {
 
     fn round_trip(x: i32, y: i32, desktop: PixelRect) -> (i32, i32) {
         let (nx, ny) = normalized_point(x, y, desktop);
-        (denormalize(nx, desktop.left, desktop.width()), denormalize(ny, desktop.top, desktop.height()))
+        (
+            denormalize(nx, desktop.left, desktop.width()),
+            denormalize(ny, desktop.top, desktop.height()),
+        )
     }
 
     #[test]
@@ -106,7 +117,14 @@ mod tests {
     fn a_monitor_left_of_the_primary_one_has_negative_pixels_that_still_land_exactly() {
         // A 2560×1440 monitor left of a 1920×1080 primary one, aligned at the bottom.
         let desktop = rect(-2560, -360, 1920, 1080);
-        for (x, y) in [(-2560, -360), (-1, 0), (0, 0), (1919, 1079), (-1280, 700), (960, 540)] {
+        for (x, y) in [
+            (-2560, -360),
+            (-1, 0),
+            (0, 0),
+            (1919, 1079),
+            (-1280, 700),
+            (960, 540),
+        ] {
             assert_eq!(round_trip(x, y, desktop), (x, y));
         }
     }
@@ -115,7 +133,10 @@ mod tests {
     fn points_outside_the_desktop_are_pinned_to_its_edge() {
         let desktop = rect(0, 0, 1920, 1080);
         assert_eq!(round_trip(-50, 5000, desktop), (0, 1079));
-        assert_eq!(normalized_point(i32::MAX, i32::MIN, desktop), normalized_point(1919, 0, desktop));
+        assert_eq!(
+            normalized_point(i32::MAX, i32::MIN, desktop),
+            normalized_point(1919, 0, desktop)
+        );
     }
 
     #[test]
@@ -140,7 +161,10 @@ mod tests {
     #[test]
     fn clipping_keeps_only_the_overlap() {
         let screen = rect(0, 0, 100, 100);
-        assert_eq!(rect(-10, 90, 20, 120).clipped_to(screen), Some(rect(0, 90, 20, 100)));
+        assert_eq!(
+            rect(-10, 90, 20, 120).clipped_to(screen),
+            Some(rect(0, 90, 20, 100))
+        );
         assert_eq!(rect(100, 0, 120, 10).clipped_to(screen), None);
     }
 }

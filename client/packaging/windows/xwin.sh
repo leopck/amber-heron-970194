@@ -10,7 +10,9 @@
 # gpui compiles its Direct3D shaders with fxc.exe, which exists only on Windows. Debug builds from here get empty
 # placeholder shaders: fine for check, clippy and linking, but such an exe cannot draw. A release build needs the
 # compiled shaders: download the `gpui-d3d11-shaders` artifact of a CI run (.github/workflows/client.yml) into
-# ~/.cache/agenthub-client/gpui-d3d11-shaders, or point GPUI_SHADERS_DIR at them.
+# ~/.cache/agenthub-client/gpui-d3d11-shaders, or point GPUI_SHADERS_DIR at them. Those files come from a public
+# repository, so they are used only when every one matches gpui-d3d11-shaders.sha256 in this folder (the CI job prints
+# the hashes it compiled; update the list from a run you trust when gpui changes).
 set -euo pipefail
 
 cache="${AGENTHUB_CLIENT_CACHE:-$HOME/.cache/agenthub-client}"
@@ -36,8 +38,19 @@ export PATH="$tools/bin:$llvm_bin:$PATH"
 export RC_x86_64_pc_windows_msvc="$client_dir/packaging/windows/rc.py"
 export XWIN_CACHE_DIR="$cache/xwin"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$cache/target-windows}"
+# Windows builds from here are for checking; keep their folder small.
+export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-line-tables-only}"
 if [[ -z "${GPUI_SHADERS_DIR:-}" && -d "$cache/gpui-d3d11-shaders" ]]; then
   export GPUI_SHADERS_DIR="$cache/gpui-d3d11-shaders"
+fi
+if [[ -n "${GPUI_SHADERS_DIR:-}" ]]; then
+  expected="$client_dir/packaging/windows/gpui-d3d11-shaders.sha256"
+  [[ -s "$expected" ]] || { echo "xwin.sh: no $expected to check the shaders in $GPUI_SHADERS_DIR against" >&2; exit 1; }
+  (cd "$GPUI_SHADERS_DIR" && shasum -a 256 -c "$expected" >/dev/null) || {
+    echo "xwin.sh: the shaders in $GPUI_SHADERS_DIR do not match $expected; not using them" >&2
+    exit 1
+  }
 fi
 
 command="$1"

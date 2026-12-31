@@ -19,8 +19,11 @@ import com.agenthub.kit.control.GlobalAction
 import com.agenthub.kit.control.HumanTouchGuard
 import com.agenthub.kit.control.NodeFacts
 import com.agenthub.kit.control.PixelRect
+import com.agenthub.kit.control.ScreenWindow
 import com.agenthub.kit.control.Stroke
 import com.agenthub.kit.control.StrokeSegment
+import com.agenthub.kit.control.WindowKind
+import com.agenthub.kit.control.WindowKinds
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -81,7 +84,7 @@ class ControlService : AccessibilityService() {
 
     /**
      * Carries out one step and returns when it is done. Refused while the phone asks the person something, and for
-     * anything aimed at AgentHub's own windows (InjectionGate).
+     * anything aimed at AgentHub's own windows, a permission dialog or AgentHub's settings pages (InjectionGate).
      */
     fun perform(step: DeviceStep) {
         val touches = when (step) {
@@ -90,7 +93,8 @@ class ControlService : AccessibilityService() {
             else -> emptyList()
         }
         val typing = step is DeviceStep.TypeText || step is DeviceStep.EditorKey || step == DeviceStep.ImeEnter
-        Gates.injection.check(touches, ownWindows(), focusInOwnWindow = typing && findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.packageName == packageName)
+        val focus = if (typing) findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.window?.let(::kindOf) else null
+        Gates.injection.check(touches, if (touches.isEmpty()) emptyList() else screenWindows(), focus ?: WindowKind.Ordinary)
         when (step) {
             is DeviceStep.Gesture -> dispatch(gestureOf(step.strokes))
             is DeviceStep.Segment -> dispatch(segment(step.segment))
@@ -197,10 +201,32 @@ class ControlService : AccessibilityService() {
         for (i in 0 until node.childCount) node.getChild(i)?.let { collect(it, index, facts, nodes) }
     }
 
-    /** Where AgentHub's own windows are: its app and this service's overlay. */
-    private fun ownWindows(): List<PixelRect> = windows
-        .filter { it.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY || it.root?.packageName == packageName }
-        .map { window -> Rect().also(window::getBoundsInScreen).let { PixelRect(it.left, it.top, it.right, it.bottom) } }
+    /** The windows on the screen and whose they are. */
+    private fun screenWindows(): List<ScreenWindow> = windows.map { window ->
+        val bounds = Rect().also(window::getBoundsInScreen)
+        ScreenWindow(PixelRect(bounds.left, bounds.top, bounds.right, bounds.bottom), kindOf(window))
+    }
+
+    private fun kindOf(window: AccessibilityWindowInfo): WindowKind {
+        val root = window.root
+        return WindowKinds.of(root?.packageName?.toString(), window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY, packageName) {
+            root != null && namesThisApp(root)
+        }
+    }
+
+    /** Whether a window's text names AgentHub, as its own pages in the system settings do. */
+    private fun namesThisApp(root: AccessibilityNodeInfo): Boolean {
+        val label = applicationInfo.loadLabel(packageManager).toString()
+        val pending = ArrayDeque(listOf(root))
+        var visited = 0
+        while (pending.isNotEmpty() && visited++ < MAX_NODES) {
+            val node = pending.removeFirst()
+            val words = listOfNotNull(node.text, node.contentDescription).map { it.toString().trim() }
+            if (words.any { it == label || it.contains(packageName) }) return true
+            for (i in 0 until node.childCount) node.getChild(i)?.let(pending::addLast)
+        }
+        return false
+    }
 
     /** The app in front, for the agent and for confirmations. */
     fun foregroundApp(): String? {

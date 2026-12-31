@@ -1,9 +1,11 @@
 //! Another device's screen in a window of its own.
+pub mod composition;
 pub mod fit;
 pub mod keyboard;
 pub mod pictures;
 pub mod pointer;
 pub mod source;
+pub mod stages;
 pub mod synthetic;
 pub mod tiles;
 pub mod view;
@@ -24,6 +26,8 @@ pub fn open_window(device_name: SharedString, target: Platform, cx: &mut App) ->
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions { title: Some(format!("{device_name} — AgentHub").into()), ..Default::default() }),
         focus: true,
+        // A screen being watched keeps its full frame rate while the person works in another window.
+        inactive_frame_interval: None,
         window_min_size: Some(size(px(360.), px(240.))),
         ..Default::default()
     };

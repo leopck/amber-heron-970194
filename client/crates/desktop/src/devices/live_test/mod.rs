@@ -1,0 +1,446 @@
+//! `--overlay-live-test` (debug builds): the overlay's windows on a real desktop, checked as the person meets them.
+//! A magenta test window covers the primary display and has the keyboard; then
+//! - the frames of `show` let the system's hit test and a real click through to it,
+//! - the indicator and the question stay above it after it came to the front again,
+//! - none of them takes the keyboard, not even when clicked: a real key press still reaches the test window,
+//! - none of them is in the picture this computer's capture (crates/device) sends,
+//! - the assistant bar does not open while another device controls this computer, and closes when that starts.
+//!
+//! It moves the real pointer, types and captures the screen, so it runs only on a disposable machine (the CI
+//! runner): it refuses to start unless `AGENTHUB_DEVICE_LIVE_TESTS=disposable-runner` is set. Prints one line per
+//! check, adds them to the GitHub job summary when there is one, and exits with 1 when a check failed.
+mod os;
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use agenthub_core::{
+    Capability, Client, ClientConfig, DeviceHost, DeviceInfo, Event, FrameSink, Platform, PushRegistration, SessionEvent, SessionInfo, SessionKind,
+};
+use agenthub_device::{DesktopHost, OsRect, Question};
+use gpui::{
+    AnyWindowHandle, App, AppContext, AsyncApp, Bounds, Context, Entity, FocusHandle, FutureExt, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, Pixels, Point, Render, Styled, Window, WindowBounds, WindowHandle, WindowOptions, div, point, px, rgb,
+};
+
+use super::hosting::question::Answer;
+use super::hosting::windows::{self as overlay_windows, WindowNumbers};
+use super::hosting::{DesktopOverlay, OverlayState};
+use super::state::{DevicesState, HostState};
+use super::{DeviceSettings, assistant};
+use crate::theme::Mode;
+use os::TopWindow;
+
+const GATE: &str = "AGENTHUB_DEVICE_LIVE_TESTS";
+const GATE_VALUE: &str = "disposable-runner";
+/// Long enough for windows to appear and the system to route what was injected.
+const SETTLE: Duration = Duration::from_millis(800);
+const CAPTURE_WAIT: Duration = Duration::from_secs(10);
+/// The whole test; a hang fails it.
+const LIMIT: Duration = Duration::from_secs(120);
+const TARGET_COLOR: u32 = 0xff00ff;
+/// Per channel, for the display's colour profile.
+const COLOR_TOLERANCE: u8 = 48;
+/// A frame of `show`, in window pixels from the primary display's top left, away from the question and indicator.
+const MARK: (f32, f32, f32, f32) = (120., 520., 260., 90.);
+/// Where the indicator's middle is, below the display's top edge.
+const INDICATOR_MIDDLE: f32 = 60.;
+const THIS_ID: &str = "overlay-live-test";
+/// Nothing listens there, so the client stays offline.
+const CLOSED_PORT: &str = "http://127.0.0.1:9/";
+
+/// Runs the test, or refuses before anything starts when the machine is not marked disposable.
+pub fn start() {
+    if std::env::var(GATE).as_deref() != Ok(GATE_VALUE) {
+        eprintln!(
+            "refusing to run: this test moves the real pointer, types and captures the screen. Run it only on a disposable machine, with {GATE}={GATE_VALUE}"
+        );
+        std::process::exit(2);
+    }
+    gpui_platform::application().run(run);
+}
+
+fn run(cx: &mut App) {
+    gpui_component::init(cx);
+    crate::theme::set_mode(Mode::Dark, cx);
+    cx.spawn(async |cx: &mut AsyncApp| {
+        cx.background_executor().timer(LIMIT).await;
+        eprintln!("agenthub --overlay-live-test: not done after {LIMIT:?}");
+        std::process::exit(1);
+    })
+    .detach();
+    cx.spawn(async |cx: &mut AsyncApp| {
+        let checks = match Desk::open(cx).await {
+            Ok(desk) => {
+                let checks = desk.checks(cx).await;
+                let _ = std::fs::remove_dir_all(&desk.data_dir);
+                checks
+            }
+            Err(e) => vec![Check { name: "the test window, the overlay and this computer's capture start", outcome: Err(e) }],
+        };
+        let failed = report(&checks);
+        std::process::exit(i32::from(failed));
+    })
+    .detach();
+}
+
+/// One finding.
+struct Check {
+    name: &'static str,
+    outcome: Result<(), String>,
+}
+
+impl Check {
+    fn new(name: &'static str, passed: bool, detail: impl FnOnce() -> String) -> Self {
+        Self { name, outcome: if passed { Ok(()) } else { Err(detail()) } }
+    }
+}
+
+/// Prints every check and adds it to the job summary. Returns whether one failed.
+fn report(checks: &[Check]) -> bool {
+    let lines: Vec<String> = checks
+        .iter()
+        .map(|check| match &check.outcome {
+            Ok(()) => format!("PASS {}", check.name),
+            Err(detail) => format!("FAIL {}: {detail}", check.name),
+        })
+        .collect();
+    for line in &lines {
+        println!("{line}");
+    }
+    if let Ok(summary) = std::env::var("GITHUB_STEP_SUMMARY") {
+        let appended = std::fs::OpenOptions::new().append(true).create(true).open(summary).and_then(|mut file| {
+            writeln!(file, "### Overlay windows on the real desktop")?;
+            lines.iter().try_for_each(|line| writeln!(file, "- {line}"))
+        });
+        if let Err(e) = appended {
+            eprintln!("the job summary could not be written: {e}");
+        }
+    }
+    checks.iter().any(|check| check.outcome.is_err())
+}
+
+/// The window the overlay must stay above, let clicks through to and leave the keyboard with.
+struct TestTarget {
+    focus: FocusHandle,
+    clicks: usize,
+    keys: Vec<String>,
+}
+
+impl Render for TestTarget {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .bg(rgb(TARGET_COLOR))
+            .track_focus(&self.focus)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.clicks += 1))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, _| this.keys.push(event.keystroke.key.clone())))
+    }
+}
+
+/// Where the checks look, in window pixels from the primary display's top left.
+struct Places {
+    display: Bounds<Pixels>,
+    mark: Bounds<Pixels>,
+    question_middle: Point<Pixels>,
+    question_title: Point<Pixels>,
+    indicator_middle: Point<Pixels>,
+}
+
+impl Places {
+    fn on(display: Bounds<Pixels>) -> Self {
+        let (x, y, w, h) = MARK;
+        let mark = Bounds { origin: display.origin + point(px(x), px(y)), size: gpui::size(px(w), px(h)) };
+        let middle = display.center();
+        Self {
+            display,
+            mark,
+            question_middle: middle,
+            question_title: point(middle.x, middle.y - px(165.)),
+            indicator_middle: point(middle.x, display.origin.y + px(INDICATOR_MIDDLE)),
+        }
+    }
+
+    /// A point on the left edge of the frame, where it is drawn.
+    fn mark_edge(&self) -> Point<Pixels> {
+        point(self.mark.origin.x + px(1.), self.mark.center().y)
+    }
+}
+
+/// Everything under test, open on the desktop.
+struct Desk {
+    target: WindowHandle<TestTarget>,
+    overlay: Entity<OverlayState>,
+    devices: Entity<DevicesState>,
+    host: Arc<DesktopHost>,
+    places: Places,
+    /// Display pixels per window pixel.
+    scale: f32,
+    data_dir: PathBuf,
+}
+
+impl Desk {
+    async fn open(cx: &mut AsyncApp) -> Result<Self, String> {
+        let display = cx.update(|cx| cx.primary_display().map(|d| d.bounds())).ok_or("no display")?;
+        let target = cx.update(|cx| {
+            cx.activate(true);
+            let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(display)), focus: true, ..Default::default() };
+            cx.open_window(options, |window, cx| {
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
+                cx.new(|_| TestTarget { focus, clicks: 0, keys: Vec::new() })
+            })
+        });
+        let target = target.await.map_err(|e| format!("the test window did not open: {e:#}"))?;
+        let data_dir = std::env::temp_dir().join(format!("agenthub-overlay-live-test-{}", std::process::id()));
+        let OverlayUnderTest { overlay, devices, host } = cx.update(|cx| open_overlay(&data_dir, cx))?;
+        let scale = target.update(cx, |_, window, _| window.scale_factor()).map_err(|e| e.to_string())?;
+        cx.background_executor().timer(SETTLE).await;
+        Ok(Self { target, overlay, devices, host, places: Places::on(display), scale, data_dir })
+    }
+
+    async fn checks(&self, cx: &mut AsyncApp) -> Vec<Check> {
+        let mut checks = self.frames_of_show(cx).await;
+        checks.extend(self.indicator_and_question(cx).await);
+        checks.extend(self.assistant_bar(cx).await);
+        checks
+    }
+
+    async fn frames_of_show(&self, cx: &mut AsyncApp) -> Vec<Check> {
+        let mark = self.os_rect(self.places.mark);
+        self.overlay.update(cx, |overlay, cx| overlay.show("Overlay live test".into(), vec![mark], cx));
+        self.bring_target_to_front(cx).await;
+        let edge = self.places.mark_edge();
+        let mut checks = vec![self.expect_top(cx, "the system sends a click on a frame of show to the window below", edge, Expected::Target)];
+        let clicks = self.target_state(cx, |target| target.clicks);
+        os::click(edge, self.scale);
+        cx.background_executor().timer(SETTLE).await;
+        let after = self.target_state(cx, |target| target.clicks);
+        checks.push(Check::new("a real click on a frame of show lands in the window below", after > clicks, || {
+            format!("the test window counted {clicks} clicks before and {after} after")
+        }));
+        checks.push(self.keyboard_stays(cx, "the frames of show leave the keyboard with the window in front"));
+        // Shown again, so the frames are surely on the screen while the capture starts (a `show` ends after 6 s).
+        self.overlay.update(cx, |overlay, cx| overlay.show("Overlay live test".into(), vec![mark], cx));
+        cx.background_executor().timer(SETTLE).await;
+        checks.push(self.not_captured(cx, "the frames of show are not in the captured picture", &[edge]).await);
+        checks
+    }
+
+    async fn indicator_and_question(&self, cx: &mut AsyncApp) -> Vec<Check> {
+        let question = Question::Act { device_sees: vec!["Press \u{201c}Send\u{201d}".into()], agent_says: None, steps_ran: false };
+        self.overlay.update(cx, |overlay, cx| {
+            overlay.set_sessions(vec![SessionInfo { id: 1, from: "Overlay live test".into(), kind: SessionKind::Control }], cx);
+            overlay.ask(&question, Box::new(Unanswered), cx);
+        });
+        self.bring_target_to_front(cx).await;
+        let places = &self.places;
+        let mut checks = vec![
+            self.expect_top(cx, "the question stays above the window in front", places.question_middle, Expected::Overlay),
+            self.expect_top(cx, "the indicator stays above the window in front", places.indicator_middle, Expected::Overlay),
+            self.keyboard_stays(cx, "showing the question and the indicator leaves the keyboard with the window in front"),
+        ];
+        let keys = self.target_state(cx, |target| target.keys.len());
+        os::click(places.question_title, self.scale);
+        os::click(places.indicator_middle, self.scale);
+        cx.background_executor().timer(SETTLE).await;
+        os::press_key();
+        cx.background_executor().timer(SETTLE).await;
+        let typed = self.target_state(cx, |target| target.keys[keys..].to_vec());
+        checks.push(Check::new(
+            "after clicks on the question and the indicator, a key press still reaches the window in front",
+            typed.iter().any(|key| key == os::PRESSED_KEY),
+            || format!("the test window got the keys {typed:?}"),
+        ));
+        checks.push(self.keyboard_stays(cx, "clicking the question and the indicator leaves the keyboard with the window in front"));
+        let points = [places.question_middle, places.indicator_middle];
+        checks.push(self.not_captured(cx, "the question and the indicator are not in the captured picture", &points).await);
+        checks
+    }
+
+    async fn assistant_bar(&self, cx: &mut AsyncApp) -> Vec<Check> {
+        let controlled = vec![SessionInfo { id: 2, from: "Overlay live test".into(), kind: SessionKind::Control }];
+        let windows = cx.update(|cx| cx.windows().len());
+        self.set_hosting(controlled.clone(), cx);
+        cx.update(|cx| assistant::bar::toggle(&self.devices, cx));
+        cx.background_executor().timer(SETTLE).await;
+        let opened = cx.update(|cx| cx.windows().len()) - windows;
+        let mut checks = vec![Check::new(
+            "the assistant bar does not open while another device controls this computer",
+            opened == 0 && !self.bar_open(cx),
+            || format!("{opened} windows opened"),
+        )];
+        self.set_hosting(Vec::new(), cx);
+        cx.update(|cx| assistant::bar::toggle(&self.devices, cx));
+        cx.background_executor().timer(SETTLE).await;
+        checks.push(Check::new("the assistant bar opens when nobody controls this computer", self.bar_open(cx), || "it stayed closed".into()));
+        self.set_hosting(controlled, cx);
+        cx.background_executor().timer(SETTLE).await;
+        checks.push(Check::new("the assistant bar closes when another device starts controlling this computer", !self.bar_open(cx), || {
+            "it stayed open".into()
+        }));
+        checks
+    }
+
+    fn set_hosting(&self, sessions: Vec<SessionInfo>, cx: &mut AsyncApp) {
+        self.devices.update(cx, |devices, cx| devices.on_event(&Event::Session(SessionEvent::Hosting(sessions)), cx));
+    }
+
+    fn bar_open(&self, cx: &mut AsyncApp) -> bool {
+        cx.update(|cx| self.devices.read(cx).assistant.read(cx).bar().is_some())
+    }
+
+    async fn bring_target_to_front(&self, cx: &mut AsyncApp) {
+        cx.update(|cx| cx.activate(true));
+        self.target
+            .update(cx, |target, window, cx| {
+                window.activate_window();
+                window.focus(&target.focus, cx);
+            })
+            .ok();
+        cx.background_executor().timer(SETTLE).await;
+    }
+
+    fn target_state<R>(&self, cx: &mut AsyncApp, read: impl FnOnce(&TestTarget) -> R) -> R {
+        let target = self.target.update(cx, |_, _, cx| cx.entity()).expect("the test window stays open");
+        cx.update(|cx| read(target.read(cx)))
+    }
+
+    /// The rectangle in the units `show` gets from crates/device: window pixels on macOS, display pixels on Windows.
+    fn os_rect(&self, bounds: Bounds<Pixels>) -> OsRect {
+        let units = if cfg!(windows) { f64::from(self.scale) } else { 1. };
+        let at = |v: Pixels| f64::from(f32::from(v)) * units;
+        OsRect { x: at(bounds.origin.x), y: at(bounds.origin.y), w: at(bounds.size.width), h: at(bounds.size.height) }
+    }
+
+    fn expect_top(&self, cx: &mut AsyncApp, name: &'static str, at: Point<Pixels>, expected: Expected) -> Check {
+        let target = self.target.update(cx, |_, window, _| os::window_id(window)).ok().flatten();
+        let top = os::top_window_at(at, self.places.display.size.height, self.scale);
+        let passed = match (expected, top) {
+            (Expected::Target, Some(top)) => Some(top.id) == target,
+            (Expected::Overlay, Some(TopWindow { id, own })) => own && Some(id) != target,
+            (_, None) => false,
+        };
+        Check::new(name, passed, || format!("at {at:?} the system names {top:?}; the test window is {target:?}"))
+    }
+
+    /// The test window has the keyboard and no other window of this app does.
+    fn keyboard_stays(&self, cx: &mut AsyncApp, name: &'static str) -> Check {
+        let target: AnyWindowHandle = self.target.into();
+        let (target_active, others_active) = cx.update(|cx| {
+            let active = |window: AnyWindowHandle, cx: &mut App| window.update(cx, |_, window, _| window.is_window_active()).unwrap_or(false);
+            let others = cx.windows().into_iter().filter(|&window| window != target).filter(|&window| active(window, cx)).count();
+            (active(target, cx), others)
+        });
+        Check::new(name, target_active && others_active == 0, || {
+            format!("the test window has the keyboard: {target_active}; other windows of this app with it: {others_active}")
+        })
+    }
+
+    async fn not_captured(&self, cx: &mut AsyncApp, name: &'static str, points: &[Point<Pixels>]) -> Check {
+        let colors = self.captured_colors(cx, points).await;
+        let outcome = colors.and_then(|colors| match colors.iter().all(|&color| near(color, TARGET_COLOR)) {
+            true => Ok(()),
+            false => Err(format!("the capture shows {colors:06x?} where the test window is {TARGET_COLOR:06x}")),
+        });
+        Check { name, outcome }
+    }
+
+    /// The colours this computer's capture sends at `points`, from its first picture.
+    async fn captured_colors(&self, cx: &mut AsyncApp, points: &[Point<Pixels>]) -> Result<Vec<u32>, String> {
+        let display = self.places.display;
+        let shares: Vec<(f32, f32)> = points
+            .iter()
+            .map(|p| {
+                (
+                    f32::from(p.x - display.origin.x) / f32::from(display.size.width),
+                    f32::from(p.y - display.origin.y) / f32::from(display.size.height),
+                )
+            })
+            .collect();
+        let (sender, received) = async_channel::bounded(1);
+        let sink = FrameSink::from_fn(move |frame| {
+            let _ = sender.try_send(shares.iter().map(|&(x, y)| pixel(frame, x, y)).collect::<Vec<u32>>());
+        });
+        self.host.start_capture(sink).map_err(|e| format!("the capture did not start: {e}"))?;
+        let colors = received.recv().with_timeout(CAPTURE_WAIT, cx.background_executor()).await;
+        self.host.stop_capture();
+        match colors {
+            Ok(Ok(colors)) => Ok(colors),
+            Ok(Err(_)) | Err(_) => Err(format!("no picture within {CAPTURE_WAIT:?}")),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Expected {
+    /// The test window: the overlay lets the click through.
+    Target,
+    /// One of the overlay's windows, above the test window.
+    Overlay,
+}
+
+/// A question nobody answers here.
+struct Unanswered;
+
+impl Answer for Unanswered {
+    fn give(self: Box<Self>, _: bool) {}
+}
+
+/// The overlay's windows and state, with this computer's host and the devices state that opens the assistant bar.
+struct OverlayUnderTest {
+    overlay: Entity<OverlayState>,
+    devices: Entity<DevicesState>,
+    host: Arc<DesktopHost>,
+}
+
+fn open_overlay(data_dir: &std::path::Path, cx: &mut App) -> Result<OverlayUnderTest, String> {
+    let overlay = cx.new(|_| OverlayState::default());
+    let numbers: WindowNumbers = Arc::default();
+    overlay_windows::open(&overlay, &numbers, Arc::new(|_: &mut App| {}), cx);
+    let device = DeviceInfo {
+        id: THIS_ID.into(),
+        name: "Overlay live test".into(),
+        platform: if cfg!(windows) { Platform::Windows } else { Platform::Mac },
+        caps: vec![Capability::Screen, Capability::Input, Capability::Elements],
+        allow_control: true,
+        allow_agents: true,
+        push: PushRegistration::Keep,
+    };
+    let closed_port = CLOSED_PORT.parse().map_err(|e| format!("{e}"))?;
+    let client = Client::new(ClientConfig::new(closed_port, data_dir.to_path_buf(), device), |_| {}).map_err(|e| e.to_string())?;
+    // Nobody reads the requests: the checks drive the overlay's state themselves.
+    let (desktop_overlay, _requests) = DesktopOverlay::new(client.agent_stopper(), numbers);
+    let host = Arc::new(DesktopHost::new(Arc::new(desktop_overlay)).map_err(|e| format!("this computer's host did not start: {e}"))?);
+    let settings = DeviceSettings { id: THIS_ID.into(), name: "Overlay live test".into(), allow_control: true, allow_agents: true };
+    let devices = cx.new(|cx| DevicesState::new(client, settings, Rc::new(|_, _| {}), HostState::Ready(host.clone()), overlay.clone(), cx));
+    Ok(OverlayUnderTest { overlay, devices, host })
+}
+
+/// The colour (0xRRGGBB) at a share of the frame's width and height.
+fn pixel(frame: &agenthub_core::screen::Frame<'_>, x: f32, y: f32) -> u32 {
+    let column = ((x * frame.width as f32) as usize).min(frame.width.saturating_sub(1) as usize);
+    let row = ((y * frame.height as f32) as usize).min(frame.height.saturating_sub(1) as usize);
+    let at = row * frame.stride + column * 4;
+    let [blue, green, red] = [frame.bgra[at], frame.bgra[at + 1], frame.bgra[at + 2]];
+    u32::from_be_bytes([0, red, green, blue])
+}
+
+fn near(color: u32, expected: u32) -> bool {
+    let channels = |c: u32| c.to_be_bytes();
+    channels(color).iter().zip(channels(expected)).all(|(&a, b)| a.abs_diff(b) <= COLOR_TOLERANCE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_colour_profile_shift_still_counts_as_the_test_window() {
+        assert!(near(0xf0_10_e8, TARGET_COLOR));
+        assert!(!near(0x20_22_28, TARGET_COLOR), "the overlay's dark panel");
+    }
+}

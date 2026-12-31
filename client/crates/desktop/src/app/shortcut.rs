@@ -22,7 +22,6 @@ pub fn default_hotkey() -> HotKey {
 }
 
 /// The registration, kept for the life of the app; dropping the manager would unregister the shortcut.
-#[expect(dead_code, reason = "used by the Change shortcut control on the Devices page, which DesktopDevices is writing")]
 struct Registered {
     manager: GlobalHotKeyManager,
     current: HotKey,
@@ -36,7 +35,6 @@ impl Global for Registered {}
 pub enum ShortcutError {
     #[error("{0}")]
     System(#[from] global_hotkey::Error),
-    #[expect(dead_code, reason = "used by the Change shortcut control on the Devices page, which DesktopDevices is writing")]
     #[error("the global shortcut was not installed")]
     NotInstalled,
 }
@@ -63,14 +61,29 @@ pub fn install(hotkey: HotKey, cx: &mut App) -> Result<(), ShortcutError> {
     Ok(())
 }
 
+/// A shortcut shown in pictures without registering anything with the system.
+#[cfg(feature = "window-pictures")]
+struct ShownForPictures(HotKey);
+
+#[cfg(feature = "window-pictures")]
+impl Global for ShownForPictures {}
+
+/// Makes [`current`] answer `hotkey` without registering it, for pictures of the controls that show it.
+#[cfg(feature = "window-pictures")]
+pub fn show_for_pictures(hotkey: HotKey, cx: &mut App) {
+    cx.set_global(ShownForPictures(hotkey));
+}
+
 /// The shortcut that opens the assistant now.
-#[expect(dead_code, reason = "used by the Change shortcut control on the Devices page, which DesktopDevices is writing")]
 pub fn current(cx: &App) -> Option<HotKey> {
+    #[cfg(feature = "window-pictures")]
+    if let Some(shown) = cx.try_global::<ShownForPictures>() {
+        return Some(shown.0);
+    }
     cx.try_global::<Registered>().map(|r| r.current)
 }
 
 /// Uses `hotkey` instead of the current shortcut. On failure (taken by another app) the old one stays.
-#[expect(dead_code, reason = "used by the Change shortcut control on the Devices page, which DesktopDevices is writing")]
 pub fn change(cx: &mut App, hotkey: HotKey) -> Result<(), ShortcutError> {
     if !cx.has_global::<Registered>() {
         return Err(ShortcutError::NotInstalled);

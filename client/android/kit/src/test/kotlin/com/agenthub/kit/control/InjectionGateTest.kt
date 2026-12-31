@@ -34,7 +34,7 @@ class InjectionGateTest {
                 Thread.sleep(150) // the agent's `wait`
                 questionOpenAtTap.set(gate.isAsking)
                 tapAtMs.set(System.nanoTime())
-                gate.check(listOf(allowPoint), ownWindows = emptyList())
+                gate.check(listOf(allowPoint), windows = emptyList())
             }
         }
         firstStarted.await(1, TimeUnit.SECONDS)
@@ -56,20 +56,73 @@ class InjectionGateTest {
     fun `nothing is injected while a question is open, a viewer's touch included`() {
         val gate = InjectionGate()
         val refused = gate.asking {
-            assertFailsWith<InjectionRefusedException> { gate.check(listOf(allowPoint), ownWindows = emptyList()) }
-            assertFailsWith<InjectionRefusedException> { gate.check(emptyList(), ownWindows = emptyList()) }
+            assertFailsWith<InjectionRefusedException> { gate.check(listOf(allowPoint), windows = emptyList()) }
+            assertFailsWith<InjectionRefusedException> { gate.check(emptyList(), windows = emptyList()) }
             true
         }
         assertTrue(refused)
-        gate.check(listOf(allowPoint), ownWindows = emptyList())
+        gate.check(listOf(allowPoint), windows = emptyList())
+    }
+
+    /**
+     * Review finding 2: Android's screen-sharing dialog is the system's, so no window check covers it. While it is up,
+     * neither an agent nor a viewer may touch anything, and a viewer's input waits until capture has started.
+     */
+    @Test
+    fun `nobody can tap Android's screen-sharing consent, and viewers wait until capture started`() {
+        val gate = InjectionGate()
+        val startPoint = DisplayPoint(800f, 1400f)
+        assertFailsWith<InjectionRefusedException> { gate.checkViewer() }
+        gate.shareScreen(
+            askConsent = {
+                assertFailsWith<InjectionRefusedException>("an agent's tap on Start") { gate.check(listOf(startPoint), windows = emptyList()) }
+                assertFailsWith<InjectionRefusedException>("a viewer's input") { gate.checkViewer() }
+                "grant"
+            },
+            startCapture = { grant ->
+                assertEquals("grant", grant)
+                assertFalse(gate.isAsking)
+                assertFailsWith<InjectionRefusedException>("capture is still starting") { gate.checkViewer() }
+            },
+        )
+        gate.checkViewer()
+        gate.check(listOf(startPoint), windows = emptyList())
+        gate.sharingEnded()
+        assertFailsWith<InjectionRefusedException> { gate.checkViewer() }
+    }
+
+    @Test
+    fun `refused or failed consent never lets a viewer in`() {
+        val gate = InjectionGate()
+        assertFailsWith<IllegalStateException> { gate.shareScreen(askConsent = { error("refused") }, startCapture = { _: Unit -> }) }
+        assertFailsWith<IllegalStateException> { gate.shareScreen(askConsent = { }, startCapture = { error("capture failed") }) }
+        assertFailsWith<InjectionRefusedException> { gate.checkViewer() }
     }
 
     @Test
     fun `touches and typing never reach AgentHub's own windows`() {
         val gate = InjectionGate()
-        assertFailsWith<InjectionRefusedException> { gate.check(listOf(allowPoint), ownWindows = listOf(allowButton)) }
-        assertFailsWith<InjectionRefusedException> { gate.check(emptyList(), ownWindows = emptyList(), focusInOwnWindow = true) }
-        gate.check(listOf(DisplayPoint(10f, 10f)), ownWindows = listOf(allowButton))
+        val own = listOf(ScreenWindow(allowButton, WindowKind.AgentHub))
+        assertFailsWith<InjectionRefusedException> { gate.check(listOf(allowPoint), windows = own) }
+        assertFailsWith<InjectionRefusedException> { gate.check(emptyList(), windows = emptyList(), focus = WindowKind.AgentHub) }
+        gate.check(listOf(DisplayPoint(10f, 10f)), windows = own)
+    }
+
+    @Test
+    fun `touches and typing never reach permission dialogs or AgentHub's settings pages`() {
+        val gate = InjectionGate()
+        val screen = PixelRect(0, 0, 1080, 2400)
+        fun kind(pkg: String, namesAgentHub: Boolean = false) = WindowKinds.of(pkg, isAccessibilityOverlay = false, ownPackage = "com.agenthub.android") { namesAgentHub }
+
+        for (dialog in listOf(kind("com.google.android.permissioncontroller"), kind("com.android.packageinstaller"), kind("com.android.settings", namesAgentHub = true))) {
+            assertEquals(WindowKind.Guarded, dialog)
+            assertFailsWith<InjectionRefusedException> { gate.check(listOf(allowPoint), windows = listOf(ScreenWindow(screen, dialog))) }
+            assertFailsWith<InjectionRefusedException> { gate.check(emptyList(), windows = emptyList(), focus = dialog) }
+        }
+        assertEquals(WindowKind.AgentHub, kind("com.agenthub.android"))
+        assertEquals(WindowKind.Ordinary, kind("com.android.settings"), "other settings pages stay usable")
+        val wifi = ScreenWindow(screen, kind("com.android.settings"))
+        gate.check(listOf(allowPoint), windows = listOf(wifi), focus = wifi.kind)
     }
 
     @Test

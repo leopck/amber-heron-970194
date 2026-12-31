@@ -1,11 +1,12 @@
 //! The question an agent's call puts to the person at this computer (`Question` of crates/device), as the words the
 //! window shows, and the one open question with its reply. Refusing is the default: closing, withdrawing, a newer
 //! question or the app going away all refuse. Neither button takes a click until the question has been on the screen
-//! for [`ARM_DELAY`], so a question that appears under a moving mouse is not answered by accident.
+//! for [`ARM_DELAY`] (counted from its first drawing, not from when it was asked), so a question that appears under a
+//! moving mouse is not answered by accident.
 use std::time::{Duration, Instant};
 
 use agenthub_device::prompts::{
-    ACT_FOOTNOTE, ACT_TITLE, AGENT_SAYS_HEADING, APPROVE_AGENT_HEADING, APPROVE_FOOTNOTE, APPROVE_TASK_HEADING, APPROVE_TITLE,
+    ACT_FOOTNOTE, ACT_FOOTNOTE_PARTWAY, ACT_TITLE, AGENT_SAYS_HEADING, APPROVE_AGENT_HEADING, APPROVE_FOOTNOTE, APPROVE_TASK_HEADING, APPROVE_TITLE,
     DEVICE_SEES_HEADING,
 };
 use agenthub_device::{ConfirmReply, Question};
@@ -39,7 +40,7 @@ pub struct QuestionText {
 impl QuestionText {
     pub fn of(question: &Question) -> Self {
         match question {
-            Question::Act { device_sees, agent_says } => {
+            Question::Act { device_sees, agent_says, steps_ran } => {
                 let mut sections = Vec::new();
                 if !device_sees.is_empty() {
                     sections.push(Section { heading: DEVICE_SEES_HEADING, lines: device_sees.clone(), source: Source::Device });
@@ -47,7 +48,7 @@ impl QuestionText {
                 if let Some(says) = agent_says {
                     sections.push(Section { heading: AGENT_SAYS_HEADING, lines: vec![says.clone()], source: Source::Agent });
                 }
-                Self { title: ACT_TITLE, sections, footnote: ACT_FOOTNOTE }
+                Self { title: ACT_TITLE, sections, footnote: if *steps_ran { ACT_FOOTNOTE_PARTWAY } else { ACT_FOOTNOTE } }
             }
             Question::UseDevice { agent, task } => Self {
                 title: APPROVE_TITLE,
@@ -84,12 +85,15 @@ pub enum AnswerError {
     NoQuestion,
     #[error("the question appeared {0:?} ago; buttons take clicks after {ARM_DELAY:?}")]
     TooSoon(Duration),
+    #[error("the question has not been drawn yet")]
+    NotDrawn,
 }
 
 struct Open {
     text: QuestionText,
     reply: Box<dyn Answer>,
-    shown_at: Instant,
+    /// When it was first drawn on the screen.
+    drawn_at: Option<Instant>,
 }
 
 /// At most one open question.
@@ -100,23 +104,34 @@ pub struct Questions {
 
 impl Questions {
     /// Opens `question`; one still open is refused (the device asks one at a time, so that one was withdrawn).
-    pub fn ask(&mut self, question: &Question, reply: Box<dyn Answer>, now: Instant) {
+    pub fn ask(&mut self, question: &Question, reply: Box<dyn Answer>) {
         self.refuse_open();
-        self.open = Some(Open { text: QuestionText::of(question), reply, shown_at: now });
+        self.open = Some(Open { text: QuestionText::of(question), reply, drawn_at: None });
+    }
+
+    /// The open question is on the screen now. Returns whether this was its first drawing.
+    pub fn drawn(&mut self, now: Instant) -> bool {
+        match &mut self.open {
+            Some(open) if open.drawn_at.is_none() => {
+                open.drawn_at = Some(now);
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn current(&self) -> Option<&QuestionText> {
         self.open.as_ref().map(|open| &open.text)
     }
 
-    /// When the buttons start taking clicks; `None` without a question.
+    /// When the buttons start taking clicks; `None` without a question or before it was drawn.
     pub fn armed_at(&self) -> Option<Instant> {
-        self.open.as_ref().map(|open| open.shown_at + ARM_DELAY)
+        self.open.as_ref().and_then(|open| open.drawn_at).map(|at| at + ARM_DELAY)
     }
 
     pub fn answer(&mut self, choice: Choice, now: Instant) -> Result<(), AnswerError> {
         let open = self.open.as_ref().ok_or(AnswerError::NoQuestion)?;
-        let shown_for = now.saturating_duration_since(open.shown_at);
+        let shown_for = now.saturating_duration_since(open.drawn_at.ok_or(AnswerError::NotDrawn)?);
         if shown_for < ARM_DELAY {
             return Err(AnswerError::TooSoon(shown_for));
         }
@@ -145,7 +160,7 @@ mod tests {
     use crate::devices::e2e::Recorded;
 
     fn act() -> Question {
-        Question::Act { device_sees: vec!["Press \u{201c}Send\u{201d} in Mail".into()], agent_says: Some("Sends the report".into()) }
+        Question::Act { device_sees: vec!["Press \u{201c}Send\u{201d} in Mail".into()], agent_says: Some("Sends the report".into()), steps_ran: false }
     }
 
     #[test]
@@ -154,7 +169,7 @@ mod tests {
         assert_eq!(text.title, ACT_TITLE);
         assert_eq!(text.sections[0], Section { heading: DEVICE_SEES_HEADING, lines: vec!["Press \u{201c}Send\u{201d} in Mail".into()], source: Source::Device });
         assert_eq!(text.sections[1], Section { heading: AGENT_SAYS_HEADING, lines: vec!["Sends the report".into()], source: Source::Agent });
-        let alone = QuestionText::of(&Question::Act { device_sees: vec![], agent_says: Some("x".into()) });
+        let alone = QuestionText::of(&Question::Act { device_sees: vec![], agent_says: Some("x".into()), steps_ran: false });
         assert_eq!(alone.sections.len(), 1, "the agent's words alone, still marked as not checked");
         assert_eq!(alone.sections[0].source, Source::Agent);
     }
@@ -171,8 +186,12 @@ mod tests {
     fn a_click_before_the_buttons_are_armed_answers_nothing() {
         let answers = Recorded::default();
         let mut questions = Questions::default();
-        let shown = Instant::now();
-        questions.ask(&act(), Box::new(answers.clone()), shown);
+        questions.ask(&act(), Box::new(answers.clone()));
+        let asked = Instant::now();
+        assert_eq!(questions.answer(Choice::Allow, asked + ARM_DELAY * 2), Err(AnswerError::NotDrawn), "undrawn, nothing to click");
+        let shown = asked + ARM_DELAY * 3;
+        assert!(questions.drawn(shown));
+        assert!(!questions.drawn(shown + ARM_DELAY), "later drawings do not restart the delay");
         assert!(matches!(questions.answer(Choice::Allow, shown + Duration::from_millis(100)), Err(AnswerError::TooSoon(_))));
         assert!(questions.current().is_some());
         assert!(answers.given().is_empty());
@@ -185,11 +204,10 @@ mod tests {
     fn withdrawing_replacing_or_dropping_refuses() {
         let answers = Recorded::default();
         let mut questions = Questions::default();
-        let now = Instant::now();
-        questions.ask(&act(), Box::new(answers.clone()), now);
+        questions.ask(&act(), Box::new(answers.clone()));
         questions.refuse_open();
-        questions.ask(&act(), Box::new(answers.clone()), now);
-        questions.ask(&act(), Box::new(answers.clone()), now);
+        questions.ask(&act(), Box::new(answers.clone()));
+        questions.ask(&act(), Box::new(answers.clone()));
         drop(questions);
         assert_eq!(answers.given(), [false, false, false]);
     }

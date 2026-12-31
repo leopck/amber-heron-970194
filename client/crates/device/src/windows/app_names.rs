@@ -33,7 +33,10 @@ pub fn best_app<'a>(wanted: &str, names: impl IntoIterator<Item = &'a str>) -> O
     names
         .into_iter()
         .enumerate()
-        .filter_map(|(index, name)| fit(name, &wanted).map(|fit| (fit, std::cmp::Reverse(name.len()), std::cmp::Reverse(index))))
+        .filter_map(|(index, name)| {
+            fit(name, &wanted)
+                .map(|fit| (fit, std::cmp::Reverse(name.len()), std::cmp::Reverse(index)))
+        })
         .max()
         .map(|(_, _, std::cmp::Reverse(index))| index)
 }
@@ -42,7 +45,15 @@ pub fn best_app<'a>(wanted: &str, names: impl IntoIterator<Item = &'a str>) -> O
 mod tests {
     use super::*;
 
-    const APPS: [&str; 7] = ["Paint 3D", "Paint", "Google Chrome", "Visual Studio Code", "Notepad", "Calculator", "Word"];
+    const APPS: [&str; 7] = [
+        "Paint 3D",
+        "Paint",
+        "Google Chrome",
+        "Visual Studio Code",
+        "Notepad",
+        "Calculator",
+        "Word",
+    ];
 
     #[test]
     fn an_exact_name_wins_regardless_of_case() {

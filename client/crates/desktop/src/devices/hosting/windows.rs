@@ -7,8 +7,8 @@ use std::time::Instant;
 use agenthub_device::OsRect;
 use agenthub_device::prompts::{ALLOW, REFUSE};
 use gpui::{
-    App, AppContext, Bounds, Context, Entity, FontWeight, IntoElement, ParentElement, Pixels, Render, Styled, Subscription,
-    TaskExt, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, point, prelude::FluentBuilder, px, size,
+    App, InteractiveElement, StatefulInteractiveElement, AppContext, Bounds, Context, Entity, FontWeight, IntoElement, ParentElement, Pixels, Render, Styled, Subscription,
+    TaskExt, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, canvas, div, point, prelude::FluentBuilder, px, size,
 };
 
 use super::OverlayState;
@@ -19,6 +19,8 @@ use crate::devices::widgets::{ButtonKind, ClickHandler, button, dot};
 use crate::theme::{size as text_size, theme};
 
 const INDICATOR_SIZE: (f32, f32) = (620., 52.);
+/// Above the text of `show`, which comes from the agent.
+const AGENT_SHOWS: &str = "The agent shows (not checked)";
 const INDICATOR_TOP: f32 = 34.;
 const QUESTION_SIZE: (f32, f32) = (520., 400.);
 
@@ -34,7 +36,16 @@ pub fn mark_bounds(rect: OsRect, display_origin: (f64, f64), units_per_pixel: f3
 }
 
 /// The ids macOS captures must leave out, filled as the windows open.
-pub type WindowNumbers = Arc<Mutex<Vec<u32>>>;
+pub type WindowNumbers = Arc<Mutex<OverlayNumbers>>;
+
+/// The overlay windows' CGWindowIDs (empty on Windows).
+#[derive(Clone, Debug, Default)]
+pub struct OverlayNumbers {
+    /// Every overlay window, left out of captures.
+    pub all: Vec<u32>,
+    /// The click-through ones, which clicks pass to the app below.
+    pub pass_through: Vec<u32>,
+}
 
 /// Opens the three overlay windows on the primary display.
 pub fn open(state: &Entity<OverlayState>, numbers: &WindowNumbers, stop: Arc<dyn Fn(&mut App)>, cx: &mut App) {
@@ -48,71 +59,106 @@ pub fn open(state: &Entity<OverlayState>, numbers: &WindowNumbers, stop: Arc<dyn
         size: size(px(INDICATOR_SIZE.0), px(INDICATOR_SIZE.1)),
     };
     let question = Bounds::centered(Some(display.id()), size(px(QUESTION_SIZE.0), px(QUESTION_SIZE.1)), cx);
-    let state = state.clone();
-    open_overlay_window(screen, Clicks::PassThrough, numbers, cx, {
+    let marks = Overlay { bounds: screen, clicks: Clicks::PassThrough, shown_when: MarksView::has_content };
+    marks.open(state, numbers, cx, {
         let state = state.clone();
-        move |window, cx| MarksView::new(state, window, cx)
+        move |cx| MarksView::new(state, cx)
     });
-    open_overlay_window(indicator, Clicks::Taken, numbers, cx, {
+    let indicator = Overlay { bounds: indicator, clicks: Clicks::Taken, shown_when: IndicatorView::has_content };
+    indicator.open(state, numbers, cx, {
         let state = state.clone();
-        move |window, cx| IndicatorView::new(state, stop, window, cx)
+        move |cx| IndicatorView::new(state, stop, cx)
     });
-    open_overlay_window(question, Clicks::Taken, numbers, cx, move |window, cx| QuestionView::new(state, window, cx));
+    let question = Overlay { bounds: question, clicks: Clicks::Taken, shown_when: QuestionView::has_content };
+    question.open(state, numbers, cx, {
+        let state = state.clone();
+        move |cx| QuestionView::new(state, cx)
+    });
 }
 
-fn open_overlay_window<V: Render + 'static>(
+/// One overlay window: where it is, whether it takes clicks, and when it is on the screen.
+struct Overlay {
     bounds: Bounds<Pixels>,
     clicks: Clicks,
-    numbers: &WindowNumbers,
-    cx: &mut App,
-    build: impl FnOnce(&mut Window, &mut Context<V>) -> V + 'static,
-) {
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: None,
-        focus: false,
-        show: false,
-        kind: WindowKind::PopUp,
-        is_movable: false,
-        is_resizable: false,
-        is_minimizable: false,
-        window_background: WindowBackgroundAppearance::Transparent,
-        ..Default::default()
-    };
-    let numbers = numbers.clone();
-    cx.open_window(options, move |window, cx| {
-        native::make_overlay(window, clicks);
-        if let Some(number) = native::window_number(window) {
-            numbers.lock().unwrap_or_else(PoisonError::into_inner).push(number);
-        }
-        cx.new(|cx| build(window, cx))
-    })
-    .detach_and_log_err(cx);
+    shown_when: fn(&OverlayState) -> bool,
 }
 
-/// Keeps a window's visibility in step with whether its view has anything to show.
-fn follow_state<V: 'static>(
-    state: &Entity<OverlayState>,
-    window: &mut Window,
-    cx: &mut Context<V>,
-    has_content: fn(&OverlayState) -> bool,
-) -> Subscription {
-    native::set_shown(window, has_content(state.read(cx)));
-    cx.observe_in(state, window, move |_, state, window, cx| {
-        native::set_shown(window, has_content(state.read(cx)));
-        cx.notify();
-    })
+impl Overlay {
+    fn open<V: Render + 'static>(
+        self,
+        state: &Entity<OverlayState>,
+        numbers: &WindowNumbers,
+        cx: &mut App,
+        build: impl FnOnce(&mut Context<V>) -> V + 'static,
+    ) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(self.bounds)),
+            titlebar: None,
+            focus: false,
+            show: false,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            window_background: WindowBackgroundAppearance::Transparent,
+            ..Default::default()
+        };
+        let (numbers, state, clicks, shown_when) = (numbers.clone(), state.clone(), self.clicks, self.shown_when);
+        cx.open_window(options, move |window, cx| {
+            native::make_overlay(window, clicks);
+            if let Some(number) = native::window_number(window) {
+                let mut numbers = numbers.lock().unwrap_or_else(PoisonError::into_inner);
+                numbers.all.push(number);
+                if clicks == Clicks::PassThrough {
+                    numbers.pass_through.push(number);
+                }
+            }
+            let view = cx.new(build);
+            cx.new(|cx| OverlayWindow::new(view, &state, shown_when, window, cx))
+        })
+        .detach_and_log_err(cx);
+    }
+}
+
+/// The root of an overlay window: shows the window while its view has something to show, hides it otherwise.
+struct OverlayWindow<V> {
+    view: Entity<V>,
+    _visibility: Subscription,
+}
+
+impl<V: Render + 'static> OverlayWindow<V> {
+    fn new(view: Entity<V>, state: &Entity<OverlayState>, shown_when: fn(&OverlayState) -> bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        native::set_shown(window, shown_when(state.read(cx)));
+        let visibility = cx.observe_in(state, window, move |_, state, window, cx| native::set_shown(window, shown_when(state.read(cx))));
+        Self { view, _visibility: visibility }
+    }
+}
+
+impl<V: Render + 'static> Render for OverlayWindow<V> {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(self.view.clone())
+    }
+}
+
+/// Redraws `V` whenever the overlay's state changes.
+fn redraw_on_change<V: 'static>(state: &Entity<OverlayState>, cx: &mut Context<V>) -> Subscription {
+    cx.observe(state, |_, _, cx| cx.notify())
 }
 
 pub struct MarksView {
     state: Entity<OverlayState>,
-    _follow: Subscription,
+    _redraw: Subscription,
 }
 
 impl MarksView {
-    fn new(state: Entity<OverlayState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let follow = follow_state(&state, window, cx, |s| !s.marks.is_empty() || !s.shown_text.is_empty());
-        Self { state, _follow: follow }
+    pub fn new(state: Entity<OverlayState>, cx: &mut Context<Self>) -> Self {
+        let redraw = redraw_on_change(&state, cx);
+        Self { state, _redraw: redraw }
+    }
+
+    /// Hidden while a question is open, so an agent's frames and words never stand beside it.
+    fn has_content(state: &OverlayState) -> bool {
+        (!state.marks.is_empty() || !state.shown_text.is_empty()) && state.questions.current().is_none()
     }
 }
 
@@ -125,6 +171,9 @@ impl Render for MarksView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx).clone();
         let state = self.state.read(cx);
+        if !Self::has_content(state) {
+            return div();
+        }
         let origin = window.bounds().origin;
         let units = units_per_pixel(window);
         let display_origin = (f64::from(f32::from(origin.x) * units), f64::from(f32::from(origin.y) * units));
@@ -146,6 +195,7 @@ impl Render for MarksView {
                 .bg(t.accent)
                 .text_color(gpui::white())
                 .text_size(px(text_size::BODY))
+                .child(div().text_size(px(text_size::META)).font_weight(FontWeight::BOLD).child(AGENT_SHOWS))
                 .child(state.shown_text.clone())
         });
         div().size_full().relative().children(frames).children(text)
@@ -155,13 +205,17 @@ impl Render for MarksView {
 pub struct IndicatorView {
     state: Entity<OverlayState>,
     stop: Arc<dyn Fn(&mut App)>,
-    _follow: Subscription,
+    _redraw: Subscription,
 }
 
 impl IndicatorView {
-    fn new(state: Entity<OverlayState>, stop: Arc<dyn Fn(&mut App)>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let follow = follow_state(&state, window, cx, |s| !s.sessions.is_empty() || s.notice.is_some());
-        Self { state, stop, _follow: follow }
+    pub fn new(state: Entity<OverlayState>, stop: Arc<dyn Fn(&mut App)>, cx: &mut Context<Self>) -> Self {
+        let redraw = redraw_on_change(&state, cx);
+        Self { state, stop, _redraw: redraw }
+    }
+
+    fn has_content(state: &OverlayState) -> bool {
+        !state.sessions.is_empty() || state.notice.is_some()
     }
 }
 
@@ -201,13 +255,17 @@ impl Render for IndicatorView {
 
 pub struct QuestionView {
     state: Entity<OverlayState>,
-    _follow: Subscription,
+    _redraw: Subscription,
 }
 
 impl QuestionView {
-    fn new(state: Entity<OverlayState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let follow = follow_state(&state, window, cx, |s| s.questions.current().is_some());
-        Self { state, _follow: follow }
+    pub fn new(state: Entity<OverlayState>, cx: &mut Context<Self>) -> Self {
+        let redraw = redraw_on_change(&state, cx);
+        Self { state, _redraw: redraw }
+    }
+
+    fn has_content(state: &OverlayState) -> bool {
+        state.questions.current().is_some()
     }
 }
 
@@ -238,6 +296,7 @@ impl Render for QuestionView {
                 .child(div().text_size(px(text_size::META)).font_weight(FontWeight::BOLD).text_color(if agent { t.muted } else { t.warn }).child(section.heading))
                 .children(section.lines.into_iter().map(|line| div().text_color(if agent { t.text_2 } else { t.text }).child(line)))
         });
+        let drawn = self.state.clone();
         let click = |choice: Choice| -> Option<ClickHandler> {
             let state = self.state.clone();
             armed.then(|| Box::new(move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| choose(&state, choice, cx)) as ClickHandler)
@@ -253,12 +312,24 @@ impl Render for QuestionView {
             .border_color(t.border_2)
             .bg(t.bg_2)
             .text_size(px(text_size::BODY - 0.5))
-            .child(div().text_size(px(text_size::H3)).font_weight(FontWeight::BOLD).text_color(t.text).child(question.title))
-            .children(sections)
-            .child(div().text_size(px(text_size::SMALL)).text_color(t.muted).child(question.footnote))
-            .child(div().flex_1())
+            .child(div().flex_none().text_size(px(text_size::H3)).font_weight(FontWeight::BOLD).text_color(t.text).child(question.title))
+            // Long text scrolls here, so the buttons below always stay in view.
             .child(
                 div()
+                    .id("question-text")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .children(sections)
+                    .child(div().text_size(px(text_size::SMALL)).text_color(t.muted).child(question.footnote)),
+            )
+            .child(canvas(|_, _, _| (), move |_, _, _, cx| drawn.update(cx, |state, cx| state.question_drawn(cx))).absolute().size_0())
+            .child(
+                div()
+                    .flex_none()
                     .flex()
                     .justify_end()
                     .gap(px(10.))

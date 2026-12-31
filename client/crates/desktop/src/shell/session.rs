@@ -127,7 +127,7 @@ pub type EventHandler = fn(ClientId, Event, &mut App);
 
 /// Creates a client for `server` off the UI thread (it opens its store and reads the Keychain) and delivers its
 /// events to `on_event` on the UI thread, one by one, as they come.
-fn start_client(server: Url, on_event: EventHandler, cx: &mut App) -> Task<Result<(ClientId, Client), ClientStartError>> {
+pub(super) fn start_client(server: Url, on_event: EventHandler, cx: &mut App) -> Task<Result<(ClientId, Client), ClientStartError>> {
     let id = Session::next_client_id(cx);
     let data = cx.global::<AppData>();
     let config = client_config(&server, data, &data.preferences.device);

@@ -1,7 +1,9 @@
-//! Turns this computer's key presses into the `key` and `text` input of docs/DEVICES.md. Characters typed without
-//! a command modifier go as text, so any keyboard layout and input method types what the person sees; everything
-//! else (shortcuts, Enter, arrows, F-keys) goes as key presses by `KeyboardEvent.code`, with the modifiers pressed
-//! first. Every key this side pressed on the other device is remembered, so all of them can be released at once.
+//! Turns this computer's key presses into the `key` input of docs/DEVICES.md. A key that types a character without a
+//! command modifier is left to the system: its text reaches the window's input handler (`composition`), after any
+//! input method or dead key composed it, so any keyboard layout and input method types what the person sees.
+//! Everything else (shortcuts, Enter, arrows, F-keys) goes as key presses by `KeyboardEvent.code`, with the
+//! modifiers pressed first. Every key this side pressed on the other device is remembered, so all of them can be
+//! released at once.
 use agenthub_core::{InputEvent, Platform};
 use gpui::{KeyDownEvent, Keystroke, Modifiers};
 
@@ -35,7 +37,16 @@ impl RemoteModifiers {
     }
 }
 
-/// What a key event should do.
+/// What a key press does on the device.
+#[derive(Clone, Debug, PartialEq)]
+pub enum KeyPress {
+    /// It types a character: the key sends nothing, its text comes through the input handler.
+    Types,
+    /// These key presses (none for a key the device does not know).
+    Keys(Vec<InputEvent>),
+}
+
+/// What a change of the modifiers should do.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct KeyOutcome {
     pub events: Vec<InputEvent>,
@@ -69,21 +80,21 @@ impl Keyboard {
         Self { viewer, target, sent_modifiers: RemoteModifiers::default(), pressed: Vec::new(), gesture: ReleaseGesture::Idle }
     }
 
-    pub fn key_down(&mut self, event: &KeyDownEvent) -> Vec<InputEvent> {
+    pub fn key_down(&mut self, event: &KeyDownEvent) -> KeyPress {
         if self.gesture == ReleaseGesture::Armed {
             self.gesture = ReleaseGesture::Spoiled;
         }
         let keystroke = &event.keystroke;
-        if let Some(text) = typed_text(event) {
-            return vec![InputEvent::Text { text: text.to_owned() }];
+        if types_text(event) {
+            return KeyPress::Types;
         }
-        let Some(code) = key_code(&keystroke.key) else { return Vec::new() };
+        let Some(code) = key_code(&keystroke.key) else { return KeyPress::Keys(Vec::new()) };
         let mut events = self.sync_modifiers(&keystroke.modifiers);
         events.push(InputEvent::Key { code: code.into(), down: true });
         if !self.pressed.contains(&code) {
             self.pressed.push(code);
         }
-        events
+        KeyPress::Keys(events)
     }
 
     pub fn key_up(&mut self, keystroke: &Keystroke) -> Vec<InputEvent> {
@@ -170,15 +181,15 @@ impl Keyboard {
     }
 }
 
-/// The text a key press types, when it should go as text: a visible character without Ctrl, Cmd or Fn, or one the
-/// layout makes with them (AltGr on Windows is Ctrl+Alt).
-fn typed_text(event: &KeyDownEvent) -> Option<&str> {
+/// Whether a key press types a visible character: without Ctrl, Cmd or Fn, or one the layout makes with them
+/// (AltGr on Windows is Ctrl+Alt). A dead key counts: it starts composing an accented letter.
+fn types_text(event: &KeyDownEvent) -> bool {
     let keystroke = &event.keystroke;
     let modifiers = &keystroke.modifiers;
     if (modifiers.control || modifiers.platform || modifiers.function) && !event.prefer_character_input {
-        return None;
+        return false;
     }
-    keystroke.key_char.as_deref().filter(|text| !text.is_empty() && !text.chars().any(char::is_control))
+    keystroke.key_char.as_deref().is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control))
 }
 
 const FUNCTION_KEYS: [&str; 20] =
@@ -270,26 +281,41 @@ mod tests {
         InputEvent::Key { code: code.into(), down }
     }
 
+    fn keys(events: KeyPress) -> Vec<InputEvent> {
+        match events {
+            KeyPress::Keys(events) => events,
+            KeyPress::Types => panic!("the key was left to the input handler"),
+        }
+    }
+
     fn cmd() -> Modifiers {
         Modifiers { platform: true, ..Modifiers::default() }
     }
 
     #[test]
-    fn typed_characters_go_as_text_in_any_layout() {
+    fn keys_that_type_characters_in_any_layout_are_left_to_the_input_handler() {
         let mut keyboard = Keyboard::new(Platform::Mac, Platform::Mac);
         let shift = Modifiers { shift: true, ..Modifiers::default() };
-        assert_eq!(keyboard.key_down(&down("a", Some("A"), shift)), vec![InputEvent::Text { text: "A".into() }]);
+        assert_eq!(keyboard.key_down(&down("a", Some("A"), shift)), KeyPress::Types);
         let option = Modifiers { alt: true, ..Modifiers::default() };
-        assert_eq!(keyboard.key_down(&down("s", Some("ß"), option)), vec![InputEvent::Text { text: "ß".into() }]);
-        assert_eq!(keyboard.key_down(&down("q", Some("ๆ"), Modifiers::default())), vec![InputEvent::Text { text: "ๆ".into() }]);
+        assert_eq!(keyboard.key_down(&down("s", Some("ß"), option)), KeyPress::Types);
+        assert_eq!(keyboard.key_down(&down("q", Some("ๆ"), Modifiers::default())), KeyPress::Types);
+        assert_eq!(keyboard.key_down(&down("space", Some(" "), Modifiers::default())), KeyPress::Types);
         assert!(keyboard.key_up(&stroke("a", Some("A"), shift)).is_empty(), "text pressed no key on the device");
         assert!(keyboard.modifiers_changed(&Modifiers::default()).events.is_empty(), "Shift was never pressed there");
     }
 
     #[test]
+    fn a_windows_dead_key_is_left_to_the_input_handler() {
+        let mut keyboard = Keyboard::new(Platform::Windows, Platform::Windows);
+        let dead = KeyDownEvent { keystroke: stroke("'", Some("´"), Modifiers::default()), is_held: false, prefer_character_input: true };
+        assert_eq!(keyboard.key_down(&dead), KeyPress::Types);
+    }
+
+    #[test]
     fn a_shortcut_presses_its_modifier_first_and_releases_it_last() {
         let mut keyboard = Keyboard::new(Platform::Mac, Platform::Mac);
-        let mut events = keyboard.key_down(&down("c", None, cmd()));
+        let mut events = keys(keyboard.key_down(&down("c", None, cmd())));
         events.extend(keyboard.key_up(&stroke("c", None, cmd())));
         events.extend(keyboard.modifiers_changed(&Modifiers::default()).events);
         assert_eq!(events, vec![key("MetaLeft", true), key("KeyC", true), key("KeyC", false), key("MetaLeft", false)]);
@@ -298,22 +324,22 @@ mod tests {
     #[test]
     fn enter_tab_and_arrows_go_as_keys() {
         let mut keyboard = Keyboard::new(Platform::Windows, Platform::Windows);
-        assert_eq!(keyboard.key_down(&down("enter", Some("\n"), Modifiers::default())), vec![key("Enter", true)]);
-        assert_eq!(keyboard.key_down(&down("tab", Some("\t"), Modifiers::default())), vec![key("Tab", true)]);
-        assert_eq!(keyboard.key_down(&down("left", None, Modifiers::default())), vec![key("ArrowLeft", true)]);
-        assert_eq!(keyboard.key_down(&down("f12", None, Modifiers::default())), vec![key("F12", true)]);
+        assert_eq!(keys(keyboard.key_down(&down("enter", Some("\n"), Modifiers::default()))), vec![key("Enter", true)]);
+        assert_eq!(keys(keyboard.key_down(&down("tab", Some("\t"), Modifiers::default()))), vec![key("Tab", true)]);
+        assert_eq!(keys(keyboard.key_down(&down("left", None, Modifiers::default()))), vec![key("ArrowLeft", true)]);
+        assert_eq!(keys(keyboard.key_down(&down("f12", None, Modifiers::default()))), vec![key("F12", true)]);
         assert_eq!(keyboard.release_all(), vec![key("F12", false), key("ArrowLeft", false), key("Tab", false), key("Enter", false)]);
     }
 
     #[test]
     fn command_keys_swap_between_a_mac_and_windows() {
         let mut from_mac = Keyboard::new(Platform::Mac, Platform::Windows);
-        assert_eq!(from_mac.key_down(&down("v", None, cmd()))[0], key("ControlLeft", true));
+        assert_eq!(keys(from_mac.key_down(&down("v", None, cmd())))[0], key("ControlLeft", true));
         let control = Modifiers { control: true, ..Modifiers::default() };
         let mut from_windows = Keyboard::new(Platform::Windows, Platform::Mac);
-        assert_eq!(from_windows.key_down(&down("v", None, control))[0], key("MetaLeft", true));
+        assert_eq!(keys(from_windows.key_down(&down("v", None, control)))[0], key("MetaLeft", true));
         let mut same = Keyboard::new(Platform::Windows, Platform::Windows);
-        assert_eq!(same.key_down(&down("v", None, control))[0], key("ControlLeft", true));
+        assert_eq!(keys(same.key_down(&down("v", None, control)))[0], key("ControlLeft", true));
     }
 
     #[test]
@@ -352,17 +378,17 @@ mod tests {
         let mut keyboard = Keyboard::new(Platform::Windows, Platform::Windows);
         let both = Modifiers { control: true, alt: true, ..Modifiers::default() };
         keyboard.modifiers_changed(&both);
-        let events = keyboard.key_down(&down("t", None, both));
+        let events = keys(keyboard.key_down(&down("t", None, both)));
         assert_eq!(events, vec![key("ControlLeft", true), key("AltLeft", true), key("KeyT", true)]);
         assert!(!keyboard.modifiers_changed(&Modifiers::default()).release_keyboard);
     }
 
     #[test]
-    fn altgr_characters_go_as_text() {
+    fn altgr_characters_are_left_to_the_input_handler() {
         let mut keyboard = Keyboard::new(Platform::Windows, Platform::Windows);
         let altgr = Modifiers { control: true, alt: true, ..Modifiers::default() };
         let event = KeyDownEvent { keystroke: stroke("q", Some("@"), altgr), is_held: false, prefer_character_input: true };
-        assert_eq!(keyboard.key_down(&event), vec![InputEvent::Text { text: "@".into() }]);
+        assert_eq!(keyboard.key_down(&event), KeyPress::Types);
         assert!(!keyboard.modifiers_changed(&Modifiers::default()).release_keyboard, "typing is not the release gesture");
     }
 

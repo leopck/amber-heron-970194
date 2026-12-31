@@ -159,18 +159,53 @@ impl ChatView {
         }
     }
 
-    /// Bytes of new text let into the list for the frame drawn last; the shaping that frame did.
-    pub fn shaped_last_frame(&self) -> usize {
-        self.probe.last_shaped()
+    pub fn set_shaping_budget(&mut self, budget: ShapingBudget) {
+        self.budget = budget;
     }
 
-    /// Whether rows are still waiting to be let in.
-    pub fn has_incoming(&self) -> bool {
-        !self.incoming.is_empty()
+    /// For `--bench-scroll`: the bytes of newly loaded text the conversation's last drawn frame shaped, and how
+    /// long its render, layout and paint took. Each frame is reported once; `(0, None)` when it did not draw.
+    pub fn last_frame(&self) -> (usize, Option<std::time::Duration>) {
+        self.probe.take_last()
+    }
+
+    /// Whether the turns in view are all shown with their rows and nothing waits to be let in.
+    pub fn is_settled(&self) -> bool {
+        if !self.incoming.is_empty() {
+            return false;
+        }
+        if self.items.turn_count() == 0 {
+            return true;
+        }
+        let (first, last) = self.visible_turns();
+        (first..=last.min(self.items.turn_count() - 1)).all(|t| self.items.is_loaded(t))
     }
 
     pub fn item_count(&self) -> usize {
         self.items.len()
+    }
+
+    /// Scrolls so `turn` starts at the top.
+    #[cfg(all(debug_assertions, feature = "window-pictures"))]
+    pub fn scroll_to_turn(&mut self, turn: usize) {
+        self.list.set_follow_mode(FollowMode::Normal);
+        self.list.scroll_to(ListOffset { item_ix: self.items.first_item(turn), offset_in_item: px(0.) });
+    }
+
+    /// Whether a tool output of `turn` is shown whole.
+    #[cfg(all(debug_assertions, feature = "window-pictures"))]
+    pub fn shows_whole_output(&self, turn: &str) -> bool {
+        let Some(t) = self.items.turn_by_id(turn) else { return false };
+        self.items.items_of(t).filter_map(|ix| self.items.row(ix)).any(|r| {
+            matches!(r.body, RowBody::ShowAll { length: super::row::OutputLength::Whole, .. })
+        })
+    }
+
+    /// Whether a question in view can be answered now.
+    #[cfg(all(debug_assertions, feature = "window-pictures"))]
+    pub fn has_answerable_question(&self) -> bool {
+        let Some(t) = self.answerable.as_ref().and_then(|id| self.items.turn_by_id(id)) else { return false };
+        self.items.items_of(t).filter_map(|ix| self.items.row(ix)).any(|r| matches!(r.body, RowBody::Question { .. }))
     }
 
     pub fn turn_count(&self) -> usize {

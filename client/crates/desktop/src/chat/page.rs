@@ -92,6 +92,21 @@ impl ConversationPage {
         &self.opened
     }
 
+    #[cfg(all(debug_assertions, feature = "window-pictures"))]
+    pub fn chat(&self) -> &Entity<ChatView> {
+        &self.chat
+    }
+
+    #[cfg(all(debug_assertions, feature = "window-pictures"))]
+    pub fn composer(&self) -> &Entity<Composer> {
+        &self.composer
+    }
+
+    #[cfg(all(debug_assertions, feature = "window-pictures"))]
+    pub fn model(&self) -> &Entity<ConversationModel> {
+        &self.model
+    }
+
     pub fn open(&mut self, conversation: Conversation, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(&self.opened, Opened::Conversation(c) if c.id == conversation.id) {
             return;
@@ -448,14 +463,15 @@ impl ConversationPage {
         .detach();
     }
 
-    /// Saves a file from the server in the Downloads folder with the login, then shows it.
+    /// Saves a file from the server in the Downloads folder with the login, marks it as downloaded from the internet
+    /// and shows it in its folder. The app never opens it.
     fn download(&mut self, path: String, name: String, cx: &mut Context<Self>) {
         let client = self.client.clone();
         self.show_info(format!("Downloading {name}…"), cx);
         cx.spawn(async move |this, cx| {
             let folder = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
             let dest = cx.background_spawn(async move { free_name(&folder, &name) }).await;
-            let result = client.download(&path, &dest, |_| {}).await;
+            let result = client.download(&path, &dest, |_| {}, mark_download).await;
             this.update(cx, |this, cx| match result {
                 Ok(_) => {
                     this.show_info(format!("Saved {} in Downloads.", dest.file_name().unwrap_or_default().to_string_lossy()), cx);
@@ -531,9 +547,28 @@ fn project_file_download(project: &str, path: &str) -> (String, String) {
     (format!("/api/projects/{project}/file?{query}"), name)
 }
 
-/// `name` in `folder`, or `name (2)`, `name (3)`, … when that is taken. Reads the disk, so it runs off the UI thread.
+/// Marks a finished download, before it gets its name, as downloaded from the internet. A file system that cannot
+/// carry the mark (FAT, some network drives) does not stop the download.
+fn mark_download(file: &Path, source: &url::Url) -> agenthub_core::Result<()> {
+    if let Err(e) = crate::downloads::mark_from_internet(file, source.as_str()) {
+        log::warn!("{} could not be marked as downloaded from the internet: {e}", file.display());
+    }
+    Ok(())
+}
+
+/// The name a download is saved under: the last part of `name`, cleaned by core so neither system misreads it.
+fn file_name_for(name: &str) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    match agenthub_core::safe_file_name(last) {
+        clean if clean.is_empty() => "download".to_owned(),
+        clean => clean,
+    }
+}
+
+/// `name`, cleaned, in `folder`, or `name (2)`, `name (3)`, … when that is taken. Reads the disk, so it runs off
+/// the UI thread; the download itself refuses to overwrite a file that appears meanwhile.
 fn free_name(folder: &Path, name: &str) -> PathBuf {
-    let name = Path::new(name).file_name().map_or_else(|| "download".into(), |n| n.to_string_lossy().into_owned());
+    let name = file_name_for(name);
     let candidate = folder.join(&name);
     if !candidate.exists() {
         return candidate;
@@ -619,9 +654,9 @@ impl ConversationPage {
 
     fn banners(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut banners = Vec::new();
-        if let agenthub_core::ConnectionState::Offline { reason } = self.library.read(cx).connection() {
-            let text = format!("Offline — showing what this computer has kept; reconnecting… ({reason})");
-            banners.push(Self::banner("offline", text.into(), t.warn, t.panel_2).into_any_element());
+        if self.library.read(cx).is_offline() {
+            let text = "Offline — showing what this computer has kept. Reconnecting…".into();
+            banners.push(Self::banner("offline", text, t.warn, t.panel_2).into_any_element());
         }
         if let Some((turn, TurnState::Interrupted)) = self.model.read(cx).last_turn(cx) {
             let text = "Interrupted — the server restarted before this answer finished.".into();
@@ -734,5 +769,14 @@ mod tests {
         assert_eq!(free_name(&folder, "report.csv"), folder.join("report (3).csv"));
         assert_eq!(free_name(&folder, "../escape.txt"), folder.join("escape.txt"));
         std::fs::remove_dir_all(&folder).expect("cleanup");
+    }
+
+    #[test]
+    fn download_names_keep_only_a_clean_last_part() {
+        assert_eq!(file_name_for("..\\..\\Windows\\evil.dll"), "evil.dll");
+        assert_eq!(file_name_for("docs/report:2024?.csv"), "report_2024_.csv");
+        assert_eq!(file_name_for("invoice\u{202E}fdp.exe"), "invoicefdp.exe");
+        assert_eq!(file_name_for("con.txt"), "_con.txt");
+        assert_eq!(file_name_for("..."), "download");
     }
 }

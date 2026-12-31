@@ -32,6 +32,7 @@ final class Hub {
     private(set) var client: HubClient?
     private var openConversations: [String: WeakConversation] = [:]
     private var eventTask: Task<Void, Never>?
+    @ObservationIgnored private var powerObserver: NSObjectProtocol?
 
     init(settings: SharedSettings) {
         self.settings = settings
@@ -121,13 +122,26 @@ final class Hub {
 
     private func signedIn(_ user: HubUser, with client: HubClient) {
         phase = .signedIn(user)
+        followLowPowerMode(client)
         devices.attach(client)
         notifications.attach(client)
         client.setHost(host: AppDeviceHost())
         PushRegistrar.shared.attach(client)
     }
 
+    /// Without the device link, core asks for notifications every minute; in Low Power Mode every five.
+    private func followLowPowerMode(_ client: HubClient) {
+        client.setPowerSaving(saving: ProcessInfo.processInfo.isLowPowerModeEnabled)
+        powerObserver = NotificationCenter.default.addObserver(
+            forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main
+        ) { [weak client] _ in
+            client?.setPowerSaving(saving: ProcessInfo.processInfo.isLowPowerModeEnabled)
+        }
+    }
+
     private func tearDown() {
+        if let powerObserver { NotificationCenter.default.removeObserver(powerObserver) }
+        powerObserver = nil
         eventTask?.cancel()
         eventTask = nil
         devices.detach()

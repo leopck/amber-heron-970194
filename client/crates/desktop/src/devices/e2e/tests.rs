@@ -10,11 +10,11 @@ use agenthub_testkit::{Events, Server, device, run_token, sign_in};
 use gpui::{Bounds, KeyDownEvent, Keystroke, Modifiers, point, px, size};
 use pollster::block_on;
 
-use super::FakeHost;
+use super::fake_host::FakeHost;
 use super::fake_agent::{self, CORRECTED_WORDS, DONE_WORDS, FIRST_WORDS, WORKING_WORDS};
 use crate::devices::assistant::model::{Phase, Session, Step};
 use crate::devices::screen::fit::{Scale, place};
-use crate::devices::screen::keyboard::Keyboard;
+use crate::devices::screen::keyboard::{KeyPress, Keyboard};
 use crate::devices::screen::pictures::TilePictures;
 use crate::devices::screen::source::ScreenSource;
 
@@ -102,6 +102,11 @@ fn key_down(key: &str, modifiers: Modifiers) -> KeyDownEvent {
     KeyDownEvent { keystroke: Keystroke { modifiers, key: key.into(), key_char: None }, is_held: false, prefer_character_input: false }
 }
 
+fn keys(press: KeyPress) -> Vec<InputEvent> {
+    let KeyPress::Keys(events) = press else { panic!("a key without text was left to the input handler") };
+    events
+}
+
 #[test]
 fn a_viewer_sees_the_screen_in_tiles_controls_it_and_closes_it() {
     let p = pair();
@@ -125,10 +130,10 @@ fn a_viewer_sees_the_screen_in_tiles_controls_it_and_closes_it() {
     let cmd = Modifiers { platform: true, ..Modifiers::default() };
     let shift = Modifiers { shift: true, ..Modifiers::default() };
     let mut sent = vec![InputEvent::Down { x, y, button: MouseButton::Left }, InputEvent::Up { x, y, button: MouseButton::Left }];
-    sent.extend(keyboard.key_down(&key_down("c", cmd)));
+    sent.extend(keys(keyboard.key_down(&key_down("c", cmd))));
     sent.extend(keyboard.key_up(&Keystroke { modifiers: cmd, key: "c".into(), key_char: None }));
     sent.extend(keyboard.modifiers_changed(&Modifiers::default()).events);
-    sent.extend(keyboard.key_down(&key_down("down", shift)));
+    sent.extend(keys(keyboard.key_down(&key_down("down", shift))));
     sent.extend(keyboard.release_all());
     screen.input(&sent).unwrap();
     wait_until("the input to arrive", || p.host.inputs.lock().unwrap().len() == sent.len());

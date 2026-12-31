@@ -12,7 +12,7 @@ import com.agenthub.kit.CallAnswer
 import com.agenthub.kit.Picture
 import com.agenthub.kit.PixelSize
 import com.agenthub.kit.control.ActQuestion
-import com.agenthub.kit.control.AgentAction
+import com.agenthub.kit.control.ActRisks
 import com.agenthub.kit.control.AgentActionPlanner
 import com.agenthub.kit.control.ApproveQuestion
 import com.agenthub.kit.control.Call
@@ -38,7 +38,10 @@ class AgentRefusedException(message: String) : Exception(message)
  * for approval. A person touching the screen stops an act between two steps.
  */
 class AgentWork(private val context: Context) {
-    /** Elements of the last look or act; their ids are valid until the next one. */
+    /**
+     * All elements of the last look or act, of which the agent was given the first [ElementFilter.MAX_ELEMENTS]; those
+     * ids are valid until the next one.
+     */
     @Volatile
     private var elements: List<ScreenElement> = emptyList()
 
@@ -61,12 +64,13 @@ class AgentWork(private val context: Context) {
 
     private fun act(call: Call.Act, geometry: CaptureGeometry, cancelled: () -> Boolean): CallAnswer {
         val service = ControlService.require()
-        val known = elements
-        val planner = AgentActionPlanner(geometry) { id -> known.firstOrNull { it.id == id }?.bounds?.centre ?: throw UnknownElementException(id) }
+        val listed = elements.take(ElementFilter.MAX_ELEMENTS)
+        val planner = AgentActionPlanner(geometry) { id -> listed.firstOrNull { it.id == id }?.bounds?.centre ?: throw UnknownElementException(id) }
+        val risks = ActRisks(call.actions, call.confirm)
         val allowed = HashSet<String>()
-        val recognised = known.let { elements -> call.actions.mapNotNull { risky(it, planner, elements, service) } }.distinct()
+        val recognised = risks.all(planner, freshElements(service, geometry), service.foregroundApp())
         if (recognised.isNotEmpty() || call.confirm != null) {
-            askToAct(recognised, call.confirm, cancelled)
+            askToAct(recognised, call.confirm, stepsRan = false, cancelled)
             allowed += recognised
         }
         val startedAtMs = SystemClock.uptimeMillis()
@@ -75,10 +79,11 @@ class AgentWork(private val context: Context) {
             if (cancelled()) { note = "Withdrawn after ${index} of ${call.actions.size} steps"; break }
             if (personTookOverAtMs > startedAtMs) { note = "Stopped after ${index} of ${call.actions.size} steps: the person touched the phone"; break }
             // The screen may have changed since the batch was checked (an app opened, a button appeared): look again
-            // just before a press or Enter, and ask if it is consequential now.
-            risky(action, planner, freshElements(service, geometry), service)?.let { line ->
+            // just before a press, and ask if it needs the person now.
+            val now = if (risks.presses(index)) freshElements(service, geometry) else emptyList()
+            risks.risk(index, planner, now, service.foregroundApp())?.let { line ->
                 if (line !in allowed) {
-                    askToAct(listOf(line), agentText = null, cancelled)
+                    askToAct(listOf(line), agentText = null, stepsRan = index > 0, cancelled)
                     allowed += line
                 }
             }
@@ -88,27 +93,19 @@ class AgentWork(private val context: Context) {
         return screenAnswer(geometry, call.edge, note)
     }
 
-    private fun askToAct(recognised: List<String>, agentText: String?, cancelled: () -> Boolean) {
+    private fun askToAct(recognised: List<String>, agentText: String?, stepsRan: Boolean, cancelled: () -> Boolean) {
         val question = ActQuestion.of(recognised, agentText)
         val sections = buildList {
             if (question.deviceSees.isNotEmpty()) add(Prompts.DEVICE_SEES_HEADING to question.deviceSees.joinToString("\n"))
             question.agentSays?.let { add(Prompts.AGENT_SAYS_HEADING to it) }
         }
-        if (!AgentPrompts.ask(context, PromptContent(Prompts.ACT_TITLE, sections, Prompts.ACT_FOOTNOTE), cancelled)) {
+        val footnote = if (stepsRan) Prompts.ACT_FOOTNOTE_PARTWAY else Prompts.ACT_FOOTNOTE
+        if (!AgentPrompts.ask(context, PromptContent(Prompts.ACT_TITLE, sections, footnote), cancelled)) {
             throw AgentRefusedException("The person on the phone refused these steps")
         }
     }
 
-    /**
-     * What the phone itself recognises as consequential in one action: a press on a button labelled send, buy, pay,
-     * publish, delete and the like, or the keyboard's Enter, which sends in many apps.
-     */
-    private fun risky(action: AgentAction, planner: AgentActionPlanner, elements: List<ScreenElement>, service: ControlService): String? = when (action) {
-        is AgentAction.Click -> ElementFilter.consequentialLabelAt(elements, planner.point(action.at))?.let { Prompts.pressButton(it, service.foregroundApp()) }
-        is AgentAction.Key -> if (action.keys.trim().lowercase() in ENTER_KEYS) Prompts.pressEnter(service.foregroundApp()) else null
-        else -> null
-    }
-
+    /** All of the screen's elements now, without the limit of what an agent is given. */
     private fun freshElements(service: ControlService, geometry: CaptureGeometry): List<ScreenElement> =
         ElementFilter.select(service.readNodes().first, geometry.display)
 
@@ -162,7 +159,7 @@ class AgentWork(private val context: Context) {
             app = service.foregroundApp(),
             title = null,
             screen = geometry.capture,
-            elements = found.map { it.toAnswer(geometry) },
+            elements = found.take(ElementFilter.MAX_ELEMENTS).map { it.toAnswer(geometry) },
             note = note,
             picture = picture(service, edge),
         )
@@ -216,7 +213,6 @@ class AgentWork(private val context: Context) {
     }
 
     private companion object {
-        val ENTER_KEYS = setOf("enter", "return")
         const val JPEG_QUALITY = 70
         const val SCREENSHOT_TIMEOUT_S = 5L
         const val SCREENSHOT_INTERVAL_MS = 350L

@@ -43,12 +43,21 @@ const MAX_RETRY: Duration = Duration::from_secs(30);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const ASSIST_START_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_FRAME_BYTES: usize = 16 << 20;
+/// After the server refused the upgrade itself (not the network): the next try, unless something changes first.
+const UNAVAILABLE_RETRY: Duration = Duration::from_secs(5 * 60);
 
 /// Why a connection ended.
 #[derive(Debug)]
 enum Ended {
     /// Try again after a pause.
     Lost(String),
+    /// Cloudflare Access wants a login: try again with the next Access cookie.
+    NeedsAccess,
+    /// The server closed the connection instead of answering the upgrade.
+    HungUp(String),
+    /// The server answered the upgrade with plain HTTP (an older server without the device link, a page, a
+    /// refusal): try again only rarely.
+    Unavailable(String),
     /// A close code after which the client waits for a change (docs/DEVICES.md "Connection").
     Closed { code: u16, reason: String },
 }
@@ -132,9 +141,7 @@ impl DeviceSocket {
     }
 
     fn end_hosted_sessions(&self) {
-        for session in self.shared.hosting.sessions().iter().filter(|s| s.kind != crate::host::SessionKind::Agent) {
-            let _ = self.shared.hosting.end_session(session.id);
-        }
+        self.shared.end_viewer_sessions();
     }
 
     pub(crate) fn hosted_sessions(&self) -> Vec<crate::host::SessionInfo> {
@@ -212,6 +219,14 @@ impl DeviceSocket {
 }
 
 impl Shared {
+    fn end_viewer_sessions(&self) {
+        for session in self.hosting.sessions().iter().filter(|s| s.kind != crate::host::SessionKind::Agent) {
+            if let Err(e) = self.hosting.end_session(session.id) {
+                log::info!("session {} ended here only ({e})", session.id);
+            }
+        }
+    }
+
     fn stop_agents(&self) {
         self.stop.remember();
         self.hosting.end_agent_calls();
@@ -234,6 +249,19 @@ impl AgentStopper {
             shared.stop_agents();
         }
     }
+
+    /// Ends every viewer's session on this device (watching and control), as [`crate::Client::end_hosted_session`].
+    pub fn end_viewer_sessions(&self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.end_viewer_sessions();
+        }
+    }
+
+    /// Esc twice: the agents stop and every viewer's session ends, from any thread.
+    pub fn stop_everything(&self) {
+        self.stop();
+        self.end_viewer_sessions();
+    }
 }
 
 impl std::fmt::Debug for AgentStopper {
@@ -255,7 +283,9 @@ async fn wait_answer<T>(answer: oneshot::Receiver<Result<T>>, limit: Duration) -
 async fn run(shared: Arc<Shared>) {
     let mut signed_in = shared.credentials.watch_signed_in();
     let mut enabled = shared.enabled.subscribe();
+    let mut access = shared.credentials.watch_access();
     let mut failures = 0u32;
+    let mut hang_ups = 0u32;
     loop {
         if *enabled.borrow() && !forget_old_push(&shared).await {
             tokio::select! {
@@ -275,19 +305,45 @@ async fn run(shared: Arc<Shared>) {
             continue;
         }
         emit(&shared, ConnectionState::Connecting);
+        access.mark_unchanged();
         let ended = tokio::select! {
             ended = connect_and_serve(&shared, &mut failures) => ended,
             _ = enabled.changed() => Ended::Lost("disabled".into()),
             _ = signed_in.changed() => Ended::Lost("signed out".into()),
         };
         disconnected(&shared);
+        hang_ups = if matches!(ended, Ended::HungUp(_)) { hang_ups + 1 } else { 0 };
+        let ended = match ended {
+            Ended::HungUp(reason) if hang_ups >= HANG_UPS_TO_GIVE_UP => Ended::Unavailable(reason),
+            other => other,
+        };
         match ended {
             Ended::Closed { code, reason } => {
                 if stay_away(&shared, code, reason) {
                     continue;
                 }
             }
-            Ended::Lost(reason) => {
+            // A cookie handed over since the attempt started counts: `changed` then returns at once.
+            Ended::NeedsAccess => {
+                tokio::select! {
+                    _ = access.changed() => {}
+                    _ = enabled.changed() => {}
+                    _ = signed_in.changed() => {}
+                }
+                continue;
+            }
+            Ended::Unavailable(reason) => {
+                emit(&shared, ConnectionState::Unavailable { reason });
+                tokio::select! {
+                    _ = tokio::time::sleep(UNAVAILABLE_RETRY) => {}
+                    _ = access.changed() => {}
+                    _ = enabled.changed() => {}
+                    _ = signed_in.changed() => {}
+                }
+                continue;
+            }
+            // A single hang-up can be a restart: tried again like a lost connection.
+            Ended::Lost(reason) | Ended::HungUp(reason) => {
                 if !*enabled.borrow() || !*signed_in.borrow() {
                     continue;
                 }
@@ -321,7 +377,9 @@ async fn forget_old_push(shared: &Shared) -> bool {
         Ok(Ok(())) => true,
         // That login ended on the server: it cannot speak for the device any more. The server forgets its
         // registration when the person's password changes; nothing more can be done from here.
-        Ok(Err(Error::SignedOut | Error::Server { status: 403 | 404, .. })) => true,
+        // The same for a server that refuses the device link itself: it keeps no push registration to forget.
+        Ok(Err(Error::SignedOut)) => true,
+        Ok(Err(Error::Server { status, .. })) if !is_temporary(status) => true,
         Ok(Err(e)) => {
             log::info!("the old push registration is still to be forgotten: {e}");
             false
@@ -432,7 +490,38 @@ async fn handshake(shared: &Shared, cookie: Option<String>) -> Result<tokio_tung
     match tokio_tungstenite::client_async_with_config(request, stream, Some(config)).await {
         Ok((socket, _)) => Ok(socket),
         Err(tungstenite::Error::Http(response)) => Err(refused_upgrade(shared, &url, &response)),
+        Err(e) if is_hang_up(&e) => Err(Error::Refused(HUNG_UP.into())),
         Err(e) => Err(Error::Network(e.to_string())),
+    }
+}
+
+/// The server took the connection and closed it instead of answering the upgrade (an older AgentHub does that
+/// for every WebSocket path it does not know).
+fn is_hang_up(error: &tungstenite::Error) -> bool {
+    use std::io::ErrorKind;
+    match error {
+        tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed => true,
+        tungstenite::Error::Protocol(tungstenite::error::ProtocolError::HandshakeIncomplete) => true,
+        tungstenite::Error::Io(e) => matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe),
+        _ => false,
+    }
+}
+
+const HUNG_UP: &str = "This server has no device link (it closes the connection)";
+/// Hang-ups in a row before the server counts as one without the device link (one can be a restart).
+const HANG_UPS_TO_GIVE_UP: u32 = 2;
+
+/// A proxy or a restarting server answers with 5xx for a moment; anything else is the server's answer.
+fn is_temporary(status: u16) -> bool {
+    (500..600).contains(&status)
+}
+
+fn unavailable_reason(status: u16, message: &str) -> String {
+    let message = message.trim();
+    match status {
+        404 | 200 => format!("This server has no device link (it answered {status})"),
+        _ if message.is_empty() || message.starts_with('<') => format!("The server refused the device link ({status})"),
+        _ => format!("The server refused the device link ({status}): {message}"),
     }
 }
 
@@ -455,6 +544,11 @@ fn refused_upgrade(shared: &Shared, url: &Url, response: &tungstenite::http::Res
 async fn connect_and_serve(shared: &Arc<Shared>, failures: &mut u32) -> Ended {
     let socket = match tokio::time::timeout(CONNECT_TIMEOUT, handshake(shared, shared.credentials.header())).await {
         Err(_) => return Ended::Lost("the server did not answer".into()),
+        Ok(Err(Error::NeedsAccessLogin(_))) => return Ended::NeedsAccess,
+        Ok(Err(Error::Refused(reason))) => return Ended::HungUp(reason),
+        Ok(Err(Error::Server { status, message })) if !is_temporary(status) => {
+            return Ended::Unavailable(unavailable_reason(status, &message));
+        }
         Ok(Err(e)) => return Ended::Lost(e.to_string()),
         Ok(Ok(socket)) => socket,
     };

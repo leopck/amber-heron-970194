@@ -4,13 +4,17 @@ pub mod indicator;
 pub mod question;
 pub mod windows;
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::PoisonError;
 use std::time::Instant;
 
 use agenthub_core::SessionInfo;
 use agenthub_core::AgentStopper;
+use agenthub_device::prompts::one_line;
 use agenthub_device::{ConfirmReply, OsRect, Overlay, Question, StopReason};
-use gpui::{App, AsyncApp, Context};
+use gpui::{App, AsyncApp, Context, WeakEntity};
+
+use super::state::DevicesState;
+use windows::WindowNumbers;
 
 use question::{Answer, AnswerError, Choice, Questions};
 
@@ -26,12 +30,12 @@ pub enum OverlayRequest {
 /// The `Overlay` crates/device calls, from any thread.
 pub struct DesktopOverlay {
     requests: async_channel::Sender<OverlayRequest>,
-    window_numbers: Arc<Mutex<Vec<u32>>>,
+    window_numbers: WindowNumbers,
     stopper: AgentStopper,
 }
 
 impl DesktopOverlay {
-    pub fn new(stopper: AgentStopper, window_numbers: Arc<Mutex<Vec<u32>>>) -> (Self, async_channel::Receiver<OverlayRequest>) {
+    pub fn new(stopper: AgentStopper, window_numbers: WindowNumbers) -> (Self, async_channel::Receiver<OverlayRequest>) {
         let (requests, received) = async_channel::unbounded();
         (Self { requests, window_numbers, stopper }, received)
     }
@@ -56,8 +60,12 @@ impl Overlay for DesktopOverlay {
     }
 
     fn agents_stopped(&self, reason: StopReason) {
-        // At once on this thread: the server withdraws the agents' approvals even while the UI thread is busy.
-        self.stopper.stop();
+        // At once on this thread, even while the UI thread is busy: the server withdraws the agents' approvals, and
+        // Esc twice also ends the viewers' control.
+        match reason {
+            StopReason::EscapeTwice => self.stopper.stop_everything(),
+            _ => self.stopper.stop(),
+        }
         self.send(OverlayRequest::Stopped(reason));
     }
 
@@ -66,7 +74,17 @@ impl Overlay for DesktopOverlay {
     }
 
     fn excluded_windows(&self) -> Vec<u32> {
-        self.window_numbers.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        self.window_numbers.lock().unwrap_or_else(PoisonError::into_inner).all.clone()
+    }
+
+    fn pass_through_windows(&self) -> Vec<u32> {
+        self.window_numbers.lock().unwrap_or_else(PoisonError::into_inner).pass_through.clone()
+    }
+
+    /// The assistant bar is the only AgentHub window that takes the keyboard without bringing AgentHub to the front
+    /// (the device crate refuses keys while AgentHub is frontmost); the overlay's windows never take it.
+    fn has_keyboard(&self) -> bool {
+        super::assistant::bar::has_keyboard()
     }
 }
 
@@ -79,22 +97,49 @@ pub struct OverlayState {
     pub sessions: Vec<SessionInfo>,
     /// Said for a moment after the person stopped everything.
     pub notice: Option<&'static str>,
+    /// Counts `show`s, so an old one's timeout leaves a newer one alone.
+    shown_generation: u64,
 }
 
-const STOPPED_NOTICE: &str = "Stopped. Agents must ask again before they use this computer.";
+/// How long an agent's `show` stays on the screen, as on Android.
+const SHOW_TIME: std::time::Duration = std::time::Duration::from_secs(6);
+const SHOWN_MAX_CHARS: usize = 200;
+pub const STOPPED_NOTICE: &str = "Stopped. Agents must ask again before they use this computer.";
 const NOTICE_TIME: std::time::Duration = std::time::Duration::from_secs(4);
 
 impl OverlayState {
+    /// An agent's `show`: its text as one clean line, gone after [`SHOW_TIME`] unless another `show` came.
     pub fn show(&mut self, text: String, marks: Vec<OsRect>, cx: &mut Context<Self>) {
-        self.shown_text = text;
+        self.shown_text = one_line(&text, SHOWN_MAX_CHARS);
         self.marks = marks;
+        self.shown_generation += 1;
+        let generation = self.shown_generation;
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SHOW_TIME).await;
+            this.update(cx, |this, cx| {
+                if this.shown_generation == generation {
+                    this.shown_text.clear();
+                    this.marks.clear();
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn ask(&mut self, question: &Question, reply: Box<dyn Answer>, cx: &mut Context<Self>) {
-        self.questions.ask(question, reply, Instant::now());
-        let armed = self.questions.armed_at();
+        self.questions.ask(question, reply);
         cx.notify();
+    }
+
+    /// The question window drew the open question; the first time starts the delay before its buttons take clicks.
+    pub fn question_drawn(&mut self, cx: &mut Context<Self>) {
+        if !self.questions.drawn(Instant::now()) {
+            return;
+        }
+        let armed = self.questions.armed_at();
         // Redraw once the buttons take clicks, so they look it.
         cx.spawn(async move |this, cx| {
             if let Some(at) = armed {
@@ -122,11 +167,11 @@ impl OverlayState {
     }
 
     /// Everything stopped: no question, no frames, and a short notice that says so.
-    pub fn stopped(&mut self, cx: &mut Context<Self>) {
+    pub fn stopped(&mut self, notice: &'static str, cx: &mut Context<Self>) {
         self.questions.refuse_open();
         self.shown_text.clear();
         self.marks.clear();
-        self.notice = Some(STOPPED_NOTICE);
+        self.notice = Some(notice);
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(NOTICE_TIME).await;
@@ -140,15 +185,24 @@ impl OverlayState {
     }
 }
 
-/// Hands the overlay's requests to `handle` on the UI thread, until the overlay is gone.
-pub fn forward_requests(
-    received: async_channel::Receiver<OverlayRequest>,
-    handle: impl Fn(OverlayRequest, &mut App) + 'static,
-    cx: &mut App,
-) {
+const TOOK_OVER_NOTICE: &str = "You took over, so the agent stopped. It must ask again before it uses this computer.";
+
+/// What the indicator says after the device stopped the agents for `reason`.
+pub fn stopped_notice(reason: StopReason) -> &'static str {
+    match reason {
+        StopReason::PersonMoved | StopReason::PersonTyped => TOOK_OVER_NOTICE,
+        StopReason::EscapeTwice | StopReason::Cancelled => STOPPED_NOTICE,
+    }
+}
+
+/// Hands the overlay's requests to `state` on the UI thread, until the overlay or the state is gone. Holding the
+/// state only weakly lets a replaced sign-in's state, and the host and overlay it owns, go away.
+pub fn forward_requests(received: async_channel::Receiver<OverlayRequest>, state: WeakEntity<DevicesState>, cx: &mut App) {
     cx.spawn(async move |cx: &mut AsyncApp| {
         while let Ok(request) = received.recv().await {
-            cx.update(|cx| handle(request, cx));
+            if state.update(cx, |state, cx| state.overlay_request(request, cx)).is_err() {
+                return;
+            }
         }
     })
     .detach();
