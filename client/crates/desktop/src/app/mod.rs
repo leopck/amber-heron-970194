@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use gpui::{App, AppContext, Bounds, Global, QuitMode, WindowBounds, WindowHandle, WindowOptions, px, size};
 use gpui_component::Root;
+#[cfg(debug_assertions)]
 use url::Url;
 
 use crate::theme::{self, Mode};

@@ -3,7 +3,9 @@
 # file times come from the last commit (or SOURCE_DATE_EPOCH), build paths are left out of the binary, and the
 # signature carries no time stamp.
 #
-#   client/packaging/macos/build-app.sh [output directory]      (default: client/target/macos)
+#   client/packaging/macos/build-app.sh [output folder]      (default: client/target/macos)
+#
+# Build into a new folder while an earlier copy may be running: replacing an open app's files can make macOS end it.
 #
 # Signing: ad-hoc by default, which needs no account but changes with every build; see README.md in this folder for
 # what that means for Screen Recording and Accessibility, and for using a real identity instead:
@@ -16,15 +18,21 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 client_dir="$(cd "$here/../.." && pwd)"
 repo_dir="$(cd "$client_dir/.." && pwd)"
 out_dir="${1:-$client_dir/target/macos}"
+mkdir -p "$out_dir"
+out_dir="$(cd "$out_dir" && pwd)"
 bundle_id="${AGENTHUB_BUNDLE_ID:-org.agenthub.desktop}"
 identity="${AGENTHUB_SIGN_IDENTITY:--}"
 target=aarch64-apple-darwin
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/agenthub-client/target-macos-release}"
+# The linker derives the binary's UUID from the paths of the object files, so identical bytes need the same build
+# folder path on every machine; the default is one that does not depend on the user.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/agenthub-client-macos-release}"
 
 version="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$client_dir/Cargo.toml" | head -n 1)"
 epoch="${SOURCE_DATE_EPOCH:-$(git -C "$repo_dir" log -1 --format=%ct 2>/dev/null || echo 0)}"
 stamp="$(/bin/date -u -r "$epoch" +%Y%m%d%H%M.%S)"
 
+# The oldest macOS the app runs on (Info.plist says the same); without it, C code is built for the build machine's.
+export MACOSX_DEPLOYMENT_TARGET=13.0
 # Paths of this machine must not end up in the binary: they differ between machines and name the user.
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$client_dir=/agenthub/client --remap-path-prefix=$HOME=/home"
 (cd "$client_dir" && cargo build --locked --release --target "$target" -p agenthub)
@@ -50,12 +58,12 @@ done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/AgentHub.icns"
 rm -rf "$(dirname "$iconset")"
 
-find "$app" -exec /usr/bin/touch -h -t "$stamp" {} +
 # The hardened runtime in every build: the app holds Screen Recording and Accessibility, so no other code may be
 # injected into it. It needs no exceptions (no JIT, no plug-ins, no Apple events), hence no entitlements file.
 codesign --force --sign "$identity" --timestamp=none --options runtime --identifier "$bundle_id" "$app"
 codesign --verify --strict "$app"
-/usr/bin/touch -h -t "$stamp" "$app" "$app/Contents" "$app/Contents/_CodeSignature" "$app/Contents/_CodeSignature/CodeResources"
+# File times are not part of the signature; set them last, after signing rewrote the binary.
+find "$app" -exec /usr/bin/touch -h -t "$stamp" {} +
 
 zip="$out_dir/AgentHub-$version-macos-arm64.zip"
 rm -f "$zip"

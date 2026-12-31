@@ -32,6 +32,14 @@ pub trait Overlay: Send + Sync {
     /// ScreenCaptureKit ignores a window's sharing type since macOS 15. Windows does not ask: there the overlay keeps
     /// itself out with `WDA_EXCLUDEFROMCAPTURE`.
     fn excluded_windows(&self) -> Vec<u32>;
+
+    /// The overlay's click-through windows (CGWindowIDs), which clicks pass to the app below: the frames of `show`,
+    /// never the question. macOS only, like `excluded_windows`.
+    fn pass_through_windows(&self) -> Vec<u32>;
+
+    /// Whether one of AgentHub's own windows, panels included, has the keyboard now. Keys and text are then not
+    /// injected, so an agent cannot type into AgentHub (for example its assistant bar). Called before every key.
+    fn has_keyboard(&self) -> bool;
 }
 
 /// Something only the person at the device may decide. Headings and titles are in [`crate::prompts`].
@@ -39,11 +47,16 @@ pub trait Overlay: Send + Sync {
 pub enum Question {
     /// An agent's `act` is about to run: Allow runs every step, Refuse none. Title [`crate::prompts::ACT_TITLE`].
     Act {
-        /// What the device itself recognised in the steps, under [`crate::prompts::DEVICE_SEES_HEADING`]; may be empty.
+        /// What the device itself recognised in the steps, under [`crate::prompts::DEVICE_SEES_HEADING`]; may be
+        /// empty.
         device_sees: Vec<String>,
         /// The agent's own description, under [`crate::prompts::AGENT_SAYS_HEADING`].
         agent_says: Option<String>,
+        /// Some of the agent's steps already ran: the footnote is [`crate::prompts::ACT_FOOTNOTE_PARTWAY`] instead
+        /// of [`crate::prompts::ACT_FOOTNOTE`].
+        steps_ran: bool,
     },
+
     /// An agent in a chat asks once per run to use this device. Title [`crate::prompts::APPROVE_TITLE`].
     UseDevice { agent: String, task: String },
 }

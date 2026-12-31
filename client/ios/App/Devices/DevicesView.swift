@@ -30,7 +30,13 @@ struct DevicesView: View {
                         .disabled(!hub.deviceControlAllowed)
                 }
             }
-            if !hub.deviceControlAllowed {
+            if case .unavailable = hub.connection {
+                Section {
+                    Label("Your AgentHub does not offer devices or live notifications yet. Chats work as usual.",
+                          systemImage: "info.circle")
+                        .foregroundStyle(.secondary)
+                }
+            } else if !hub.deviceControlAllowed {
                 Section {
                     Label("Your AgentHub has device control turned off (DEVICE_CONTROL). Viewing, agents and the assistant are unavailable.",
                           systemImage: "lock")

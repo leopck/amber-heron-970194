@@ -463,14 +463,15 @@ impl ConversationPage {
         .detach();
     }
 
-    /// Saves a file from the server in the Downloads folder with the login, then shows it.
+    /// Saves a file from the server in the Downloads folder with the login, marks it as downloaded from the internet
+    /// and shows it in its folder. The app never opens it.
     fn download(&mut self, path: String, name: String, cx: &mut Context<Self>) {
         let client = self.client.clone();
         self.show_info(format!("Downloading {name}…"), cx);
         cx.spawn(async move |this, cx| {
             let folder = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
             let dest = cx.background_spawn(async move { free_name(&folder, &name) }).await;
-            let result = client.download(&path, &dest, |_| {}).await;
+            let result = client.download(&path, &dest, |_| {}, mark_download).await;
             this.update(cx, |this, cx| match result {
                 Ok(_) => {
                     this.show_info(format!("Saved {} in Downloads.", dest.file_name().unwrap_or_default().to_string_lossy()), cx);
@@ -546,44 +547,28 @@ fn project_file_download(project: &str, path: &str) -> (String, String) {
     (format!("/api/projects/{project}/file?{query}"), name)
 }
 
-/// Longest file name kept, in bytes; most file systems allow 255.
-const MAX_NAME_BYTES: usize = 200;
-/// Names Windows reserves for devices, with or without an extension.
-const RESERVED_NAMES: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2",
-    "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-];
-
-/// Characters that change the direction text is shown in, so `invoice‮fdp.exe` cannot pose as a PDF.
-fn is_direction_control(c: char) -> bool {
-    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+/// Marks a finished download, before it gets its name, as downloaded from the internet. A file system that cannot
+/// carry the mark (FAT, some network drives) does not stop the download.
+fn mark_download(file: &Path, source: &url::Url) -> agenthub_core::Result<()> {
+    if let Err(e) = crate::downloads::mark_from_internet(file, source.as_str()) {
+        log::warn!("{} could not be marked as downloaded from the internet: {e}", file.display());
+    }
+    Ok(())
 }
 
-/// A file name from the server or an answer, made safe to save on the Mac and on Windows: no folders, no
-/// characters either system reserves, no direction controls, no device names, not empty.
-fn safe_file_name(name: &str) -> String {
+/// The name a download is saved under: the last part of `name`, cleaned by core so neither system misreads it.
+fn file_name_for(name: &str) -> String {
     let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
-    let mut clean: String = last
-        .chars()
-        .filter(|c| !is_direction_control(*c))
-        .map(|c| if c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
-        .collect();
-    while clean.len() > MAX_NAME_BYTES {
-        clean.pop();
-    }
-    let clean = clean.trim().trim_end_matches(['.', ' ']).trim_start_matches('.').to_owned();
-    let stem = clean.split('.').next().unwrap_or_default().trim_end();
-    match clean.as_str() {
-        "" => "download".to_owned(),
-        _ if RESERVED_NAMES.iter().any(|r| r.eq_ignore_ascii_case(stem)) => format!("_{clean}"),
-        _ => clean,
+    match agenthub_core::safe_file_name(last) {
+        clean if clean.is_empty() => "download".to_owned(),
+        clean => clean,
     }
 }
 
-/// `name`, made safe, in `folder`, or `name (2)`, `name (3)`, … when that is taken. Reads the disk, so it runs off
-/// the UI thread.
+/// `name`, cleaned, in `folder`, or `name (2)`, `name (3)`, … when that is taken. Reads the disk, so it runs off
+/// the UI thread; the download itself refuses to overwrite a file that appears meanwhile.
 fn free_name(folder: &Path, name: &str) -> PathBuf {
-    let name = safe_file_name(name);
+    let name = file_name_for(name);
     let candidate = folder.join(&name);
     if !candidate.exists() {
         return candidate;
@@ -787,16 +772,11 @@ mod tests {
     }
 
     #[test]
-    fn download_names_lose_what_either_system_could_misread() {
-        assert_eq!(safe_file_name("..\\..\\Windows\\evil.dll"), "evil.dll");
-        assert_eq!(safe_file_name("report:2024?.csv"), "report_2024_.csv");
-        assert_eq!(safe_file_name("invoice\u{202E}fdp.exe"), "invoicefdp.exe");
-        assert_eq!(safe_file_name("con.txt"), "_con.txt");
-        assert_eq!(safe_file_name("LPT1"), "_LPT1");
-        assert_eq!(safe_file_name("notes. . "), "notes");
-        assert_eq!(safe_file_name(".hidden"), "hidden");
-        assert_eq!(safe_file_name("tab\there"), "tab_here");
-        assert_eq!(safe_file_name(""), "download");
-        assert!(safe_file_name(&"x".repeat(400)).len() <= MAX_NAME_BYTES);
+    fn download_names_keep_only_a_clean_last_part() {
+        assert_eq!(file_name_for("..\\..\\Windows\\evil.dll"), "evil.dll");
+        assert_eq!(file_name_for("docs/report:2024?.csv"), "report_2024_.csv");
+        assert_eq!(file_name_for("invoice\u{202E}fdp.exe"), "invoicefdp.exe");
+        assert_eq!(file_name_for("con.txt"), "_con.txt");
+        assert_eq!(file_name_for("..."), "download");
     }
 }

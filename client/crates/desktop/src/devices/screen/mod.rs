@@ -1,9 +1,11 @@
 //! Another device's screen in a window of its own.
+pub mod composition;
 pub mod fit;
 pub mod keyboard;
 pub mod pictures;
 pub mod pointer;
 pub mod source;
+pub mod stages;
 pub mod synthetic;
 pub mod tiles;
 pub mod view;

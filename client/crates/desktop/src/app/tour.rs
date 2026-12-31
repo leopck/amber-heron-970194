@@ -11,11 +11,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use agenthub_core::{ConnectionState, api::Conversation};
+use agenthub_core::api::Conversation;
 use gpui::{App, AppContext, Entity, HeadlessAppContext, Window, WindowHandle, px, size};
 use gpui_component::Root;
 
-use super::{SignIn, shell::Shell};
+use super::{
+    SignIn,
+    shell::{Page, Shell},
+};
 use crate::{
     chat::{
         composer::ComposerEvent,
@@ -37,6 +40,8 @@ const PATIENCE: Duration = Duration::from_secs(30);
 const RECONNECT_PATIENCE: Duration = Duration::from_secs(90);
 /// One step of the simulated clock and of real time between frames.
 const FRAME: Duration = Duration::from_millis(16);
+/// One step of time while resting.
+const REST_STEP: Duration = Duration::from_millis(100);
 /// Frames drawn before a picture, so pictures and their layout have settled.
 const SETTLE_FRAMES: usize = 20;
 
@@ -164,12 +169,23 @@ impl Tour {
         self.snap("search")?;
         self.in_window(|window, cx| parts.list.update(cx, |list, cx| list.search_for("", window, cx)))?;
 
+        self.show_page(Page::Notifications)?;
+        self.idle(Duration::from_millis(1500));
+        self.snap("notifications")?;
+        self.show_page(Page::Chats)?;
+
         println!("tour: stop the server");
         self.wait(PATIENCE, "the offline notice", |p, cx| p.library.read(cx).is_offline())?;
         self.snap("offline")?;
         println!("tour: start the server");
-        self.wait(RECONNECT_PATIENCE, "the connection back", |p, cx| *p.library.read(cx).connection() == ConnectionState::Online)?;
+        self.wait(RECONNECT_PATIENCE, "the connection back", |p, cx| !p.library.read(cx).is_offline())?;
         self.snap("online-again")?;
+        if let Some(idle) = idle_after() {
+            println!("tour: idling for {}s", idle.as_secs());
+            self.rest(idle);
+            println!("tour: idle over");
+            self.snap("after-idle")?;
+        }
         Ok(())
     }
 
@@ -182,6 +198,17 @@ impl Tour {
             log::warn!("drawing the tour's window: {e:#}");
         }
         std::thread::sleep(FRAME);
+    }
+
+    /// Lets the app run its tasks for `time` without drawing, as a window nobody looks at.
+    fn rest(&mut self, time: Duration) {
+        let started = Instant::now();
+        while started.elapsed() < time {
+            self.cx.run_until_parked();
+            self.cx.advance_clock(REST_STEP);
+            self.cx.run_until_parked();
+            std::thread::sleep(REST_STEP);
+        }
     }
 
     fn idle(&mut self, time: Duration) {
@@ -205,6 +232,15 @@ impl Tour {
         }
         println!("tour: waited for {what}");
         Err(TourError::Timeout(patience, what))
+    }
+
+    fn show_page(&mut self, page: Page) -> Result<(), TourError> {
+        self.cx.update_window(self.window.into(), |root, window, cx| {
+            if let Ok(frame) = root.downcast::<Root>().map(|r| r.read(cx).view().clone()).and_then(|v| v.downcast::<Shell>()) {
+                frame.update(cx, |frame, cx| frame.show_page(page, window, cx));
+            }
+        })?;
+        Ok(())
     }
 
     fn in_window(&mut self, f: impl FnOnce(&mut Window, &mut App)) -> Result<(), TourError> {
@@ -273,6 +309,13 @@ impl Tour {
         let composer = self.cx.update(|cx| parts.page.read(cx).composer().clone());
         self.cx.update(|cx| composer.update(cx, |_, cx| cx.emit(event)));
     }
+}
+
+/// `AGENTHUB_TOUR_IDLE_SECONDS`: how long the tour leaves the app alone at its end, for e2e/run.mjs to watch its
+/// load and the server's requests.
+fn idle_after() -> Option<Duration> {
+    let seconds = std::env::var("AGENTHUB_TOUR_IDLE_SECONDS").ok()?.parse().ok()?;
+    Some(Duration::from_secs(seconds))
 }
 
 fn parts(cx: &mut App) -> Option<Parts> {

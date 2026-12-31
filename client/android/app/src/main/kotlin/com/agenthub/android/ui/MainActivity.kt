@@ -55,6 +55,7 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         // A start from the background may have been refused; with the app in front it is allowed.
         if (app.settings.keepConnected && app.connection.core.value != null) DeviceConnectionService.start(this)
+        app.connection.core.value?.refreshNotifications()
     }
 
     /** A tapped notification leads to its conversation or the House. */

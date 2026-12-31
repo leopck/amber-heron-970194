@@ -16,7 +16,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -30,22 +32,25 @@ import com.agenthub.android.app
 import com.agenthub.kit.CoreException
 import com.agenthub.kit.ServerAddress
 import com.agenthub.kit.ServerAddressException
+import com.agenthub.kit.SignInForm
 import kotlinx.coroutines.launch
+
+/** Android writes saved state to disk; [SignInForm.saved] leaves the password out. */
+private val signInFormSaver = listSaver<SignInForm, String>(save = { it.saved() }, restore = { SignInForm.restored(it) })
 
 @Composable
 fun SignInScreen(onSignedIn: () -> Unit) {
     val context = LocalContext.current
     val app = context.app
     val scope = rememberCoroutineScope()
-    var server by rememberSaveable { mutableStateOf(app.settings.server?.origin.orEmpty()) }
-    var username by rememberSaveable { mutableStateOf("") }
-    var password by rememberSaveable { mutableStateOf("") }
+    var form by rememberSaveable(stateSaver = signInFormSaver) { mutableStateOf(SignInForm(app.settings.server?.origin.orEmpty())) }
     var error by rememberSaveable { mutableStateOf<String?>(null) }
-    var busy by rememberSaveable { mutableStateOf(false) }
+    // Not saved: after Android restarted the app no sign-in is running any more.
+    var busy by remember { mutableStateOf(false) }
 
     fun signIn() {
         val address = try {
-            ServerAddress.parse(server)
+            ServerAddress.parse(form.server)
         } catch (e: ServerAddressException) {
             error = e.message
             return
@@ -58,7 +63,7 @@ fun SignInScreen(onSignedIn: () -> Unit) {
                     app.connection.stop()
                     app.settings.server = address
                 }
-                val user = app.connection.start(address).login(username.trim(), password)
+                val user = app.connection.start(address).login(form.username.trim(), form.password)
                 if (user.mustChangePassword) {
                     error = "This account still has a temporary password. Set a new one on the AgentHub website first."
                 } else {
@@ -81,7 +86,7 @@ fun SignInScreen(onSignedIn: () -> Unit) {
             Text("AgentHub", style = MaterialTheme.typography.headlineMedium)
             Text("Sign in to your own AgentHub server.", style = MaterialTheme.typography.bodyMedium)
             OutlinedTextField(
-                server, { server = it }, Modifier.fillMaxWidth().testTag("server"),
+                form.server, { form = form.copy(server = it) }, Modifier.fillMaxWidth().testTag("server"),
                 label = { Text("Server address") },
                 placeholder = { Text("agenthub.example.com") },
                 singleLine = true,
@@ -89,12 +94,12 @@ fun SignInScreen(onSignedIn: () -> Unit) {
                 supportingText = { Text("https:// is used; plain http:// only for an address in your own network.") },
             )
             OutlinedTextField(
-                username, { username = it }, Modifier.fillMaxWidth().testTag("username"),
+                form.username, { form = form.copy(username = it) }, Modifier.fillMaxWidth().testTag("username"),
                 label = { Text("Username") }, singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
             )
             OutlinedTextField(
-                password, { password = it }, Modifier.fillMaxWidth().testTag("password"),
+                form.password, { form = form.copy(password = it) }, Modifier.fillMaxWidth().testTag("password"),
                 label = { Text("Password") }, singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
@@ -102,7 +107,7 @@ fun SignInScreen(onSignedIn: () -> Unit) {
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             Button(
                 onClick = ::signIn,
-                enabled = !busy && server.isNotBlank() && username.isNotBlank() && password.isNotEmpty(),
+                enabled = !busy && form.server.isNotBlank() && form.username.isNotBlank() && form.password.isNotEmpty(),
                 modifier = Modifier.fillMaxWidth().testTag("sign-in"),
             ) { Text(if (busy) "Signing in…" else "Sign in") }
         }

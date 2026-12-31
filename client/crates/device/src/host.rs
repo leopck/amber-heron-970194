@@ -9,16 +9,14 @@ use agenthub_core::host::{
 use crate::calls::{Calls, Timing};
 use crate::error::{DeviceError, Result};
 use crate::feed::ScreenFeed;
+use crate::gate::InputGate;
 use crate::geometry::{Display, PxPoint};
-use crate::keys::{KeyCode, TextPiece, text_pieces};
+use crate::keys::{KeyCode, KeyCombo, TextPiece, text_pieces};
 use crate::overlay::Overlay;
 use crate::person::PersonMonitor;
 use crate::platform::{CaptureMethod, OsInput, Permission, Permissions, Platform};
 
 /// Why a viewer's input is not injected while the person is being asked.
-const QUESTION_OPEN: &str =
-    "the person is being asked something on this device; remote input waits until they answer";
-
 /// This computer as a device: its screen, input and elements for viewers and agents of its owner.
 pub struct DesktopHost {
     platform: Arc<dyn Platform>,
@@ -26,14 +24,20 @@ pub struct DesktopHost {
     person: Arc<PersonMonitor>,
     overlay: Arc<dyn Overlay>,
     calls: Calls,
+    gate: Arc<InputGate>,
     clicks: Mutex<ClickCounter>,
+    /// Keys a viewer holds down, for recognising AgentHub's own shortcuts.
+    viewer_keys: Mutex<Vec<KeyCode>>,
 }
 
 impl DesktopHost {
     #[cfg(target_os = "macos")]
     pub fn new(overlay: Arc<dyn Overlay>) -> Result<Self> {
-        let windows = Arc::clone(&overlay);
-        let platform = crate::mac::MacPlatform::new(Box::new(move || windows.excluded_windows()));
+        let (hidden, through) = (Arc::clone(&overlay), Arc::clone(&overlay));
+        let platform = crate::mac::MacPlatform::new(
+            Box::new(move || hidden.excluded_windows()),
+            Box::new(move || through.pass_through_windows()),
+        );
         Ok(Self::with_platform(
             Arc::new(platform),
             overlay,
@@ -63,11 +67,13 @@ impl DesktopHost {
             Arc::clone(&platform),
             Arc::clone(&overlay),
         ));
+        let gate = Arc::new(InputGate::new(Arc::clone(&overlay)));
         let calls = Calls::new(
             Arc::clone(&platform),
             Arc::clone(&feed),
             Arc::clone(&overlay),
             Arc::clone(&person),
+            Arc::clone(&gate),
             timing,
         );
         Self {
@@ -76,8 +82,16 @@ impl DesktopHost {
             person,
             overlay,
             calls,
+            gate,
             clicks: Mutex::default(),
+            viewer_keys: Mutex::default(),
         }
+    }
+
+    /// AgentHub's own shortcuts (such as the one that opens the assistant), which are never injected for an agent or a
+    /// viewer. Call at start and whenever the person changes one.
+    pub fn set_reserved_shortcuts(&self, shortcuts: &[KeyCombo]) {
+        self.gate.set_reserved(shortcuts);
     }
 
     /// What AgentHub may do on this computer now. Never prompts.
@@ -181,15 +195,27 @@ impl DeviceHost for DesktopHost {
 
     fn input(&self, events: &[InputEvent]) -> agenthub_core::Result<()> {
         self.require(Permission::Control)?;
-        if self.calls.is_asking() {
-            return Err(DeviceError::Blocked(QUESTION_OPEN.into()).into());
-        }
         let display = self.platform.display()?;
         let mut inputs = Vec::with_capacity(events.len());
         for event in events {
             self.os_input(&display, event, &mut inputs)?;
         }
-        Ok(self.platform.inject(&inputs)?)
+        // One event at a time, each through the gate: a question may open in the middle of a batch.
+        let mut held = self
+            .viewer_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for input in &inputs {
+            self.gate.admit(input, &held)?;
+            self.platform.inject(std::slice::from_ref(input))?;
+            if let OsInput::Key { key, down } = *input {
+                held.retain(|&k| k != key);
+                if down {
+                    held.push(key);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn call(&self, call: Call, cancel: CancelToken) -> agenthub_core::Result<CallAnswer> {

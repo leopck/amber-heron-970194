@@ -169,6 +169,12 @@ impl Shell {
         cx.notify();
     }
 
+    /// Shows `page`, as a click on its sidebar entry does; for the end-to-end tour.
+    #[cfg(all(debug_assertions, feature = "window-pictures"))]
+    pub fn show_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.show(page, window, cx);
+    }
+
     /// The chat parts of a signed-in window, for the end-to-end tour.
     #[cfg(all(debug_assertions, feature = "window-pictures"))]
     pub fn chat_parts(&self) -> Option<(Entity<Library>, Entity<ConversationList>, Entity<ConversationPage>)> {
@@ -217,7 +223,7 @@ impl Shell {
             .text_size(px(13.5))
             .cursor_pointer()
             .text_color(if active { t.text } else { t.text_2 })
-            .when(active, |d| d.bg(t.panel_3))
+            .when(active, |d| d.bg(t.accent_soft))
             .hover(|s| s.bg(t.panel_2))
             .on_click(cx.listener(move |this, _, window, cx| this.show(page, window, cx)))
             .child(label)

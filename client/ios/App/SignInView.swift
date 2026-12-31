@@ -107,6 +107,7 @@ struct SettingsView: View {
         case .replaced: String(localized: "Screen sharing has the connection")
         case .refused(let reason): String(localized: "Refused: \(reason)")
         case .disabled: String(localized: "Paused")
+        case .unavailable: String(localized: "Chat only: this server has no device connection")
         }
     }
 }

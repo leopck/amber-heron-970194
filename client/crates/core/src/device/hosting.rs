@@ -326,11 +326,11 @@ impl Hosting {
         self.tell_sessions();
     }
 
-    /// Ends a session from this device.
+    /// Ends a session from this device: here at once, on the server when connected (a lost connection ends it
+    /// there anyway).
     pub(crate) fn end_session(&self, id: u32) -> Result<()> {
-        self.inner.outbox.send_json(&json!({"t": "session.close", "session": id}))?;
         self.on_closed(id);
-        Ok(())
+        self.inner.outbox.send_json(&json!({"t": "session.close", "session": id}))
     }
 
     /// The connection is gone or the host changed: every session and call ends.
@@ -495,6 +495,7 @@ mod tests {
     #[derive(Default)]
     struct CapturingHost {
         sink: Mutex<Option<FrameSink>>,
+        inputs: Mutex<Vec<InputEvent>>,
     }
 
     impl DeviceHost for CapturingHost {
@@ -506,7 +507,8 @@ mod tests {
             Ok(())
         }
         fn stop_capture(&self) {}
-        fn input(&self, _: &[InputEvent]) -> Result<()> {
+        fn input(&self, events: &[InputEvent]) -> Result<()> {
+            lock(&self.inputs).extend_from_slice(events);
             Ok(())
         }
         fn call(&self, _: Call, _: CancelToken) -> Result<CallAnswer> {
@@ -544,16 +546,16 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn frames_left_out_keep_their_rectangles_for_the_next_picture() {
+    /// A hosting with one session (id 7) on a host that captures nothing by itself.
+    fn hosting_with_session(control: bool) -> (Hosting, Arc<CapturingHost>, FrameSink, mpsc::UnboundedReceiver<Message>) {
         let outbox = Outbox::default();
-        let (sender, mut messages) = mpsc::unbounded_channel();
+        let (sender, messages) = mpsc::unbounded_channel();
         outbox.connect(sender);
         let device = DeviceInfo {
             id: "test-device".into(),
             name: "Test".into(),
             platform: Platform::Mac,
-            caps: vec![Capability::Screen],
+            caps: vec![Capability::Screen, Capability::Input],
             allow_control: true,
             allow_agents: false,
             push: PushRegistration::Keep,
@@ -562,10 +564,35 @@ mod tests {
         let stop = Arc::new(PendingStop::load(Arc::new(crate::net::credentials::Credentials::load(secrets).unwrap())));
         let hosting = Hosting::new(outbox, Arc::new(|_| {}), Handle::current(), Arc::new(Mutex::new(device)), stop);
         let host = Arc::new(CapturingHost::default());
-        let _ = &host.inputs;
         hosting.set_host(Some(host.clone()));
-        hosting.accept(7, "Viewer".into(), false).unwrap();
+        hosting.accept(7, "Viewer".into(), control).unwrap();
         let sink = lock(&host.sink).clone().expect("capture started");
+        (hosting, host, sink, messages)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_control_session_takes_no_input_before_its_first_picture() {
+        let (hosting, host, sink, mut messages) = hosting_with_session(true);
+        let click = InputEvent::Down { x: 5, y: 5, button: crate::host::MouseButton::Left };
+        hosting.on_input(7, vec![click.clone()]);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(lock(&host.inputs).is_empty(), "input before capture runs is dropped");
+
+        push(&sink, &screen(&[]), &[Rect::new(0, 0, W, H)]);
+        next_picture(&mut messages).await;
+        hosting.on_input(7, vec![click.clone()]);
+        for _ in 0..100 {
+            if !lock(&host.inputs).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(*lock(&host.inputs), vec![click]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn frames_left_out_keep_their_rectangles_for_the_next_picture() {
+        let (hosting, _host, sink, mut messages) = hosting_with_session(false);
         let mut viewer = ScreenImage::new(W, H).unwrap();
 
         push(&sink, &screen(&[]), &[Rect::new(0, 0, W, H)]);

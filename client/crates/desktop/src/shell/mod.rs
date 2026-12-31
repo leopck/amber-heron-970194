@@ -11,6 +11,7 @@ pub mod inbox;
 pub mod login;
 pub mod notifications;
 pub mod notify;
+pub mod power;
 #[cfg(feature = "window-pictures")]
 pub mod pictures;
 pub mod preferences;
@@ -131,6 +132,7 @@ fn on_desktop(cx: &App) -> bool {
 /// The tray icon, system notifications and the Dock's following of the windows.
 fn join_desktop(cx: &mut App) {
     idle::install(cx);
+    power::install(cx);
     if let Err(e) = tray::install(on_tray_action, cx) {
         log::error!("the menu-bar icon is not available: {e}");
     }
@@ -241,6 +243,7 @@ fn signed_in(cx: &mut App) {
     let settings = device_settings(&data.preferences.device);
     let Some(client) = Session::client(cx) else { return };
     crate::devices::init(client, settings, Rc::new(save_device_settings), cx);
+    power::signed_in(cx);
 }
 
 /// Called before the session lets go of its client.

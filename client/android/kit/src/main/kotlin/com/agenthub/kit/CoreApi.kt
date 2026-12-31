@@ -80,6 +80,10 @@ interface CoreApi {
     suspend fun createProject(name: String): Project
     suspend fun image(url: String, maxPx: Int): DecodedImage
     suspend fun notifications(all: Boolean): List<Notification>
+    /** Reads notifications from the server now (the app came to the front). */
+    fun refreshNotifications()
+    /** Battery saver: without the device link the core reads notifications every 5 minutes instead of every minute. */
+    fun setPowerSaving(saving: Boolean)
     suspend fun markRead(notificationId: String)
     suspend fun search(query: String): List<SearchHit>
     suspend fun devices(): List<Device>

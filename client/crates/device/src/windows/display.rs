@@ -1,9 +1,15 @@
 //! The shared display (the primary monitor) and the virtual desktop around it, in physical pixels.
 
 use windows::Win32::Foundation::{POINT, RECT};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
-use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+};
 
 use super::geometry::PixelRect;
 
@@ -16,7 +22,8 @@ pub struct PhysicalPixels {
 impl PhysicalPixels {
     pub fn enter() -> Self {
         // SAFETY: changes only this thread's awareness; the previous value is restored on drop.
-        let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         Self { previous }
     }
 }
@@ -43,7 +50,12 @@ pub struct Monitor {
 }
 
 pub fn pixel_rect(rect: RECT) -> PixelRect {
-    PixelRect { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom }
+    PixelRect {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    }
 }
 
 /// The primary monitor: the one with the taskbar's clock and the origin of the virtual desktop.
@@ -51,9 +63,15 @@ pub fn primary_monitor() -> Result<Monitor, DisplayError> {
     // SAFETY: plain queries; `info` is a properly sized out-parameter. The caller holds a `PhysicalPixels` scope.
     unsafe {
         let handle = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
         GetMonitorInfoW(handle, &mut info).ok()?;
-        Ok(Monitor { handle, bounds: pixel_rect(info.rcMonitor) })
+        Ok(Monitor {
+            handle,
+            bounds: pixel_rect(info.rcMonitor),
+        })
     }
 }
 
@@ -63,6 +81,11 @@ pub fn virtual_desktop() -> PixelRect {
     unsafe {
         let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        PixelRect { left, top, right: left + GetSystemMetrics(SM_CXVIRTUALSCREEN), bottom: top + GetSystemMetrics(SM_CYVIRTUALSCREEN) }
+        PixelRect {
+            left,
+            top,
+            right: left + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            bottom: top + GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        }
     }
 }

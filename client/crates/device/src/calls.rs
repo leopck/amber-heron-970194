@@ -1,5 +1,4 @@
 //! The agent calls: `look`, `act`, `show` and `approve`.
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -12,6 +11,7 @@ use agenthub_core::screen::{DEFAULT_QUALITY, encode_picture};
 use crate::elements::{ElementTable, MAX_ELEMENTS};
 use crate::error::{DeviceError, Result};
 use crate::feed::{ScreenFeed, SettleRule, Settled};
+use crate::gate::InputGate;
 use crate::geometry::{Display, OsPoint, PxRect};
 use crate::interrupt::Interrupt;
 use crate::keys::KeyCode;
@@ -51,17 +51,8 @@ pub(crate) struct Calls {
     /// The elements of the last answer, which ids in the next call refer to.
     elements: Mutex<ElementTable>,
     one_at_a_time: Mutex<()>,
-    asking: AtomicBool,
+    gate: Arc<InputGate>,
     timing: Timing,
-}
-
-/// Clears the "asking" flag however the question ends.
-struct Asking<'a>(&'a AtomicBool);
-
-impl Drop for Asking<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
 }
 
 impl Calls {
@@ -70,6 +61,7 @@ impl Calls {
         feed: Arc<ScreenFeed>,
         overlay: Arc<dyn Overlay>,
         person: Arc<PersonMonitor>,
+        gate: Arc<InputGate>,
         timing: Timing,
     ) -> Self {
         Self {
@@ -79,7 +71,7 @@ impl Calls {
             person,
             elements: Mutex::default(),
             one_at_a_time: Mutex::new(()),
-            asking: AtomicBool::new(false),
+            gate,
             timing,
         }
     }
@@ -184,17 +176,11 @@ impl Calls {
         self.ask(question, interrupt).is_ok()
     }
 
-    /// Whether the person is being asked something now; all injected input waits meanwhile, so nothing but the
-    /// person can answer.
-    pub fn is_asking(&self) -> bool {
-        self.asking.load(Ordering::SeqCst)
-    }
-
     /// Waits for the person to allow `question`.
     fn ask(&self, question: Question, interrupt: &Interrupt) -> Result<()> {
         let (reply, answer) = ConfirmReply::new();
-        self.asking.store(true, Ordering::SeqCst);
-        let _asking = Asking(&self.asking);
+        // Nothing injected may answer: all input waits until the question is gone.
+        let _asking = self.gate.asking();
         self.overlay.ask(question, reply);
         loop {
             if let Err(reason) = interrupt.check() {
@@ -222,19 +208,26 @@ impl Calls {
         interrupt: &Arc<Interrupt>,
     ) -> Result<()> {
         let mut held = Held::default();
+        // Whether a step that changes something already ran, for the wording of a question.
+        let mut ran = false;
         let result = steps.iter().try_for_each(|step| {
             interrupt.check()?;
             match step {
                 Step::Check(checkpoint) => {
-                    self.check(checkpoint, confirm, allowed, guard, interrupt)
+                    self.check(checkpoint, confirm, ran, allowed, guard, interrupt)
                 }
                 Step::Inject(input) => {
+                    self.gate.admit(input, &held.keys)?;
                     self.platform.inject(std::slice::from_ref(input))?;
                     held.note(input);
+                    ran |= !matches!(input, OsInput::Move(_));
                     Ok(())
                 }
                 Step::Pause(duration) => Ok(interrupt.sleep(*duration)?),
-                Step::Open(target) => self.platform.open(target),
+                Step::Open(target) => {
+                    ran = true;
+                    self.platform.open(target)
+                }
             }
         });
         if result.is_err() && !held.is_empty() {
@@ -251,19 +244,20 @@ impl Calls {
         &'a self,
         checkpoint: &Checkpoint,
         confirm: Option<&str>,
+        steps_ran: bool,
         allowed: &mut Vec<String>,
         guard: &mut Option<Guard<'a>>,
         interrupt: &Arc<Interrupt>,
     ) -> Result<()> {
         let new: Vec<String> = self
-            .risks_now(checkpoint, agent_confirmed(confirm))
+            .risks_now(checkpoint)
             .into_iter()
             .filter(|risk| !allowed.contains(risk))
             .collect();
         if new.is_empty() {
             return Ok(());
         }
-        let Some(question) = act_question(new.clone(), confirm) else {
+        let Some(question) = act_question(new.clone(), confirm, steps_ran) else {
             return Ok(());
         };
         // The person answers with the mouse and keyboard, which must not count as taking over.
@@ -279,21 +273,25 @@ impl Calls {
 
     /// What the checkpoint's press or key would do now. When the device cannot look, that is itself the risk: the
     /// step must not run unasked.
-    fn risks_now(&self, checkpoint: &Checkpoint, agent_confirmed: bool) -> Vec<String> {
+    fn risks_now(&self, checkpoint: &Checkpoint) -> Vec<String> {
         let cannot_see = |error: DeviceError| vec![prompts::cannot_see(&error.to_string())];
         let focus = match self.platform.focus() {
             Ok(focus) => focus,
             Err(error) => return cannot_see(error),
         };
         match checkpoint {
-            Checkpoint::Press { at } => match self.platform.element_at(*at) {
-                Ok(element) => element
-                    .and_then(|e| press_risk(e.role, &e.label, &focus, agent_confirmed))
-                    .into_iter()
-                    .collect(),
+            Checkpoint::Press { at, signals } => match self.platform.element_at(*at) {
+                Ok(element) => {
+                    let target = element.as_ref().map(|e| (e.role, e.label.as_str()));
+                    press_risk(target, &focus, *signals).into_iter().collect()
+                }
                 Err(error) => cannot_see(error),
             },
-            Checkpoint::Key { key, typed } => key_risks(*key, typed, &focus, agent_confirmed),
+            Checkpoint::Key {
+                key,
+                typed,
+                signals,
+            } => key_risks(*key, typed, &focus, *signals),
         }
     }
 

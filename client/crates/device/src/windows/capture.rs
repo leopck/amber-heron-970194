@@ -13,11 +13,13 @@ use std::time::Duration;
 
 use windows::Win32::Foundation::E_ACCESSDENIED;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Device,
-    ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_SESSION_DISCONNECTED};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_SESSION_DISCONNECTED,
+};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
 use super::display;
@@ -42,9 +44,13 @@ pub enum CaptureError {
     Display(#[from] display::DisplayError),
     #[error("no graphics adapter shows the primary display")]
     NoOutput,
-    #[error("the primary display is rotated; only displays in their normal orientation can be shared")]
+    #[error(
+        "the primary display is rotated; only displays in their normal orientation can be shared"
+    )]
     Rotated,
-    #[error("Windows shows a secure screen (sign-in or an administrator prompt) that cannot be captured")]
+    #[error(
+        "Windows shows a secure screen (sign-in or an administrator prompt) that cannot be captured"
+    )]
     SecureDesktop,
     #[error("too many apps capture the screen at once; close one and try again")]
     Busy,
@@ -53,9 +59,17 @@ pub enum CaptureError {
     #[error("this Windows does not offer Windows.Graphics.Capture")]
     GraphicsCaptureMissing,
     #[error("{step} failed: {source}")]
-    Failed { step: &'static str, source: windows::core::Error },
-    #[error("the screen cannot be captured here: desktop duplication: {duplication}; Windows.Graphics.Capture: {graphics_capture}")]
-    Unavailable { duplication: Box<CaptureError>, graphics_capture: Box<CaptureError> },
+    Failed {
+        step: &'static str,
+        source: windows::core::Error,
+    },
+    #[error(
+        "the screen cannot be captured here: desktop duplication: {duplication}; Windows.Graphics.Capture: {graphics_capture}"
+    )]
+    Unavailable {
+        duplication: Box<CaptureError>,
+        graphics_capture: Box<CaptureError>,
+    },
     #[error("the capture thread could not start: {0}")]
     Thread(#[from] std::io::Error),
     #[error("the graphics driver did not open a screen capture within {0:?}")]
@@ -65,24 +79,35 @@ pub enum CaptureError {
 impl CaptureError {
     /// Whether the same capture can resume by opening it again a little later.
     fn is_temporary(&self) -> bool {
-        matches!(self, CaptureError::Lost | CaptureError::SecureDesktop | CaptureError::Busy)
+        matches!(
+            self,
+            CaptureError::Lost | CaptureError::SecureDesktop | CaptureError::Busy
+        )
     }
 }
 
 /// Turns a failed call into the interruption it documents, or into a failure of `step`.
 pub(super) fn failed(step: &'static str) -> impl Fn(windows::core::Error) -> CaptureError {
     move |error| match error.code() {
-        code if code == DXGI_ERROR_ACCESS_LOST || code == DXGI_ERROR_SESSION_DISCONNECTED => CaptureError::Lost,
+        code if code == DXGI_ERROR_ACCESS_LOST || code == DXGI_ERROR_SESSION_DISCONNECTED => {
+            CaptureError::Lost
+        }
         code if code == E_ACCESSDENIED => CaptureError::SecureDesktop,
         code if code == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE => CaptureError::Busy,
-        _ => CaptureError::Failed { step, source: error },
+        _ => CaptureError::Failed {
+            step,
+            source: error,
+        },
     }
 }
 
 /// Where frames come from: desktop duplication or Windows.Graphics.Capture.
 pub(super) trait FrameSource {
     /// Waits briefly for a new frame and hands it to `on_frame` when its picture changed.
-    fn next_frame(&mut self, on_frame: &mut dyn FnMut(&SourceFrame<'_>)) -> Result<(), CaptureError>;
+    fn next_frame(
+        &mut self,
+        on_frame: &mut dyn FnMut(&SourceFrame<'_>),
+    ) -> Result<(), CaptureError>;
 
     fn method(&self) -> CaptureMethod;
 }
@@ -91,12 +116,17 @@ pub(super) trait FrameSource {
 fn open_source() -> Result<Box<dyn FrameSource>, CaptureError> {
     let duplication = match Duplication::open_primary() {
         Ok(duplication) => return Ok(Box::new(duplication)),
-        Err(error) if error.is_temporary() || matches!(error, CaptureError::Rotated) => return Err(error),
+        Err(error) if error.is_temporary() || matches!(error, CaptureError::Rotated) => {
+            return Err(error);
+        }
         Err(error) => error,
     };
     match GraphicsCapture::open_primary() {
         Ok(capture) => Ok(Box::new(capture)),
-        Err(error) => Err(CaptureError::Unavailable { duplication: Box::new(duplication), graphics_capture: Box::new(error) }),
+        Err(error) => Err(CaptureError::Unavailable {
+            duplication: Box::new(duplication),
+            graphics_capture: Box::new(error),
+        }),
     }
 }
 
@@ -114,15 +144,19 @@ impl Capture {
     /// Opens capture of the primary monitor and calls `on_frame` with every frame that changed (the whole frame after
     /// each (re)opening), borrowed for the duration of the call. Fails at once when capture cannot be opened; later
     /// interruptions are bridged by opening it again.
-    pub fn start(on_frame: impl FnMut(&SourceFrame<'_>) + Send + 'static) -> Result<Self, CaptureError> {
+    pub fn start(
+        on_frame: impl FnMut(&SourceFrame<'_>) + Send + 'static,
+    ) -> Result<Self, CaptureError> {
         let stop = Arc::new(AtomicBool::new(false));
         let (opened_tx, opened_rx) = mpsc::sync_channel(1);
         let (ended_tx, ended) = mpsc::channel::<()>();
         let thread_stop = Arc::clone(&stop);
-        let thread = std::thread::Builder::new().name("agenthub-capture".into()).spawn(move || {
-            let _ended = ended_tx;
-            capture_thread(&thread_stop, opened_tx, on_frame);
-        })?;
+        let thread = std::thread::Builder::new()
+            .name("agenthub-capture".into())
+            .spawn(move || {
+                let _ended = ended_tx;
+                capture_thread(&thread_stop, opened_tx, on_frame);
+            })?;
         let method = match opened_rx.recv_timeout(OPEN_DEADLINE) {
             Ok(Ok(method)) => method,
             Ok(Err(error)) => return Err(error),
@@ -133,7 +167,12 @@ impl Capture {
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err(CaptureError::Lost),
         };
-        Ok(Self { stop, method, thread: Some(thread), ended })
+        Ok(Self {
+            stop,
+            method,
+            thread: Some(thread),
+            ended,
+        })
     }
 
     /// How the screen is captured now.
@@ -145,7 +184,10 @@ impl Capture {
 impl Drop for Capture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        let ended = matches!(self.ended.recv_timeout(STOP_DEADLINE), Err(mpsc::RecvTimeoutError::Disconnected));
+        let ended = matches!(
+            self.ended.recv_timeout(STOP_DEADLINE),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
         if let Some(thread) = self.thread.take().filter(|_| ended) {
             // A panic on the capture thread has already been reported by the panic hook; nothing is left to clean up.
             let _ = thread.join();
@@ -161,7 +203,10 @@ fn capture_thread(
     // Windows.Graphics.Capture is a WinRT API and needs this thread in an apartment. This thread is the capture's own,
     // so it stays initialised until the thread ends.
     // SAFETY: initialises COM for this thread only.
-    let first = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().map_err(failed("CoInitializeEx")).and_then(|()| open_source());
+    let first = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+        .ok()
+        .map_err(failed("CoInitializeEx"))
+        .and_then(|()| open_source());
     let mut source = match first {
         Ok(source) => source,
         Err(error) => {
@@ -210,14 +255,22 @@ pub(super) struct Staging {
 }
 
 impl Staging {
-    pub fn new(device: &ID3D11Device, context: ID3D11DeviceContext, width: u32, height: u32) -> Result<Self, CaptureError> {
+    pub fn new(
+        device: &ID3D11Device,
+        context: ID3D11DeviceContext,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, CaptureError> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Usage: D3D11_USAGE_STAGING,
             BindFlags: 0,
             CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
@@ -225,21 +278,50 @@ impl Staging {
         };
         let mut texture = None;
         // SAFETY: `desc` describes a valid staging texture; the out-parameter is a local.
-        unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }.map_err(failed("CreateTexture2D"))?;
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }
+            .map_err(failed("CreateTexture2D"))?;
         let texture = texture.ok_or(CaptureError::Lost)?;
-        Ok(Self { context, texture, width, height })
+        Ok(Self {
+            context,
+            texture,
+            width,
+            height,
+        })
     }
 
     pub fn bounds(&self) -> PixelRect {
-        PixelRect { left: 0, top: 0, right: self.width as i32, bottom: self.height as i32 }
+        PixelRect {
+            left: 0,
+            top: 0,
+            right: self.width as i32,
+            bottom: self.height as i32,
+        }
     }
 
     /// Copies `rects` of `source`, a texture of the same size and format, into the staging texture.
     pub fn copy_rects(&self, source: &ID3D11Texture2D, rects: &[PixelRect]) {
         for rect in rects {
-            let area = D3D11_BOX { left: rect.left as u32, top: rect.top as u32, front: 0, right: rect.right as u32, bottom: rect.bottom as u32, back: 1 };
+            let area = D3D11_BOX {
+                left: rect.left as u32,
+                top: rect.top as u32,
+                front: 0,
+                right: rect.right as u32,
+                bottom: rect.bottom as u32,
+                back: 1,
+            };
             // SAFETY: both textures have the frame's size and format, and `area` lies inside them (clipped to bounds).
-            unsafe { self.context.CopySubresourceRegion(&self.texture, 0, area.left, area.top, 0, source, 0, Some(&area)) };
+            unsafe {
+                self.context.CopySubresourceRegion(
+                    &self.texture,
+                    0,
+                    area.left,
+                    area.top,
+                    0,
+                    source,
+                    0,
+                    Some(&area),
+                )
+            };
         }
     }
 
@@ -247,8 +329,15 @@ impl Staging {
     pub fn map(&self) -> Result<MappedStaging<'_>, CaptureError> {
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: the texture was created with CPU read access; `mapped` is a valid out-parameter.
-        unsafe { self.context.Map(&self.texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.map_err(failed("Map"))?;
-        Ok(MappedStaging { staging: self, mapped })
+        unsafe {
+            self.context
+                .Map(&self.texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        }
+        .map_err(failed("Map"))?;
+        Ok(MappedStaging {
+            staging: self,
+            mapped,
+        })
     }
 }
 
@@ -263,8 +352,16 @@ impl MappedStaging<'_> {
         let stride = self.mapped.RowPitch as usize;
         let height = self.staging.height;
         // SAFETY: the texture stays mapped while `self` lives; a mapped 2-D texture spans RowPitch × height bytes.
-        let bgra = unsafe { std::slice::from_raw_parts(self.mapped.pData.cast::<u8>(), stride * height as usize) };
-        on_frame(&SourceFrame { width: self.staging.width, height, stride, bgra, changed });
+        let bgra = unsafe {
+            std::slice::from_raw_parts(self.mapped.pData.cast::<u8>(), stride * height as usize)
+        };
+        on_frame(&SourceFrame {
+            width: self.staging.width,
+            height,
+            stride,
+            bgra,
+            changed,
+        });
     }
 }
 

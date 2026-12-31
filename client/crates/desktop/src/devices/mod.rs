@@ -10,6 +10,8 @@ pub mod bench;
 mod e2e;
 pub mod hosting;
 pub mod list;
+#[cfg(debug_assertions)]
+pub mod live_test;
 mod native;
 pub mod page;
 pub mod pictures;
@@ -19,7 +21,7 @@ pub mod state;
 pub mod widgets;
 
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use agenthub_core::{Client, Event};
 use agenthub_device::DesktopHost;
@@ -77,6 +79,7 @@ pub fn init(client: Client, settings: DeviceSettings, persist: Persist, cx: &mut
     };
     let state = cx.new(|cx| DevicesState::new(client, settings, persist, host, overlay, cx));
     state.update(cx, |state, cx| state.watch_permissions(cx));
+    reserve_assistant_shortcut(cx);
     hosting::forward_requests(requests, state.downgrade(), cx);
     cx.set_global(Devices { state });
     DevicesHooks {
@@ -121,6 +124,14 @@ pub fn shortcut_setting(window: &mut gpui::Window, cx: &mut App) -> gpui::AnyVie
     shortcut::setting(window, cx)
 }
 
+/// Tells this computer's host the assistant's current shortcut; call again after it changed.
+pub fn reserve_assistant_shortcut(cx: &mut App) {
+    let shortcut = crate::app::shortcut::current(cx).map(|hotkey| hotkey.into_string());
+    if let (Some(state), Some(shortcut)) = (current(cx), shortcut) {
+        state.read(cx).reserve_assistant_shortcut(&shortcut);
+    }
+}
+
 fn current(cx: &App) -> Option<Entity<DevicesState>> {
     cx.try_global::<Devices>().map(|d| d.state.clone())
 }
@@ -139,7 +150,7 @@ fn end_current(cx: &mut App) {
 fn overlay_windows(cx: &mut App) -> (Entity<OverlayState>, WindowNumbers) {
     if !cx.has_global::<OverlayWindows>() {
         let state = cx.new(|_| OverlayState::default());
-        let numbers: WindowNumbers = Arc::new(Mutex::new(Vec::new()));
+        let numbers: WindowNumbers = Arc::default();
         hosting::windows::open(&state, &numbers, Arc::new(stop_everything), cx);
         cx.set_global(OverlayWindows { state, numbers });
     }

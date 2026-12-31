@@ -54,6 +54,15 @@ pub fn switch(
     on_toggle: impl Fn(bool, &mut Window, &mut App) + 'static,
     cx: &App,
 ) -> Stateful<Div> {
+    switch_look(id, label, on, cx).cursor_pointer().on_click(move |_, window, cx| on_toggle(!on, window, cx))
+}
+
+/// A switch that shows its setting but takes no clicks, dimmed like a disabled button.
+pub fn inactive_switch(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool, cx: &App) -> Stateful<Div> {
+    switch_look(id, label, on, cx).opacity(0.45)
+}
+
+fn switch_look(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool, cx: &App) -> Stateful<Div> {
     let t = theme(cx);
     let track = if on { t.accent } else { t.border_2 };
     div()
@@ -61,8 +70,6 @@ pub fn switch(
         .flex()
         .items_center()
         .gap(px(10.))
-        .cursor_pointer()
-        .on_click(move |_, window, cx| on_toggle(!on, window, cx))
         .child(
             div()
                 .flex_none()

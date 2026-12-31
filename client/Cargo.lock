@@ -167,11 +167,13 @@ dependencies = [
  "objc2-core-video",
  "objc2-foundation 0.3.2",
  "objc2-screen-capture-kit",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "thiserror 2.0.28",
  "url",
  "windows 0.62.2",
+ "wry",
 ]
 
 [[package]]
@@ -180,6 +182,7 @@ version = "0.1.0"
 dependencies = [
  "agenthub-core",
  "sha2 0.10.9",
+ "tokio",
  "url",
 ]
 

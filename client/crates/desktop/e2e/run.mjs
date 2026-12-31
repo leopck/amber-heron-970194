@@ -8,7 +8,7 @@
 // through `--sign-in`, lists, opens, sends, streams, stops, attaches, answers a question, searches, and goes offline
 // and back when this script stops and restarts the server at the tour's request. The tour saves pictures of its own
 // window and fails on anything it does not see.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -61,14 +61,17 @@ async function startServer() {
   };
   for (const k of Object.keys(env)) if (/_(API_KEY|OAUTH_TOKEN)$/.test(k)) delete env[k];
   server = spawn(process.execPath, [path.join(here, 'server.mjs')], { cwd: path.join(repo, 'server'), env, stdio: ['ignore', 'pipe', 'pipe'] });
-  server.stdout.on('data', (d) => { serverLog += d; });
+  server.stdout.on('data', (d) => {
+    serverLog += d;
+    for (const line of String(d).split('\n')) if (line.startsWith('[e2e]')) console.log(line);
+  });
   server.stderr.on('data', (d) => { serverLog += d; });
   for (let i = 0; i < 200; i++) {
     if (server.exitCode != null) break;
     try { if ((await fetch(url + '/api/health')).ok) return; } catch {}
     await new Promise((r) => setTimeout(r, 50));
   }
-  throw new Error(`the server did not start:\n${serverLog.slice(-3000)}`);
+  throw new Error(`the server did not start (exit ${server.exitCode}, signal ${server.signalCode}):\n${serverLog.slice(-3000)}`);
 }
 
 async function stopServer() {
@@ -112,6 +115,12 @@ async function seed() {
   await call('POST', `/api/projects/${project.id}/conversations`, { title: 'Pricing questions' });
 }
 
+// The process's CPU use as `ps` reports it (percent of one core, averaged over its recent life).
+function cpuPercent(pid) {
+  const out = spawnSync('ps', ['-o', '%cpu=', '-p', String(pid)], { encoding: 'utf8' }).stdout.trim();
+  return Number(out) || 0;
+}
+
 // Runs the app's tour; stops and restarts the server when the tour asks for it.
 function tour(theme) {
   return new Promise((resolve, reject) => {
@@ -119,11 +128,23 @@ function tour(theme) {
       env: { ...process.env, AGENTHUB_PASSWORD: ADMIN.password, RUST_LOG: process.env.RUST_LOG || 'warn' },
       stdio: ['ignore', 'pipe', 'inherit'],
     });
+    let sampler = null;
+    const samples = [];
     readline.createInterface({ input: app.stdout }).on('line', async (line) => {
       console.log(`[app ${theme}] ${line}`);
       try {
         if (line === 'tour: stop the server') { await stopServer(); console.log('[e2e] server stopped'); }
         if (line === 'tour: start the server') { await startServer(); console.log('[e2e] server started'); }
+        if (line.startsWith('tour: idling')) {
+          server.kill('SIGUSR1');
+          sampler = setInterval(() => samples.push(cpuPercent(app.pid)), 5000);
+        }
+        if (line === 'tour: idle over') {
+          clearInterval(sampler);
+          server.kill('SIGUSR1');
+          const average = samples.reduce((a, b) => a + b, 0) / Math.max(samples.length, 1);
+          console.log(`[e2e] app CPU while idle: average ${average.toFixed(1)}%, samples ${samples.map((s) => s.toFixed(1)).join(' ')}`);
+        }
       } catch (e) { reject(e); }
     });
     app.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`the ${theme} tour failed with exit code ${code}`))));
@@ -132,7 +153,7 @@ function tour(theme) {
 
 fs.mkdirSync(picturesDir, { recursive: true });
 try {
-  for (const theme of ['light', 'dark']) {
+  for (const theme of (process.env.E2E_THEMES || 'light,dark').split(',')) {
     await stopServer();
     dataDir = path.join(tmp, `data-${theme}`);
     fs.mkdirSync(dataDir);

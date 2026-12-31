@@ -1,7 +1,7 @@
 //! [`FakeHost`]: the shown device of the end-to-end tests.
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use agenthub_core::screen::{Frame, Rect, encode_picture};
 use agenthub_core::{
@@ -55,7 +55,7 @@ impl FakeHost {
     }
 
     fn ask_person(&self, agent: String, task: String, cancel: &CancelToken) -> agenthub_core::Result<CallAnswer> {
-        self.questions.lock().unwrap().ask(&Question::UseDevice { agent, task }, Box::new(self.answers.clone()), Instant::now());
+        self.questions.lock().unwrap().ask(&Question::UseDevice { agent, task }, Box::new(self.answers.clone()));
         while !cancel.wait_timeout(Duration::from_millis(20)) {}
         self.questions.lock().unwrap().refuse_open();
         Err(Error::Cancelled)

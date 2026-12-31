@@ -20,7 +20,7 @@ use crate::feed::{ScreenFeed, SettleRule};
 use crate::geometry::{Display, OsPoint, OsRect, PxSize};
 use crate::host::DesktopHost;
 use crate::interrupt::Interrupt;
-use crate::keys::KeyCode;
+use crate::keys::{KeyCode, KeyCombo};
 use crate::overlay::{ConfirmReply, Overlay, Question};
 use crate::plan::Pauses;
 use crate::platform::{
@@ -341,6 +341,8 @@ struct FakeOverlay {
     open_reply: Mutex<Option<ConfirmReply>>,
     withdrawn: AtomicUsize,
     stopped: Mutex<Vec<StopReason>>,
+    /// Whether one of the app's own windows has the keyboard.
+    keyboard: std::sync::atomic::AtomicBool,
     shown: Mutex<Vec<(String, Vec<OsRect>)>>,
 }
 
@@ -352,6 +354,7 @@ impl FakeOverlay {
             open_reply: Mutex::default(),
             withdrawn: AtomicUsize::new(0),
             stopped: Mutex::default(),
+            keyboard: std::sync::atomic::AtomicBool::new(false),
             shown: Mutex::default(),
         })
     }
@@ -406,6 +409,14 @@ impl Overlay for FakeOverlay {
 
     fn excluded_windows(&self) -> Vec<u32> {
         Vec::new()
+    }
+
+    fn pass_through_windows(&self) -> Vec<u32> {
+        Vec::new()
+    }
+
+    fn has_keyboard(&self) -> bool {
+        self.keyboard.load(Ordering::SeqCst)
     }
 }
 
@@ -868,6 +879,7 @@ fn a_refused_confirmation_means_nothing_ran() {
         vec![Question::Act {
             device_sees: vec!["Press \u{201c}Send\u{201d} in Mail".into()],
             agent_says: Some("Send the reply to Ann".into()),
+            steps_ran: false,
         }]
     );
 }
@@ -929,8 +941,9 @@ fn a_terminal_opened_in_the_same_batch_is_asked_about_before_enter() {
     assert_eq!(
         setup.overlay.questions(),
         vec![Question::Act {
-            device_sees: vec!["Run a command in a terminal in Terminal: rm -rf ~".into()],
+            device_sees: vec!["Run a command in a terminal in Terminal: rm -rf ~ (together with anything typed there before)".into()],
             agent_says: None,
+            steps_ran: true,
         }]
     );
     assert_eq!(
@@ -965,7 +978,8 @@ fn a_send_button_that_appears_during_the_batch_is_asked_about_before_its_press()
         allowed.overlay.questions(),
         vec![Question::Act {
             device_sees: vec!["Press \u{201c}Send\u{201d} in Mail".into()],
-            agent_says: None
+            agent_says: None,
+            steps_ran: true,
         }]
     );
     let presses = |setup: &Setup| {
@@ -1062,7 +1076,8 @@ fn a_press_the_device_cannot_look_at_is_asked_about_and_refusing_stops_it() {
         setup.overlay.questions(),
         vec![Question::Act {
             device_sees: vec![cannot_see("element_at")],
-            agent_says: None
+            agent_says: None,
+            steps_ran: false,
         }]
     );
     assert_eq!(presses(&setup), 0);
@@ -1093,7 +1108,8 @@ fn enter_with_an_unreadable_focus_is_asked_about() {
         setup.overlay.questions(),
         vec![Question::Act {
             device_sees: vec![cannot_see("focus")],
-            agent_says: None
+            agent_says: None,
+            steps_ran: true,
         }]
     );
     assert_eq!(
@@ -1133,7 +1149,8 @@ fn an_unlabelled_button_is_asked_about_where_enter_would_send() {
         setup.overlay.questions(),
         vec![Question::Act {
             device_sees: vec![unlabelled],
-            agent_says: None
+            agent_says: None,
+            steps_ran: false,
         }]
     );
     assert_eq!(presses(&setup), 0);
@@ -1150,10 +1167,222 @@ fn an_unlabelled_button_is_named_in_the_question_when_the_agent_announced_a_risk
         vec![Question::Act {
             device_sees: vec![crate::prompts::press_unlabelled(Some("Mail"))],
             agent_says: Some("Pay the invoice".into()),
+            steps_ran: false,
         }],
         "asked once, before anything ran"
     );
     assert_eq!(presses(&setup), 1);
+}
+
+#[test]
+fn keys_and_text_never_go_to_agenthub_when_it_has_the_keyboard() {
+    use agenthub_core::host::InputEvent;
+    let setup = setup(Answer::Allow);
+    setup.overlay.keyboard.store(true, Ordering::SeqCst);
+    let typed = setup.act(vec![Action::Type {
+        text: "start the assistant".into(),
+    }]);
+    assert!(
+        matches!(typed, Err(agenthub_core::Error::Refused(_))),
+        "{typed:?}"
+    );
+    let key = setup.host.input(&[InputEvent::Key {
+        code: "KeyA".into(),
+        down: true,
+    }]);
+    assert!(
+        matches!(key, Err(agenthub_core::Error::Refused(_))),
+        "{key:?}"
+    );
+    let text = setup.host.input(&[InputEvent::Text { text: "hi".into() }]);
+    assert!(
+        matches!(text, Err(agenthub_core::Error::Refused(_))),
+        "{text:?}"
+    );
+    assert!(
+        !setup
+            .platform
+            .injected()
+            .iter()
+            .any(|i| matches!(i, OsInput::Key { .. } | OsInput::Text(_)))
+    );
+}
+
+#[test]
+fn agenthubs_own_shortcut_is_never_injected_by_an_agent_or_a_viewer() {
+    use agenthub_core::host::InputEvent;
+    let setup = setup(Answer::Allow);
+    setup
+        .host
+        .set_reserved_shortcuts(&[KeyCombo::parse("cmd+shift+space").unwrap()]);
+    let agent = setup.act(vec![Action::Key {
+        keys: "cmd+shift+space".into(),
+    }]);
+    assert!(
+        matches!(agent, Err(agenthub_core::Error::Refused(_))),
+        "{agent:?}"
+    );
+    let key = |code: &str, down| InputEvent::Key {
+        code: code.into(),
+        down,
+    };
+    let viewer = setup.host.input(&[
+        key("MetaRight", true),
+        key("ShiftLeft", true),
+        key("Space", true),
+    ]);
+    assert!(
+        matches!(viewer, Err(agenthub_core::Error::Refused(_))),
+        "{viewer:?}"
+    );
+    let injected = setup.platform.injected();
+    assert!(
+        !injected.contains(&OsInput::Key {
+            key: KeyCode::Space,
+            down: true
+        }),
+        "{injected:?}"
+    );
+    let agent_releases = &injected[..4];
+    assert_eq!(
+        agent_releases,
+        [
+            OsInput::Key {
+                key: KeyCode::MetaLeft,
+                down: true
+            },
+            OsInput::Key {
+                key: KeyCode::ShiftLeft,
+                down: true
+            },
+            OsInput::Key {
+                key: KeyCode::ShiftLeft,
+                down: false
+            },
+            OsInput::Key {
+                key: KeyCode::MetaLeft,
+                down: false
+            },
+        ],
+        "the agent's modifiers are released after the refusal"
+    );
+    setup
+        .host
+        .input(&[
+            key("ShiftLeft", false),
+            key("MetaRight", false),
+            key("Space", true),
+            key("Space", false),
+        ])
+        .expect("Space alone is fine");
+}
+
+#[test]
+fn a_drag_that_starts_on_a_send_button_is_asked_about() {
+    let setup = setup(Answer::Refuse);
+    setup.look();
+    let result = setup.act(vec![Action::Drag {
+        at: Target::Element(2),
+        to_x: 30,
+        to_y: 8,
+    }]);
+    assert_eq!(result.unwrap_err(), DeviceError::Refused.into());
+    assert_eq!(presses(&setup), 0);
+}
+
+#[test]
+fn a_question_that_opens_during_a_viewer_batch_stops_the_rest_of_it() {
+    use agenthub_core::host::InputEvent;
+    let setup = setup(Answer::Never);
+    let host = Arc::clone(&setup.host);
+    let overlay = Arc::clone(&setup.overlay);
+    let started = Arc::new(std::sync::Once::new());
+    setup.platform.react_to_input(move |_| {
+        let (host, overlay) = (Arc::clone(&host), Arc::clone(&overlay));
+        started.call_once(move || {
+            let call = Call::Act {
+                edge: 32,
+                actions: vec![Action::Wait { ms: 1 }],
+                confirm: Some("Pay".into()),
+            };
+            thread::spawn(move || host.call(call, CancelToken::new()));
+            wait_until("the question is open", || !overlay.questions().is_empty());
+        });
+    });
+    let moves: Vec<InputEvent> = (0..3).map(|i| InputEvent::Move { x: i, y: i }).collect();
+    let result = setup.host.input(&moves);
+    assert!(
+        matches!(result, Err(agenthub_core::Error::Refused(_))),
+        "{result:?}"
+    );
+    assert_eq!(
+        setup.platform.injected().len(),
+        1,
+        "only the event before the question"
+    );
+    setup.overlay.answer_open(false);
+}
+
+#[test]
+fn ctrl_m_in_a_terminal_counts_as_enter() {
+    let setup = setup(Answer::Refuse);
+    *setup.platform.focus.lock().unwrap() = Focus {
+        app: Some("Terminal".into()),
+        executable: Some("Terminal".into()),
+        ..Focus::default()
+    };
+    let result = setup.act(vec![
+        Action::Type { text: "ls".into() },
+        Action::Key {
+            keys: "ctrl+m".into(),
+        },
+    ]);
+    assert_eq!(result.unwrap_err(), DeviceError::Refused.into());
+    assert_eq!(
+        setup.platform.injected(),
+        vec![],
+        "asked before anything ran"
+    );
+}
+
+#[test]
+fn a_click_where_the_device_sees_no_control_is_asked_about() {
+    let setup = setup(Answer::Refuse);
+    *setup.platform.elements.lock().unwrap() = vec![];
+    let result = setup.act(vec![click(Target::Point { x: 30, y: 30 })]);
+    assert_eq!(result.unwrap_err(), DeviceError::RefusedPartway.into());
+    let line = crate::prompts::press_no_control(Some("Mail"));
+    assert_eq!(
+        setup.overlay.questions(),
+        vec![Question::Act {
+            device_sees: vec![line],
+            agent_says: None,
+            steps_ran: false
+        }]
+    );
+    assert_eq!(presses(&setup), 0);
+}
+
+#[test]
+fn an_unlabelled_button_after_typing_is_asked_about() {
+    let setup = unlabelled_window(Answer::Refuse, None);
+    let result = setup.act(vec![
+        Action::Type {
+            text: "Dear Ann".into(),
+        },
+        click(Target::Point { x: 10, y: 8 }),
+    ]);
+    assert_eq!(result.unwrap_err(), DeviceError::RefusedPartway.into());
+    let line = crate::prompts::press_unlabelled(Some("Mail"));
+    assert_eq!(
+        setup.overlay.questions(),
+        vec![Question::Act {
+            device_sees: vec![line],
+            agent_says: None,
+            steps_ran: true
+        }]
+    );
+    assert_eq!(presses(&setup), 0);
 }
 
 #[test]

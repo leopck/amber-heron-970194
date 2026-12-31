@@ -1,5 +1,6 @@
 //! Files from the server (project files, generated files, attachments) saved through the signed-in client, so no
-//! browser or `file:` address ever sees them.
+//! browser or `file:` address ever sees them. Nothing is overwritten, and the app marks every file as coming from
+//! the internet before it gets its final name.
 use std::path::{Path, PathBuf};
 
 use futures_util::StreamExt;
@@ -7,24 +8,56 @@ use reqwest::Method;
 use reqwest::header::CONTENT_DISPOSITION;
 use tokio::io::AsyncWriteExt;
 
+use url::Url;
+
 use crate::api::Download;
 use crate::error::{Error, Result};
 use crate::net::http::Http;
 
-/// Saves the server path `path` to `dest`: written beside it under a temporary name, renamed when complete.
-pub(crate) async fn download(http: &Http, path: &str, dest: &Path, progress: &(dyn Fn(u64) + Send + Sync)) -> Result<Download> {
+/// Marks a downloaded file as coming from the internet (`com.apple.quarantine` on the Mac, `Zone.Identifier` on
+/// Windows), given the file and where it came from. Called on the finished temporary file, before its final name.
+pub type MarkFromInternet = dyn Fn(&Path, &Url) -> Result<()> + Send + Sync;
+
+/// Temporary names tried beside the destination before giving up.
+const TEMPORARY_NAMES: u32 = 100;
+
+/// Saves the server path `path` to `dest`, which must not exist yet: written beside it under a new temporary name,
+/// marked by `mark`, then renamed. Nothing existing is ever overwritten.
+pub(crate) async fn download(
+    http: &Http,
+    path: &str,
+    dest: &Path,
+    progress: &(dyn Fn(u64) + Send + Sync),
+    mark: &MarkFromInternet,
+) -> Result<Download> {
     let url = http.url(path)?;
     if url.origin() != http.server().origin() {
         return Err(Error::Refused(format!("{url} is not on the server")));
     }
     let response = http.send(http.request(Method::GET, &url)).await?;
     let filename = response.headers().get(CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()).and_then(disposition_filename);
-    let temp = temporary_path(dest);
-    let written = write_body(response, &temp, progress).await;
+    // Taking the final name first: a file that appears there meanwhile is never replaced.
+    create_new(dest).await?;
+    let saved = save(response, dest, &url, progress, mark).await;
+    if saved.is_err() {
+        let _ = tokio::fs::remove_file(dest).await;
+    }
+    Ok(Download { bytes: saved?, filename })
+}
+
+async fn save(
+    response: reqwest::Response,
+    dest: &Path,
+    url: &Url,
+    progress: &(dyn Fn(u64) + Send + Sync),
+    mark: &MarkFromInternet,
+) -> Result<u64> {
+    let (temp, file) = new_temporary(dest).await?;
+    let written = write_body(response, file, progress).await.and_then(|bytes| mark(&temp, url).map(|()| bytes));
     match written {
         Ok(bytes) => {
             tokio::fs::rename(&temp, dest).await?;
-            Ok(Download { bytes, filename })
+            Ok(bytes)
         }
         Err(e) => {
             let _ = tokio::fs::remove_file(&temp).await;
@@ -33,14 +66,29 @@ pub(crate) async fn download(http: &Http, path: &str, dest: &Path, progress: &(d
     }
 }
 
-fn temporary_path(dest: &Path) -> PathBuf {
-    let mut name = dest.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-    name.push(".part");
-    dest.with_file_name(name)
+async fn create_new(path: &Path) -> Result<tokio::fs::File> {
+    match tokio::fs::OpenOptions::new().write(true).create_new(true).open(path).await {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(Error::Io(format!("{} already exists", path.display()))),
+        other => Ok(other?),
+    }
 }
 
-async fn write_body(response: reqwest::Response, temp: &Path, progress: &(dyn Fn(u64) + Send + Sync)) -> Result<u64> {
-    let mut file = tokio::fs::File::create(temp).await?;
+/// `<dest>.part`, or `<dest>.1.part`, … when that is taken (an earlier download that did not finish).
+async fn new_temporary(dest: &Path) -> Result<(PathBuf, tokio::fs::File)> {
+    let base = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    for n in 0..TEMPORARY_NAMES {
+        let name = if n == 0 { format!("{base}.part") } else { format!("{base}.{n}.part") };
+        let temp = dest.with_file_name(name);
+        match create_new(&temp).await {
+            Ok(file) => return Ok((temp, file)),
+            Err(Error::Io(_)) if temp.exists() => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Error::Io(format!("no free temporary name beside {}", dest.display())))
+}
+
+async fn write_body(response: reqwest::Response, mut file: tokio::fs::File, progress: &(dyn Fn(u64) + Send + Sync)) -> Result<u64> {
     let mut body = response.bytes_stream();
     let mut bytes = 0u64;
     while let Some(chunk) = body.next().await {
@@ -65,8 +113,37 @@ fn disposition_filename(header: &str) -> Option<String> {
     });
     let plain = || parameters.iter().find(|(k, _)| k.eq_ignore_ascii_case("filename")).map(|(_, v)| v.trim_matches('"').to_string());
     let name = encoded.or_else(plain)?;
-    let last = name.rsplit(['/', '\\']).next()?.trim().to_string();
-    (!last.is_empty() && last != "." && last != "..").then_some(last)
+    let last = name.rsplit(['/', '\\']).next()?;
+    let safe = safe_file_name(last);
+    (!safe.is_empty()).then_some(safe)
+}
+
+/// Characters that change the direction text is shown in: they can make `exe.txt` look like `txt.exe`.
+fn is_direction_mark(c: char) -> bool {
+    matches!(c, '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Names Windows keeps for devices, with any extension.
+const RESERVED_WINDOWS_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2",
+    "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// A file name safe on every desktop: no path separators, `:` (also an alternate data stream on Windows), other
+/// characters Windows refuses, control or direction characters, no trailing dots or spaces, and no device name.
+/// Empty when nothing usable is left.
+pub fn safe_file_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !is_direction_mark(*c))
+        .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']).trim_start_matches('.');
+    let stem = trimmed.split('.').next().unwrap_or_default().trim();
+    if RESERVED_WINDOWS_NAMES.iter().any(|r| r.eq_ignore_ascii_case(stem)) {
+        return format!("_{trimmed}");
+    }
+    trimmed.to_string()
 }
 
 fn percent_decode(value: &str) -> Option<String> {
@@ -95,5 +172,18 @@ mod tests {
         assert_eq!(disposition_filename("attachment; filename=\"../../etc/passwd\"").as_deref(), Some("passwd"));
         assert_eq!(disposition_filename("attachment; filename=\"..\"").as_deref(), None);
         assert_eq!(disposition_filename("inline").as_deref(), None);
+    }
+
+    #[test]
+    fn makes_names_safe_on_every_desktop() {
+        assert_eq!(safe_file_name("report:v2.pdf"), "report_v2.pdf");
+        assert_eq!(safe_file_name("notes.txt:Zone.Identifier"), "notes.txt_Zone.Identifier");
+        assert_eq!(safe_file_name("CON.txt"), "_CON.txt");
+        assert_eq!(safe_file_name("lpt9"), "_lpt9");
+        assert_eq!(safe_file_name("invoice\u{202E}fdp.exe"), "invoicefdp.exe");
+        assert_eq!(safe_file_name("a<b>|c?.txt. . "), "a_b__c_.txt");
+        assert_eq!(safe_file_name(".hidden"), "hidden");
+        assert_eq!(safe_file_name(" ..\u{0007} "), "");
+        assert_eq!(safe_file_name("résumé 2026.pdf"), "résumé 2026.pdf");
     }
 }

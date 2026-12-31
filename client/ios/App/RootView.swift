@@ -41,6 +41,7 @@ struct RootView: View {
             switch phase {
             case .active:
                 hub.devices.checkBroadcast()
+                hub.client?.refreshNotifications()
                 Task { await hub.refreshMeta() }
             case .background:
                 BackgroundRefresh.schedule()

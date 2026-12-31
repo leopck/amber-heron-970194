@@ -25,7 +25,7 @@ use super::assistant::bar::AssistantBar;
 use super::screen::RemoteScreenView;
 use super::{DeviceSettings, page};
 use crate::pictures::Pictures;
-use crate::theme::{Mode, Theme};
+use crate::theme::Mode;
 
 const SETTLE: Duration = Duration::from_millis(1000);
 const PAGE_SIZE: (f32, f32) = (900., 980.);
@@ -47,6 +47,8 @@ impl ThisComputer for ExampleComputer {
     }
 
     fn request_permission(&self, _: Permission) {}
+
+    fn reserve_shortcuts(&self, _: &[agenthub_device::KeyCombo]) {}
 }
 
 /// A question nobody answers: the pictures only show it.
@@ -57,11 +59,15 @@ impl Answer for Unanswered {
 }
 
 pub fn run(dir: PathBuf, cx: &mut App) {
-    cx.set_global(Theme::new(Mode::from_appearance(cx.window_appearance())));
+    // No Dock icon and no menu bar: the pictures never show anything.
+    #[cfg(target_os = "macos")]
+    cx.set_activation_policy(gpui::ActivationPolicy::Accessory);
     gpui_component::init(cx);
+    crate::theme::set_mode(Mode::from_appearance(cx.window_appearance()), cx);
     let data_dir = std::env::temp_dir().join(format!("agenthub-device-pictures-{}", std::process::id()));
-    let state = match example_state(&data_dir, cx) {
-        Ok(state) => state,
+    let states = example_state(&data_dir, cx).and_then(|state| Ok((state, without_device_link(&data_dir.join("no-device-link"), cx)?)));
+    let (state, no_link) = match states {
+        Ok(states) => states,
         Err(e) => {
             eprintln!("agenthub --device-pictures: {e}");
             std::process::exit(2);
@@ -69,7 +75,10 @@ pub fn run(dir: PathBuf, cx: &mut App) {
     };
     let pictures = Pictures::into_dir(dir);
     cx.spawn(async move |cx| {
-        let saved = take_pictures(&state, &pictures, cx).await;
+        let saved = match take_pictures(&state, &pictures, cx).await {
+            Ok(()) => take_no_device_link_pictures(&no_link, &pictures, cx).await,
+            Err(e) => Err(e),
+        };
         let _ = std::fs::remove_dir_all(&data_dir);
         if let Err(e) = saved {
             eprintln!("agenthub --device-pictures: {e}");
@@ -115,11 +124,62 @@ fn example_state(data_dir: &std::path::Path, cx: &mut App) -> Result<Entity<Devi
         let act = Question::Act {
             device_sees: vec!["Press \u{201c}Send\u{201d} in Mail".into()],
             agent_says: Some("Sends the weekly report to the team".into()),
+            steps_ran: false,
         };
         overlay.ask(&act, Box::new(Unanswered), cx);
     });
     example_assistant(&state, cx);
     Ok(state)
+}
+
+/// This computer signed in to a server from before devices: core reports the device link as unavailable.
+fn without_device_link(data_dir: &std::path::Path, cx: &mut App) -> Result<Entity<DevicesState>, String> {
+    let device = DeviceInfo {
+        id: THIS_ID.into(),
+        name: "Studio Mac".into(),
+        platform: Platform::Mac,
+        caps: vec![Capability::Screen, Capability::Input, Capability::Elements],
+        allow_control: false,
+        allow_agents: false,
+        push: PushRegistration::Keep,
+    };
+    let closed_port = CLOSED_PORT.parse().map_err(|e| format!("{e}"))?;
+    let client = Client::new(ClientConfig::new(closed_port, data_dir.to_path_buf(), device), |_| {}).map_err(|e| e.to_string())?;
+    let overlay = cx.new(|_| OverlayState::default());
+    let host = HostState::Ready(Arc::new(ExampleComputer));
+    let settings = DeviceSettings { id: THIS_ID.into(), name: "Studio Mac".into(), allow_control: false, allow_agents: false };
+    let state = cx.new(|cx| DevicesState::new(client, settings, Rc::new(|_, _| {}), host, overlay, cx));
+    state.update(cx, |state, _| {
+        state.connection = ConnectionState::Unavailable { reason: "This server has no device link (it answered 404)".into() };
+        state.permissions = Some(Permissions { screen_capture: true, control: false });
+    });
+    Ok(state)
+}
+
+/// The Devices page and the assistant bar of a server without devices, in the light and the dark theme.
+async fn take_no_device_link_pictures(state: &Entity<DevicesState>, pictures: &Pictures, cx: &mut AsyncApp) -> Result<(), String> {
+    let assistant = cx.update(|cx| state.read(cx).assistant.clone());
+    let page = {
+        let state = state.clone();
+        open_hidden(PAGE_SIZE, cx, move |window, cx| {
+            let page = page::build(state, window, cx);
+            cx.new(|cx| Root::new(page, window, cx)).into()
+        })
+        .await?
+    };
+    let bar = {
+        let state = state.clone();
+        open_hidden(BAR_SIZE, cx, move |window, cx| {
+            let bar = cx.new(|cx| AssistantBar::new(state, assistant, window, cx));
+            cx.new(|cx| Root::new(bar, window, cx)).into()
+        })
+        .await?
+    };
+    for (mode, name) in [(Mode::Light, "light"), (Mode::Dark, "dark")] {
+        cx.update(|cx| crate::theme::set_mode(mode, cx));
+        save_all(&[(page, &format!("devices-page-no-device-link-{name}")), (bar, &format!("assistant-bar-no-device-link-{name}"))], pictures, cx)?;
+    }
+    Ok(())
 }
 
 fn example_devices() -> Vec<Device> {

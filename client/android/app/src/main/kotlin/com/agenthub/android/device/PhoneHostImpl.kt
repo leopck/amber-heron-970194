@@ -54,14 +54,16 @@ class PhoneHostImpl(context: Context, private val settings: Settings) : PhoneHos
     override fun startCapture(sink: FrameSink) {
         if (!settings.allowControl) throw ScreenShareRefusedException("Allow control is off on this phone")
         val viewer = context.app.connection.core.value?.hostedSessions()?.lastOrNull { it.kind != SessionKind.Agent }?.from ?: "Another device"
-        val grant = ScreenShareConsent.request(context, viewer)
-        val projection = DeviceConnectionService.beginProjection(context, grant)
-        val started = ScreenCapture(context, projection, geometry, sink) { onSharingEndedBySystem() }
-        synchronized(this) { capture = started }
-        started.start()
+        Gates.injection.shareScreen(askConsent = { ScreenShareConsent.request(context, viewer) }) { grant ->
+            val projection = DeviceConnectionService.beginProjection(context, grant)
+            val started = ScreenCapture(context, projection, geometry, sink) { onSharingEndedBySystem() }
+            synchronized(this) { capture = started }
+            started.start()
+        }
     }
 
     override fun stopCapture() {
+        Gates.injection.sharingEnded()
         val stopping = synchronized(this) { capture.also { capture = null } } ?: return
         stopping.stop()
         DeviceConnectionService.endProjection()
@@ -72,6 +74,12 @@ class PhoneHostImpl(context: Context, private val settings: Settings) : PhoneHos
         inputThread.execute {
             val service = ControlService.instance ?: return@execute
             for (event in events) {
+                try {
+                    Gates.injection.checkViewer()
+                } catch (e: InjectionRefusedException) {
+                    android.util.Log.i("AgentHub", "Viewer input refused: ${e.message}")
+                    return@execute
+                }
                 for (step in planner.plan(event, SystemClock.uptimeMillis())) {
                     try {
                         service.perform(step)
@@ -94,6 +102,7 @@ class PhoneHostImpl(context: Context, private val settings: Settings) : PhoneHos
 
     /** The person ended sharing from Android's own controls: the viewers' sessions end too. */
     private fun onSharingEndedBySystem() {
+        Gates.injection.sharingEnded()
         synchronized(this) { capture = null }
         DeviceConnectionService.endProjection()
         val core = context.app.connection.core.value ?: return

@@ -1173,6 +1173,8 @@ pub enum HubConnectionState {
     Connecting,
     Online,
     Offline { reason: String },
+    /// The server refused the device link itself (e.g. an older server): chat works, devices do not.
+    Unavailable { reason: String },
     NeedsAccessLogin { url: String },
     Replaced,
     Refused { reason: String },
@@ -1185,6 +1187,7 @@ impl From<ConnectionState> for HubConnectionState {
             ConnectionState::Connecting => HubConnectionState::Connecting,
             ConnectionState::Online => HubConnectionState::Online,
             ConnectionState::Offline { reason } => HubConnectionState::Offline { reason },
+            ConnectionState::Unavailable { reason } => HubConnectionState::Unavailable { reason },
             ConnectionState::NeedsAccessLogin { url } => HubConnectionState::NeedsAccessLogin { url: url.to_string() },
             ConnectionState::Replaced => HubConnectionState::Replaced,
             ConnectionState::Refused { reason } => HubConnectionState::Refused { reason },
@@ -1508,6 +1511,16 @@ impl HubClient {
         Ok(HubNotificationList { items: list.items.into_iter().map(Into::into).collect(), unread: list.unread })
     }
 
+    /// The app came to the front or woke up: reads notifications now if the device link cannot bring them.
+    pub fn refresh_notifications(&self) {
+        self.client.refresh_notifications();
+    }
+
+    /// Low-power mode: notifications are read less often while the device link is down.
+    pub fn set_power_saving(&self, saving: bool) {
+        self.client.set_power_saving(saving);
+    }
+
     pub async fn read_notification(&self, id: String) -> FfiResult<()> {
         Ok(self.client.read_notification(&id).await?)
     }
@@ -1546,14 +1559,15 @@ impl HubClient {
         Ok(self.client.upload(&conversation, std::path::Path::new(&path), report).await?.into())
     }
 
-    /// Saves a server path to `dest` with the login; returns the bytes written and the suggested name.
+    /// Saves a server path to `dest` (which must not exist) with the login; returns the bytes written and the
+    /// suggested name. Phones keep downloads inside the app, so no "from the internet" mark is set.
     pub async fn download(&self, path: String, dest: String, progress: Option<Arc<dyn HubProgress>>) -> FfiResult<HubDownload> {
         let report = move |written: u64| {
             if let Some(progress) = &progress {
                 progress.on_progress(written);
             }
         };
-        let saved = self.client.download(&path, std::path::Path::new(&dest), report).await?;
+        let saved = self.client.download(&path, std::path::Path::new(&dest), report, |_, _| Ok(())).await?;
         Ok(HubDownload { bytes: saved.bytes, filename: saved.filename })
     }
 

@@ -18,6 +18,8 @@ use crate::shell::{Session, session::ClientId};
 
 /// Waits this long after the last keystroke before searching.
 const SEARCH_DELAY: Duration = Duration::from_millis(250);
+/// How often the server is asked whether it can be reached while the device link is down.
+const PROBE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Something fetched from the server: still coming, there, or failed with a message for the person.
 #[derive(Clone, Debug)]
@@ -50,7 +52,12 @@ pub struct Library {
     projects: Loadable<Vec<Project>>,
     conversations: HashMap<String, Loadable<Vec<Conversation>>>,
     expanded: HashSet<String>,
-    connection: ConnectionState,
+    /// Whether the server answered the last request made to find out. `false` shows the offline notice. The device
+    /// link's state says nothing about the chat: servers before device support have no device link at all, and the
+    /// chat works over plain requests either way.
+    reachable: bool,
+    /// Asks the server now and then while the device link is down.
+    probing: Option<Task<()>>,
     search: Option<(SharedString, Loadable<Vec<SearchHit>>)>,
     search_task: Option<Task<()>>,
     drafts: HashMap<String, SharedString>,
@@ -107,7 +114,8 @@ impl Library {
             projects: Loadable::Loading,
             conversations: HashMap::new(),
             expanded: HashSet::new(),
-            connection: ConnectionState::Connecting,
+            reachable: true,
+            probing: None,
             search: None,
             search_task: None,
             drafts: HashMap::new(),
@@ -131,12 +139,9 @@ impl Library {
         self.expanded.contains(project)
     }
 
-    pub fn connection(&self) -> &ConnectionState {
-        &self.connection
-    }
-
+    /// The server cannot be reached: the chat shows what this computer has kept.
     pub fn is_offline(&self) -> bool {
-        matches!(self.connection, ConnectionState::Offline { .. })
+        !self.reachable
     }
 
     pub fn search(&self) -> Option<&(SharedString, Loadable<Vec<SearchHit>>)> {
@@ -332,11 +337,36 @@ impl Library {
 
     fn connection_changed(&mut self, state: ConnectionState, cx: &mut Context<Self>) {
         if let ConnectionState::Offline { reason } = &state {
-            log::info!("offline: {reason}");
+            log::info!("the device link is down: {reason}");
         }
-        let back_online = state == ConnectionState::Online && self.is_offline();
-        self.connection = state;
-        if back_online {
+        if state == ConnectionState::Online {
+            self.probing = None;
+            self.set_reachable(true, cx);
+        } else if self.probing.is_none() {
+            self.probing = Some(self.probe(cx));
+        }
+        cx.notify();
+    }
+
+    /// Asks the server for the signed-in person every [`PROBE_INTERVAL`] until the device link is back; whether it
+    /// answers is whether the chat is online.
+    fn probe(&self, cx: &mut Context<Self>) -> Task<()> {
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let reachable = !matches!(client.me().await, Err(agenthub_core::Error::Network(_)));
+                let Ok(()) = this.update(cx, |this, cx| this.set_reachable(reachable, cx)) else { return };
+                cx.background_executor().timer(PROBE_INTERVAL).await;
+            }
+        })
+    }
+
+    fn set_reachable(&mut self, reachable: bool, cx: &mut Context<Self>) {
+        if self.reachable == reachable {
+            return;
+        }
+        self.reachable = reachable;
+        if reachable {
             self.refresh_projects(cx);
         }
         cx.notify();

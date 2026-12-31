@@ -7,8 +7,8 @@ use std::time::Instant;
 use agenthub_device::OsRect;
 use agenthub_device::prompts::{ALLOW, REFUSE};
 use gpui::{
-    App, AppContext, Bounds, Context, Entity, FontWeight, IntoElement, ParentElement, Pixels, Render, Styled, Subscription,
-    TaskExt, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, point, prelude::FluentBuilder, px, size,
+    App, InteractiveElement, StatefulInteractiveElement, AppContext, Bounds, Context, Entity, FontWeight, IntoElement, ParentElement, Pixels, Render, Styled, Subscription,
+    TaskExt, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, canvas, div, point, prelude::FluentBuilder, px, size,
 };
 
 use super::OverlayState;
@@ -19,6 +19,8 @@ use crate::devices::widgets::{ButtonKind, ClickHandler, button, dot};
 use crate::theme::{size as text_size, theme};
 
 const INDICATOR_SIZE: (f32, f32) = (620., 52.);
+/// Above the text of `show`, which comes from the agent.
+const AGENT_SHOWS: &str = "The agent shows (not checked)";
 const INDICATOR_TOP: f32 = 34.;
 const QUESTION_SIZE: (f32, f32) = (520., 400.);
 
@@ -34,7 +36,16 @@ pub fn mark_bounds(rect: OsRect, display_origin: (f64, f64), units_per_pixel: f3
 }
 
 /// The ids macOS captures must leave out, filled as the windows open.
-pub type WindowNumbers = Arc<Mutex<Vec<u32>>>;
+pub type WindowNumbers = Arc<Mutex<OverlayNumbers>>;
+
+/// The overlay windows' CGWindowIDs (empty on Windows).
+#[derive(Clone, Debug, Default)]
+pub struct OverlayNumbers {
+    /// Every overlay window, left out of captures.
+    pub all: Vec<u32>,
+    /// The click-through ones, which clicks pass to the app below.
+    pub pass_through: Vec<u32>,
+}
 
 /// Opens the three overlay windows on the primary display.
 pub fn open(state: &Entity<OverlayState>, numbers: &WindowNumbers, stop: Arc<dyn Fn(&mut App)>, cx: &mut App) {
@@ -96,7 +107,11 @@ impl Overlay {
         cx.open_window(options, move |window, cx| {
             native::make_overlay(window, clicks);
             if let Some(number) = native::window_number(window) {
-                numbers.lock().unwrap_or_else(PoisonError::into_inner).push(number);
+                let mut numbers = numbers.lock().unwrap_or_else(PoisonError::into_inner);
+                numbers.all.push(number);
+                if clicks == Clicks::PassThrough {
+                    numbers.pass_through.push(number);
+                }
             }
             let view = cx.new(build);
             cx.new(|cx| OverlayWindow::new(view, &state, shown_when, window, cx))
@@ -141,8 +156,9 @@ impl MarksView {
         Self { state, _redraw: redraw }
     }
 
+    /// Hidden while a question is open, so an agent's frames and words never stand beside it.
     fn has_content(state: &OverlayState) -> bool {
-        !state.marks.is_empty() || !state.shown_text.is_empty()
+        (!state.marks.is_empty() || !state.shown_text.is_empty()) && state.questions.current().is_none()
     }
 }
 
@@ -155,6 +171,9 @@ impl Render for MarksView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx).clone();
         let state = self.state.read(cx);
+        if !Self::has_content(state) {
+            return div();
+        }
         let origin = window.bounds().origin;
         let units = units_per_pixel(window);
         let display_origin = (f64::from(f32::from(origin.x) * units), f64::from(f32::from(origin.y) * units));
@@ -176,6 +195,7 @@ impl Render for MarksView {
                 .bg(t.accent)
                 .text_color(gpui::white())
                 .text_size(px(text_size::BODY))
+                .child(div().text_size(px(text_size::META)).font_weight(FontWeight::BOLD).child(AGENT_SHOWS))
                 .child(state.shown_text.clone())
         });
         div().size_full().relative().children(frames).children(text)
@@ -276,6 +296,7 @@ impl Render for QuestionView {
                 .child(div().text_size(px(text_size::META)).font_weight(FontWeight::BOLD).text_color(if agent { t.muted } else { t.warn }).child(section.heading))
                 .children(section.lines.into_iter().map(|line| div().text_color(if agent { t.text_2 } else { t.text }).child(line)))
         });
+        let drawn = self.state.clone();
         let click = |choice: Choice| -> Option<ClickHandler> {
             let state = self.state.clone();
             armed.then(|| Box::new(move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| choose(&state, choice, cx)) as ClickHandler)
@@ -291,12 +312,24 @@ impl Render for QuestionView {
             .border_color(t.border_2)
             .bg(t.bg_2)
             .text_size(px(text_size::BODY - 0.5))
-            .child(div().text_size(px(text_size::H3)).font_weight(FontWeight::BOLD).text_color(t.text).child(question.title))
-            .children(sections)
-            .child(div().text_size(px(text_size::SMALL)).text_color(t.muted).child(question.footnote))
-            .child(div().flex_1())
+            .child(div().flex_none().text_size(px(text_size::H3)).font_weight(FontWeight::BOLD).text_color(t.text).child(question.title))
+            // Long text scrolls here, so the buttons below always stay in view.
             .child(
                 div()
+                    .id("question-text")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .children(sections)
+                    .child(div().text_size(px(text_size::SMALL)).text_color(t.muted).child(question.footnote)),
+            )
+            .child(canvas(|_, _, _| (), move |_, _, _, cx| drawn.update(cx, |state, cx| state.question_drawn(cx))).absolute().size_0())
+            .child(
+                div()
+                    .flex_none()
                     .flex()
                     .justify_end()
                     .gap(px(10.))

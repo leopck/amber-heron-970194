@@ -33,9 +33,13 @@ pub(crate) enum Step {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Checkpoint {
     /// A mouse button is about to be pressed here.
-    Press { at: OsPoint },
+    Press { at: OsPoint, signals: Signals },
     /// Enter or Space is about to be pressed; `typed` is the text typed since the last Enter.
-    Key { key: SubmitKey, typed: String },
+    Key {
+        key: SubmitKey,
+        typed: String,
+        signals: Signals,
+    },
 }
 
 /// Keys that press buttons or run commands.
@@ -50,6 +54,15 @@ impl SubmitKey {
     fn of(combo: &KeyCombo) -> Option<Self> {
         match combo.key {
             KeyCode::Enter | KeyCode::NumpadEnter => Some(SubmitKey::Enter),
+            // Terminals and many text fields take Ctrl+M and Ctrl+J as Enter.
+            KeyCode::KeyM | KeyCode::KeyJ
+                if matches!(
+                    combo.modifiers.as_slice(),
+                    [KeyCode::ControlLeft | KeyCode::ControlRight]
+                ) =>
+            {
+                Some(SubmitKey::Enter)
+            }
             KeyCode::Space if combo.modifiers.is_empty() => Some(SubmitKey::Space),
             _ => None,
         }
@@ -68,33 +81,43 @@ pub(crate) fn agent_confirmed(confirm: Option<&str>) -> bool {
     confirm.is_some_and(|text| !text.trim().is_empty())
 }
 
-/// Whether an unlabelled button is asked about: only when something points to a risk, namely the agent itself
-/// announced a consequential step (`confirm`), or Enter in this window presses a send, pay or delete button. Asking
-/// about every unlabelled click would teach people to stop reading the questions.
-fn wary(focus: &Focus, agent_confirmed: bool) -> bool {
-    agent_confirmed
+/// What, besides a label, points to a risk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Signals {
+    /// The agent announced a consequential step with `confirm`.
+    pub agent_confirmed: bool,
+    /// Text was typed earlier in this `act`, as when a form is filled before an unlabelled submit button.
+    pub typed_before: bool,
+}
+
+/// Whether an unlabelled button is asked about: only when something points to a risk (the agent announced a
+/// consequential step, text was typed before it in this act, or Enter in this window presses a send, pay or delete
+/// button). Asking about every unlabelled click would teach people to stop reading the questions.
+fn wary(focus: &Focus, signals: Signals) -> bool {
+    signals.agent_confirmed
+        || signals.typed_before
         || focus
             .default_button
             .as_deref()
             .is_some_and(is_consequential)
 }
 
-/// What pressing a `role` element labelled `label` would do that needs the person, if anything.
+/// What pressing `target` (role and label) would do that needs the person, if anything. `None` is a point where
+/// the device finds no readable control at all, which it cannot judge, so it always asks.
 pub(crate) fn press_risk(
-    role: Role,
-    label: &str,
+    target: Option<(Role, &str)>,
     focus: &Focus,
-    agent_confirmed: bool,
+    signals: Signals,
 ) -> Option<String> {
     let app = focus.app.as_deref();
-    if !role.is_pressable() {
-        None
-    } else if is_consequential(label) {
-        Some(prompts::press_button(label, app))
-    } else if label.trim().is_empty() && wary(focus, agent_confirmed) {
-        Some(prompts::press_unlabelled(app))
-    } else {
-        None
+    match target {
+        None => Some(prompts::press_no_control(app)),
+        Some((role, _)) if !role.is_pressable() => None,
+        Some((_, label)) if is_consequential(label) => Some(prompts::press_button(label, app)),
+        Some((_, label)) if label.trim().is_empty() && wary(focus, signals) => {
+            Some(prompts::press_unlabelled(app))
+        }
+        Some(_) => None,
     }
 }
 
@@ -103,14 +126,14 @@ pub(crate) fn key_risks(
     key: SubmitKey,
     typed: &str,
     focus: &Focus,
-    agent_confirmed: bool,
+    signals: Signals,
 ) -> Vec<String> {
     let app = focus.app.as_deref();
     let pressed_button = |label: &str, line: fn(&str, &str, Option<&str>) -> String| {
         if is_consequential(label) {
             Some(line(key.name(), label, app))
         } else {
-            (label.trim().is_empty() && wary(focus, agent_confirmed))
+            (label.trim().is_empty() && wary(focus, signals))
                 .then(|| prompts::press_unlabelled(app))
         }
     };
@@ -137,7 +160,11 @@ pub(crate) fn key_risks(
 }
 
 /// The question for `device_sees`, with the agent's own description beside it, never instead of it.
-pub(crate) fn act_question(device_sees: Vec<String>, confirm: Option<&str>) -> Option<Question> {
+pub(crate) fn act_question(
+    device_sees: Vec<String>,
+    confirm: Option<&str>,
+    steps_ran: bool,
+) -> Option<Question> {
     let agent_says = confirm
         .map(|text| one_line(text, AGENT_SAYS_MAX_CHARS))
         .filter(|text| !text.is_empty());
@@ -147,6 +174,7 @@ pub(crate) fn act_question(device_sees: Vec<String>, confirm: Option<&str>) -> O
     Some(Question::Act {
         device_sees,
         agent_says,
+        steps_ran,
     })
 }
 
@@ -187,6 +215,7 @@ impl Plan {
             context,
             pauses,
             typed: String::new(),
+            typed_any: false,
             plan: Plan {
                 steps: Vec::new(),
                 recognised: Vec::new(),
@@ -201,7 +230,7 @@ impl Plan {
 
     /// What the person must allow before anything runs, if anything.
     pub fn question(&self, confirm: Option<&str>) -> Option<Question> {
-        act_question(self.recognised.clone(), confirm)
+        act_question(self.recognised.clone(), confirm, false)
     }
 }
 
@@ -210,6 +239,8 @@ struct Planner<'a> {
     pauses: Pauses,
     /// Text typed since the last Enter, for what a terminal would run.
     typed: String,
+    /// Whether any text was typed so far in this act.
+    typed_any: bool,
     plan: Plan,
 }
 
@@ -256,17 +287,7 @@ impl Planner<'_> {
 
     fn click(&mut self, target: Target, button: MouseButton, count: u8) -> Result<()> {
         let point = self.point(target)?;
-        let context = self.context;
-        if let Some(risk) = context
-            .elements
-            .at(point)
-            .and_then(|e| press_risk(e.role, &e.label, context.focus, context.agent_confirmed))
-        {
-            self.recognise(risk);
-        }
-        let at = self.os_point(point);
-        self.inject(OsInput::Move(at));
-        self.plan.steps.push(Step::Check(Checkpoint::Press { at }));
+        let at = self.press_check(point);
         for clicks in 1..=count.max(1) {
             self.inject(OsInput::Button {
                 at,
@@ -285,10 +306,10 @@ impl Planner<'_> {
         Ok(())
     }
 
+    /// A drag that ends where it starts is a click, so it is checked like one.
     fn drag(&mut self, from: Target, to: PxPoint) -> Result<()> {
         let from = self.point(from)?;
-        let start = self.os_point(from);
-        self.inject(OsInput::Move(start));
+        let start = self.press_check(from);
         self.inject(OsInput::Button {
             at: start,
             button: MouseButton::Left,
@@ -319,6 +340,7 @@ impl Planner<'_> {
             match piece {
                 TextPiece::Chars(chars) => {
                     self.typed.push_str(chars);
+                    self.typed_any = true;
                     self.inject(OsInput::Text(chars.to_owned()));
                 }
                 TextPiece::Key(key) => {
@@ -333,6 +355,36 @@ impl Planner<'_> {
         }
     }
 
+    fn signals(&self) -> Signals {
+        Signals {
+            agent_confirmed: self.context.agent_confirmed,
+            typed_before: self.typed_any,
+        }
+    }
+
+    /// Moves to `point`, noting what a press there would do as far as the last answer's elements tell, and puts a
+    /// checkpoint before the press. The checkpoint also judges points without a known element, which the last answer
+    /// cannot (its list is limited).
+    fn press_check(&mut self, point: PxPoint) -> OsPoint {
+        let context = self.context;
+        let known = context
+            .elements
+            .at(point)
+            .map(|e| (e.role, e.label.as_str()));
+        if let Some(risk) =
+            known.and_then(|target| press_risk(Some(target), context.focus, self.signals()))
+        {
+            self.recognise(risk);
+        }
+        let at = self.os_point(point);
+        self.inject(OsInput::Move(at));
+        let signals = self.signals();
+        self.plan
+            .steps
+            .push(Step::Check(Checkpoint::Press { at, signals }));
+        at
+    }
+
     /// Notes what a submitting key would do with the focus as it is now, and puts a checkpoint before it.
     fn note_key(&mut self, combo: &KeyCombo) {
         let Some(key) = SubmitKey::of(combo) else {
@@ -343,17 +395,15 @@ impl Planner<'_> {
         } else {
             self.typed.clone()
         };
-        for risk in key_risks(
-            key,
-            &typed,
-            self.context.focus,
-            self.context.agent_confirmed,
-        ) {
+        let signals = self.signals();
+        for risk in key_risks(key, &typed, self.context.focus, signals) {
             self.recognise(risk);
         }
-        self.plan
-            .steps
-            .push(Step::Check(Checkpoint::Key { key, typed }));
+        self.plan.steps.push(Step::Check(Checkpoint::Key {
+            key,
+            typed,
+            signals,
+        }));
     }
 
     fn recognise(&mut self, what: String) {
@@ -471,6 +521,7 @@ mod tests {
         Some(Question::Act {
             device_sees: device_sees.iter().map(|s| s.to_string()).collect(),
             agent_says: agent_says.map(Into::into),
+            steps_ran: false,
         })
     }
 
@@ -481,13 +532,75 @@ mod tests {
             default_button: Some("Send".into()),
             ..mail.clone()
         };
-        assert!(press_risk(Role::Button, "Send", &mail, false).is_some());
-        assert!(press_risk(Role::Link, "Buy now", &mail, false).is_some());
-        assert_eq!(press_risk(Role::TextField, "Send to", &mail, true), None);
-        assert_eq!(press_risk(Role::Button, "Cancel", &sending, true), None);
-        assert_eq!(press_risk(Role::Button, "", &mail, false), None);
-        assert!(press_risk(Role::Button, " ", &mail, true).is_some());
-        assert!(press_risk(Role::MenuItem, "", &sending, false).is_some());
+        let calm = Signals::default();
+        let announced = Signals {
+            agent_confirmed: true,
+            typed_before: false,
+        };
+        let after_typing = Signals {
+            agent_confirmed: false,
+            typed_before: true,
+        };
+        assert!(press_risk(Some((Role::Button, "Send")), &mail, calm).is_some());
+        assert!(press_risk(Some((Role::Link, "Buy now")), &mail, calm).is_some());
+        assert_eq!(
+            press_risk(Some((Role::TextField, "Send to")), &mail, announced),
+            None
+        );
+        assert_eq!(
+            press_risk(Some((Role::Button, "Cancel")), &sending, announced),
+            None
+        );
+        assert_eq!(press_risk(Some((Role::Button, "")), &mail, calm), None);
+        assert!(press_risk(Some((Role::Button, " ")), &mail, announced).is_some());
+        assert!(press_risk(Some((Role::Button, "")), &mail, after_typing).is_some());
+        assert!(press_risk(Some((Role::MenuItem, "")), &sending, calm).is_some());
+        assert_eq!(
+            press_risk(None, &mail, calm),
+            Some(prompts::press_no_control(Some("Mail")))
+        );
+    }
+
+    #[test]
+    fn ctrl_m_and_ctrl_j_are_enter() {
+        for keys in ["ctrl+m", "ctrl+j", "enter", "cmd+enter"] {
+            assert_eq!(
+                SubmitKey::of(&KeyCombo::parse(keys).unwrap()),
+                Some(SubmitKey::Enter),
+                "{keys}"
+            );
+        }
+        assert_eq!(
+            SubmitKey::of(&KeyCombo::parse("ctrl+shift+m").unwrap()),
+            None
+        );
+        assert_eq!(SubmitKey::of(&KeyCombo::parse("m").unwrap()), None);
+    }
+
+    #[test]
+    fn a_drag_that_starts_on_a_send_button_is_asked_about_like_a_click() {
+        let drag = plan(&[Action::Drag {
+            at: Target::Element(1),
+            to_x: 241,
+            to_y: 41,
+        }])
+        .unwrap();
+        assert_eq!(
+            drag.recognised,
+            vec!["Press \u{201c}Send\u{201d} in Mail".to_owned()]
+        );
+        let check = drag
+            .steps
+            .iter()
+            .position(|s| matches!(s, Step::Check(Checkpoint::Press { .. })));
+        let press = drag
+            .steps
+            .iter()
+            .position(|s| matches!(s, Step::Inject(OsInput::Button { down: true, .. })));
+        assert!(
+            check.is_some() && check < press,
+            "the checkpoint comes before the press"
+        );
     }
 
     #[test]
@@ -512,7 +625,10 @@ mod tests {
             steps,
             vec![
                 Step::Inject(OsInput::Move(at)),
-                Step::Check(Checkpoint::Press { at }),
+                Step::Check(Checkpoint::Press {
+                    at,
+                    signals: Signals::default()
+                }),
                 button(true, 1),
                 button(false, 1),
                 button(true, 2),
@@ -653,7 +769,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             command.recognised,
-            vec!["Run a command in a terminal in Terminal: rm -rf build".to_owned()]
+            vec!["Run a command in a terminal in Terminal: rm -rf build (together with anything typed there before)".to_owned()]
         );
         let typing_only = plan_in(&terminal, &[Action::Type { text: "ls".into() }]).unwrap();
         assert!(typing_only.recognised.is_empty());
@@ -713,7 +829,11 @@ mod tests {
                 Step::Inject(OsInput::Text("a".into())),
                 Step::Check(Checkpoint::Key {
                     key: SubmitKey::Enter,
-                    typed: "a".into()
+                    typed: "a".into(),
+                    signals: Signals {
+                        agent_confirmed: false,
+                        typed_before: true
+                    },
                 }),
                 Step::Inject(OsInput::Key {
                     key: KeyCode::Enter,
