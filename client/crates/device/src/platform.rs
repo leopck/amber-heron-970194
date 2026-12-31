@@ -74,6 +74,18 @@ pub(crate) trait FrameReceiver: Send + Sync {
 /// A running capture; dropping it stops the capture.
 pub(crate) trait CaptureStream: Send {
     fn method(&self) -> CaptureMethod;
+
+    /// A picture of the whole display as it is now, taken apart from the stream, for a capture whose own change
+    /// tracking can miss a change; `Ok(None)` where the stream's frames are trusted as they are.
+    fn picture_now(&self) -> Result<Option<Arc<dyn CapturedFrame>>> {
+        Ok(None)
+    }
+
+    /// As [`CaptureStream::picture_now`], but scaled down, the same size every time: cheap enough to take every
+    /// second while a viewer watches a still screen.
+    fn small_picture(&self) -> Result<Option<Arc<dyn CapturedFrame>>> {
+        Ok(None)
+    }
 }
 
 /// How the screen is being captured, for the person to see: a fallback is slower and should not go unnoticed.

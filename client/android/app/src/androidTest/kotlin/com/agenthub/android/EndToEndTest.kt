@@ -1,11 +1,15 @@
 package com.agenthub.android
 
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.app.UiAutomation
 import android.content.Intent
 import android.os.SystemClock
+import android.view.accessibility.AccessibilityManager
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.BySelector
+import androidx.test.uiautomator.Configurator
 import androidx.test.uiautomator.Direction
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiObject2
@@ -17,7 +21,10 @@ import org.json.JSONObject
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.FixMethodOrder
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TestWatcher
+import org.junit.runner.Description
 import org.junit.runner.RunWith
 import org.junit.runners.MethodSorters
 
@@ -33,10 +40,23 @@ import org.junit.runners.MethodSorters
 @FixMethodOrder(MethodSorters.NAME_ASCENDING)
 class EndToEndTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
+
+    init {
+        // By default a test's accessibility connection switches off every accessibility service, AgentHub's
+        // control service among them.
+        Configurator.getInstance().uiAutomationFlags = UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES
+    }
+
     private val device = UiDevice.getInstance(instrumentation)
     private val arguments = InstrumentationRegistry.getArguments()
     private val server = arguments.getString("server") ?: error("Pass -e server <address of the stand-in>")
     private val packageName = instrumentation.targetContext.packageName
+
+    /** A failed test leaves a picture of the screen as it was then. */
+    @get:Rule
+    val screenOnFailure = object : TestWatcher() {
+        override fun failed(e: Throwable, description: Description) = screenshot("failed-${description.methodName}")
+    }
 
     @Test
     fun a_signsInAndShowsProjects() {
@@ -44,8 +64,8 @@ class EndToEndTest {
         if (device.hasObject(By.res("sign-in"))) {
             find(By.res("server")).text = server
             find(By.res("username")).text = arguments.getString("username") ?: "person"
+            // Text set this way opens no keyboard, so nothing covers the button (and Back would leave the app).
             find(By.res("password")).text = arguments.getString("password") ?: "standin-password"
-            device.pressBack() // hide the keyboard
             find(By.res("sign-in")).click()
         }
         find(By.res("projects"), timeoutMs = 20_000)
@@ -130,11 +150,11 @@ class EndToEndTest {
 
     /**
      * An agent asks to use the phone and the person taps Allow on the prompt over other apps. The tap must count as
-     * the answer, not as the person taking over (which would cancel the call). Needs the control service, which the
-     * workflow's emulator script turns on.
+     * the answer, not as the person taking over (which would cancel the call). Needs the control service.
      */
     @Test
     fun i_tappingAllowApprovesTheAgent() {
+        startControlService()
         home()
         find(By.desc("Settings")).click()
         val agents = find(By.res("settings-allow-agents"))
@@ -148,10 +168,11 @@ class EndToEndTest {
             answer = request("POST", "/standin/call", JSONObject().put("device", phone).put("op", "approve")
                 .put("args", JSONObject().put("agent", "Stand-in agent").put("task", "Tidy the home screen")).toString())
         }.apply { start() }
-        find(By.text("Allow"), timeoutMs = 15_000)
+        // The prompt over other apps belongs to AgentHub's control service, not to a notification.
+        find(By.pkg(packageName).text("Allow"), timeoutMs = 15_000)
         screenshot("13-approve-prompt")
         // Allow takes a tap only 0.8 s after the prompt was drawn.
-        find(By.text("Allow").enabled(true), timeoutMs = 5_000).click()
+        find(By.pkg(packageName).text("Allow").enabled(true), timeoutMs = 5_000).click()
         call.join(20_000)
         assertTrue("the agent is allowed: $answer", answer?.contains("\"allowed\":true") == true)
     }
@@ -186,6 +207,25 @@ class EndToEndTest {
         val dir = instrumentation.targetContext.getExternalFilesDir("screenshots")!!
         device.waitForIdle()
         device.takeScreenshot(File(dir, "$name.png"))
+    }
+
+    /**
+     * On this throwaway emulator the test turns AgentHub control on itself (starting a test stops the app, and with
+     * it the service); on a phone the person does it in Settings.
+     */
+    private fun startControlService() {
+        // Through UiDevice, whose accessibility connection keeps the services on (instrumentation.uiAutomation would
+        // reconnect without that flag).
+        device.executeShellCommand("settings put secure enabled_accessibility_services $packageName/$packageName.device.ControlService")
+        device.executeShellCommand("settings put secure accessibility_enabled 1")
+        val accessibility = instrumentation.targetContext.getSystemService(AccessibilityManager::class.java)
+        val deadline = SystemClock.uptimeMillis() + 10_000
+        while (accessibility.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+                .none { it.resolveInfo.serviceInfo.packageName == packageName }
+        ) {
+            check(SystemClock.uptimeMillis() < deadline) { "AgentHub's control service did not start" }
+            SystemClock.sleep(200)
+        }
     }
 
     private fun desktopInputs(): Int = JSONObject(get("/standin/state")).getJSONArray("desktopInputs").length()

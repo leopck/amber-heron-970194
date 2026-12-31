@@ -2,6 +2,8 @@
 mod capture;
 mod display;
 mod elements;
+#[cfg(test)]
+mod hand_check;
 mod input;
 mod keycodes;
 #[cfg(test)]

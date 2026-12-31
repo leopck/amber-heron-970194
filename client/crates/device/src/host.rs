@@ -207,6 +207,7 @@ impl DeviceHost for DesktopHost {
             .unwrap_or_else(PoisonError::into_inner);
         for input in &inputs {
             self.gate.admit(input, &held)?;
+            self.feed.input_injected();
             self.platform.inject(std::slice::from_ref(input))?;
             if let OsInput::Key { key, down } = *input {
                 held.retain(|&k| k != key);

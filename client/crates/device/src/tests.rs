@@ -82,7 +82,16 @@ struct FakePlatform {
     focus: Mutex<Focus>,
     /// Makes focus() or element_at() fail, as when an app does not answer in time.
     blind: Mutex<Option<Blind>>,
+    /// The value of every pixel the screen shows, whether the capture reported it or not.
+    screen: Mutex<u8>,
+    /// How many pictures were taken apart from the capture.
+    pictures: AtomicUsize,
+    /// How many small ones.
+    small_pictures: AtomicUsize,
 }
+
+/// The pixel value of the fake screen before anything changes it.
+const FIRST_SCREEN: u8 = 200;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Blind {
@@ -106,7 +115,33 @@ impl FakePlatform {
                 app: Some("Mail".into()),
                 ..Focus::default()
             }),
+            screen: Mutex::new(FIRST_SCREEN),
+            pictures: AtomicUsize::new(0),
+            small_pictures: AtomicUsize::new(0),
         })
+    }
+
+    fn screen(&self) -> u8 {
+        *self.screen.lock().unwrap()
+    }
+
+    /// A change the capture misses: the screen shows `value`, but no frame says so.
+    fn change_screen_unreported(&self, value: u8) {
+        *self.screen.lock().unwrap() = value;
+    }
+
+    /// A change to `value` that the capture reports.
+    fn repaint_screen(&self, value: u8) {
+        self.change_screen_unreported(value);
+        self.change_screen_at(Some(vec![Rect::new(0, 0, 8, 8)]));
+    }
+
+    fn pictures(&self) -> usize {
+        self.pictures.load(Ordering::SeqCst)
+    }
+
+    fn small_pictures(&self) -> usize {
+        self.small_pictures.load(Ordering::SeqCst)
     }
 
     fn lock(&self) -> MutexGuard<'_, FakeState> {
@@ -139,7 +174,7 @@ impl FakePlatform {
     fn change_screen_at(&self, dirty: Option<Vec<Rect>>) {
         let receiver = self.lock().receiver.clone();
         if let Some(receiver) = receiver {
-            receiver.receive(Arc::new(FakeFrame::changed_at(dirty)));
+            receiver.receive(Arc::new(FakeFrame::filled(self.screen(), dirty)));
         }
     }
 
@@ -165,6 +200,16 @@ struct FakeCapture(Arc<FakePlatform>);
 impl CaptureStream for FakeCapture {
     fn method(&self) -> CaptureMethod {
         CaptureMethod::ScreenCaptureKit
+    }
+
+    fn picture_now(&self) -> Result<Option<Arc<dyn CapturedFrame>>> {
+        self.0.pictures.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(Arc::new(FakeFrame::filled(self.0.screen(), None))))
+    }
+
+    fn small_picture(&self) -> Result<Option<Arc<dyn CapturedFrame>>> {
+        self.0.small_pictures.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(Arc::new(FakeFrame::filled(self.0.screen(), None))))
     }
 }
 
@@ -212,7 +257,7 @@ impl Platform for Shared {
             state.receiver = Some(Arc::clone(&frames));
             state.did.push(Did::StartCapture);
         }
-        frames.receive(Arc::new(FakeFrame::new()));
+        frames.receive(Arc::new(FakeFrame::filled(self.0.screen(), None)));
         Ok(Box::new(FakeCapture(Arc::clone(&self.0))))
     }
 
@@ -300,13 +345,10 @@ struct FakeFrame {
 }
 
 impl FakeFrame {
-    fn new() -> Self {
-        Self::changed_at(None)
-    }
-
-    fn changed_at(dirty: Option<Vec<Rect>>) -> Self {
+    /// Every pixel `value`; `dirty` as the capture reports it.
+    fn filled(value: u8, dirty: Option<Vec<Rect>>) -> Self {
         Self {
-            bgra: vec![200; (DISPLAY.size.width * DISPLAY.size.height * 4) as usize],
+            bgra: vec![value; (DISPLAY.size.width * DISPLAY.size.height * 4) as usize],
             dirty,
         }
     }
@@ -1752,4 +1794,218 @@ fn viewer_input_is_injected_in_os_units_with_double_click_counts() {
             },
         ]
     );
+}
+
+// ---------------------------------------------------------------- the check after injected input
+
+/// The first pixel value and whether the frame counts as wholly changed (no changed rectangles), for every frame a
+/// viewer got.
+type SeenPictures = Arc<Mutex<Vec<(u8, bool)>>>;
+
+fn picture_sink() -> (FrameSink, SeenPictures) {
+    let seen: SeenPictures = Arc::default();
+    let record = Arc::clone(&seen);
+    let sink = FrameSink::from_fn(move |frame| {
+        record
+            .lock()
+            .unwrap()
+            .push((frame.bgra[0], frame.dirty.is_none()))
+    });
+    (sink, seen)
+}
+
+fn viewer_click(setup: &Setup) {
+    use agenthub_core::host::InputEvent;
+    let (x, y, button) = (20, 10, MouseButton::Left);
+    setup
+        .host
+        .input(&[
+            InputEvent::Down { x, y, button },
+            InputEvent::Up { x, y, button },
+        ])
+        .unwrap();
+}
+
+/// Comfortably longer than the check's wait for a still screen.
+const AFTER_THE_CHECK: Duration = Duration::from_millis(400);
+
+#[test]
+fn a_change_the_capture_missed_after_viewer_input_reaches_the_viewer() {
+    let setup = setup(Answer::Allow);
+    let (sink, seen) = picture_sink();
+    setup.host.start_capture(sink).unwrap();
+    let screen = Arc::clone(&setup.platform);
+    setup.platform.react_to_input(move |input| {
+        if matches!(input, OsInput::Button { down: true, .. }) {
+            screen.change_screen_unreported(50);
+        }
+    });
+    viewer_click(&setup);
+    wait_until("the viewer got the changed screen", || {
+        seen.lock().unwrap().contains(&(50, false))
+    });
+    thread::sleep(AFTER_THE_CHECK);
+    assert_eq!(setup.platform.pictures(), 1, "one check after the click");
+}
+
+#[test]
+fn an_answer_right_after_input_shows_the_change_the_capture_missed() {
+    let platform = FakePlatform::new(Vec::new());
+    let feed = ScreenFeed::with(
+        Arc::new(Shared(Arc::clone(&platform))),
+        Duration::from_millis(50),
+        Arc::new(SystemClock),
+    );
+    let _call = feed.begin_call().unwrap();
+    feed.input_injected();
+    platform.change_screen_unreported(50);
+    let interrupt = Interrupt::new(CancelToken::new());
+    let frame = feed.current_frame(PROMPTLY, &interrupt).unwrap();
+    assert_eq!(frame.frame().bgra[0], 50);
+}
+
+#[test]
+fn act_answers_with_the_effect_of_its_click_that_the_capture_missed() {
+    let setup = setup(Answer::Allow);
+    let before = setup.look().picture;
+    let platform = Arc::clone(&setup.platform);
+    setup.platform.react_to_input(move |input| {
+        if matches!(input, OsInput::Button { down: true, .. }) {
+            platform.change_screen_unreported(0);
+        }
+    });
+    let answer = screen(
+        setup
+            .act(vec![click(Target::Point { x: 10, y: 10 })])
+            .expect("act works"),
+    );
+    assert_ne!(answer.picture, before);
+}
+
+#[test]
+fn a_look_shows_a_change_the_capture_missed_without_any_input() {
+    let setup = setup(Answer::Allow);
+    let before = setup.look().picture;
+    setup.platform.change_screen_unreported(0);
+    assert_ne!(setup.look().picture, before);
+}
+
+#[test]
+fn a_screen_changing_without_input_takes_no_picture() {
+    let setup = setup(Answer::Allow);
+    let (sink, _) = picture_sink();
+    setup.host.start_capture(sink).unwrap();
+    for value in [10, 20, 10] {
+        setup.platform.repaint_screen(value);
+    }
+    thread::sleep(AFTER_THE_CHECK);
+    assert_eq!(setup.platform.pictures(), 0);
+}
+
+#[test]
+fn a_change_the_capture_reported_is_not_sent_again_by_the_check() {
+    let setup = setup(Answer::Allow);
+    let (sink, seen) = picture_sink();
+    setup.host.start_capture(sink).unwrap();
+    let screen = Arc::clone(&setup.platform);
+    setup.platform.react_to_input(move |input| {
+        if matches!(input, OsInput::Button { down: true, .. }) {
+            screen.repaint_screen(50);
+        }
+    });
+    viewer_click(&setup);
+    wait_until("the check ran", || setup.platform.pictures() == 1);
+    thread::sleep(AFTER_THE_CHECK);
+    let changed: Vec<(u8, bool)> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .copied()
+        .filter(|&(value, _)| value != FIRST_SCREEN)
+        .collect();
+    assert_eq!(changed, vec![(50, false)], "only the capture's own frame");
+}
+
+#[test]
+fn input_in_quick_succession_is_checked_once_the_screen_is_still() {
+    use agenthub_core::host::InputEvent;
+    let setup = setup(Answer::Allow);
+    let (sink, _) = picture_sink();
+    setup.host.start_capture(sink).unwrap();
+    for x in 0..10 {
+        setup.host.input(&[InputEvent::Move { x, y: 5 }]).unwrap();
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(setup.platform.pictures(), 0, "no check while input goes on");
+    thread::sleep(AFTER_THE_CHECK);
+    assert_eq!(setup.platform.pictures(), 1);
+}
+
+// ---------------------------------------------------------------- glances while a viewer watches
+
+#[test]
+fn a_change_the_capture_missed_on_a_still_screen_reaches_a_watching_viewer() {
+    let setup = setup(Answer::Allow);
+    let (sink, seen) = picture_sink();
+    setup.host.start_capture(sink).unwrap();
+    wait_until("the first small picture", || {
+        setup.platform.small_pictures() == 1
+    });
+    setup.platform.change_screen_unreported(50);
+    wait_until("the viewer got the changed screen", || {
+        seen.lock().unwrap().contains(&(50, false))
+    });
+    assert_eq!(
+        setup.platform.pictures(),
+        1,
+        "one full picture, for the change"
+    );
+}
+
+#[test]
+fn a_still_screen_with_a_viewer_gets_two_small_pictures_and_then_one_a_second() {
+    let setup = setup(Answer::Allow);
+    let (sink, _) = picture_sink();
+    setup.host.start_capture(sink).unwrap();
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(setup.platform.small_pictures(), 2, "at 100 and 300 ms");
+    thread::sleep(Duration::from_millis(900));
+    assert_eq!(
+        setup.platform.small_pictures(),
+        3,
+        "and a second after the last one"
+    );
+    assert_eq!(
+        setup.platform.pictures(),
+        0,
+        "no full picture of a still screen"
+    );
+}
+
+#[test]
+fn changes_the_capture_reported_take_no_full_picture() {
+    let setup = setup(Answer::Allow);
+    let (sink, _) = picture_sink();
+    setup.host.start_capture(sink).unwrap();
+    for value in [10, 20, 10, 30] {
+        thread::sleep(Duration::from_millis(250));
+        setup.platform.repaint_screen(value);
+    }
+    thread::sleep(AFTER_THE_CHECK);
+    assert!(setup.platform.small_pictures() > 0);
+    assert_eq!(setup.platform.pictures(), 0);
+}
+
+#[test]
+fn nothing_is_glanced_at_without_a_viewer() {
+    let setup = setup(Answer::Allow);
+    setup.look();
+    let (sink, _) = picture_sink();
+    setup.host.start_capture(sink).unwrap();
+    setup.host.stop_capture();
+    // A picture already being taken when the viewer left may still finish.
+    thread::sleep(Duration::from_millis(150));
+    let after_viewer = setup.platform.small_pictures();
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(setup.platform.small_pictures(), after_viewer);
 }

@@ -255,7 +255,7 @@ export function createDeviceHub({ tiles }) {
 
   const notify = (notification) => { for (const conn of connections.values()) send(conn, { t: 'notification', notification }); };
 
-  return { accept, viewerOpen, viewerInput, viewerClose, callDevice, state, notify, send, isConnected: (id) => connections.has(id) };
+  return { accept, viewerOpen, viewerInput, viewerClose, callDevice, state, devices: deviceList, notify, send, isConnected: (id) => connections.has(id) };
 }
 
 /** A picture frame (kind 1): rectangles of the screen that changed, each with its JPEG. */

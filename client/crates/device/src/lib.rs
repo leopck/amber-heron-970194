@@ -7,6 +7,7 @@
 
 mod calls;
 mod clock;
+mod compare;
 mod elements;
 mod error;
 mod feed;

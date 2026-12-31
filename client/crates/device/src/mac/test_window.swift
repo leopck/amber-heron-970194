@@ -3,7 +3,7 @@
 //
 // Reports: ready (with frames in global points, origin top left of the main display), down, up, rightdown, scroll,
 // key, text, paneltext, send, field, flashed, painted, animating, still, panel. Commands: flash, pad 0|1|2, animate,
-// animate-other, still, panel, field, focus-field, focus-pad, quit.
+// still, panel, field, focus-field, focus-pad, quit.
 import AppKit
 import QuartzCore
 
@@ -106,10 +106,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     let password = NSSecureTextField(frame: NSRect(x: 340, y: 200, width: 280, height: 24))
     let send = NSButton(title: "Send", target: nil, action: nil)
     var animation: Timer?
-    /// A second window, away from the first, whose strip "animate-other" changes with every display refresh.
-    let other = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 60), styleMask: [.borderless],
-                         backing: .buffered, defer: false)
-    let otherStrip = Strip(frame: NSRect(x: 0, y: 0, width: 200, height: 60))
     /// A panel that can take the keyboard without making this app the active one, like AgentHub's assistant bar.
     let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 320, height: 80), styleMask: [.titled, .nonactivatingPanel],
                         backing: .buffered, defer: false)
@@ -186,18 +182,17 @@ final class Controller: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             emit(["ev": "painted", "state": state])
         case "animate":
             // The strip changes with every display refresh, as a playing video would.
-            animate(strip)
-        case "animate-other":
-            other.contentView = otherStrip
-            other.level = .floating
-            let bottom = NSScreen.screens.first?.frame.minY ?? 0
-            other.setFrameOrigin(NSPoint(x: (NSScreen.screens.first?.frame.maxX ?? 1000) - 260, y: bottom + 60))
-            other.orderFrontRegardless()
-            animate(otherStrip)
+            animation?.invalidate()
+            let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { _ in
+                self.strip.on.toggle()
+                self.strip.needsDisplay = true
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            animation = timer
+            emit(["ev": "animating"])
         case "still":
             animation?.invalidate()
             animation = nil
-            other.orderOut(nil)
             emit(["ev": "still"])
         case "panel":
             panel.becomesKeyOnlyIfNeeded = false
@@ -217,18 +212,6 @@ final class Controller: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         case "quit": NSApp.terminate(nil)
         default: emit(["ev": "unknown", "command": command])
         }
-    }
-
-    /// Changes `view` with every display refresh, as a playing video would.
-    func animate(_ view: Strip) {
-        animation?.invalidate()
-        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { _ in
-            view.on.toggle()
-            view.needsDisplay = true
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        animation = timer
-        emit(["ev": "animating"])
     }
 }
 
