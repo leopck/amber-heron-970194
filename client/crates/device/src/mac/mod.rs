@@ -7,6 +7,7 @@ mod keycodes;
 #[cfg(test)]
 mod live_tests;
 mod open;
+mod own_windows;
 mod permissions;
 mod watch;
 
@@ -15,8 +16,9 @@ use std::time::{Duration, Instant};
 
 use objc2_core_media::CMClock;
 
+use crate::elements::RawElement;
 use crate::error::Result;
-use crate::geometry::Display;
+use crate::geometry::{Display, OsPoint};
 use crate::platform::{
     CaptureStream, Focus, Foreground, FrameReceiver, OpenTarget, OsInput, Permission, Permissions,
     PersonInput, PersonWatch, Platform,
@@ -81,8 +83,12 @@ impl Platform for MacPlatform {
     }
 
     fn inject(&self, events: &[OsInput]) -> Result<()> {
+        let overlay = (self.excluded_windows)();
         let mut injector = self.injector.lock().unwrap_or_else(PoisonError::into_inner);
-        events.iter().try_for_each(|event| injector.inject(event))
+        events.iter().try_for_each(|event| {
+            own_windows::check(event, &overlay)?;
+            injector.inject(event)
+        })
     }
 
     fn foreground(&self, display: &Display, limit: usize) -> Result<Foreground> {
@@ -91,6 +97,10 @@ impl Platform for MacPlatform {
 
     fn focus(&self) -> Result<Focus> {
         elements::focus()
+    }
+
+    fn element_at(&self, at: OsPoint) -> Result<Option<RawElement>> {
+        elements::element_at(at)
     }
 
     fn open(&self, target: &OpenTarget) -> Result<()> {

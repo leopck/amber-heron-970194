@@ -66,7 +66,12 @@ impl SubmitKey {
 /// What pressing `key` in the focused app would do that needs the person, in the person's words.
 pub(crate) fn key_risks(key: SubmitKey, typed: &str, focus: &Focus) -> Vec<String> {
     let app = focus.app.as_deref();
-    let consequential = |label: &Option<String>| label.as_deref().filter(|l| is_consequential(l)).map(str::to_owned);
+    let consequential = |label: &Option<String>| {
+        label
+            .as_deref()
+            .filter(|l| is_consequential(l))
+            .map(str::to_owned)
+    };
     let mut risks = Vec::new();
     if key == SubmitKey::Enter {
         if let Some(label) = consequential(&focus.default_button) {
@@ -90,11 +95,16 @@ pub(crate) fn press_risk(element: &RawElement, focus: &Focus) -> Option<String> 
 
 /// The question for `device_sees`, with the agent's own description beside it, never instead of it.
 pub(crate) fn act_question(device_sees: Vec<String>, confirm: Option<&str>) -> Option<Question> {
-    let agent_says = confirm.map(|text| one_line(text, AGENT_SAYS_MAX_CHARS)).filter(|text| !text.is_empty());
+    let agent_says = confirm
+        .map(|text| one_line(text, AGENT_SAYS_MAX_CHARS))
+        .filter(|text| !text.is_empty());
     if device_sees.is_empty() && agent_says.is_none() {
         return None;
     }
-    Some(Question::Act { device_sees, agent_says })
+    Some(Question::Act {
+        device_sees,
+        agent_says,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -207,7 +217,10 @@ impl Planner<'_> {
             .at(point)
             .filter(|e| e.is_consequential())
         {
-            self.recognise(prompts::press_button(&element.label, self.context.focus.app.as_deref()));
+            self.recognise(prompts::press_button(
+                &element.label,
+                self.context.focus.app.as_deref(),
+            ));
         }
         let at = self.os_point(point);
         self.inject(OsInput::Move(at));
@@ -283,11 +296,17 @@ impl Planner<'_> {
         let Some(key) = SubmitKey::of(combo) else {
             return;
         };
-        let typed = if key == SubmitKey::Enter { std::mem::take(&mut self.typed) } else { self.typed.clone() };
+        let typed = if key == SubmitKey::Enter {
+            std::mem::take(&mut self.typed)
+        } else {
+            self.typed.clone()
+        };
         for risk in key_risks(key, &typed, self.context.focus) {
             self.recognise(risk);
         }
-        self.plan.steps.push(Step::Check(Checkpoint::Key { key, typed }));
+        self.plan
+            .steps
+            .push(Step::Check(Checkpoint::Key { key, typed }));
     }
 
     fn recognise(&mut self, what: String) {

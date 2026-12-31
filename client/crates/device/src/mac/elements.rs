@@ -15,7 +15,7 @@ use objc2_core_foundation::{
 
 use crate::elements::{RawElement, Role};
 use crate::error::{DeviceError, Result};
-use crate::geometry::{Display, OsRect};
+use crate::geometry::{Display, OsPoint, OsRect};
 use crate::platform::{Focus, Foreground};
 
 const MAX_VISITED: usize = 4000;
@@ -125,6 +125,71 @@ pub(super) fn system_wide_focus() -> std::result::Result<(), i32> {
         .map_err(|e| e.0)
 }
 
+/// How many parents of the element under a point are looked at for the button it belongs to.
+const MAX_CLIMB: usize = 4;
+
+pub(super) fn element_at(at: OsPoint) -> Result<Option<RawElement>> {
+    // SAFETY: as in `focused_app`.
+    let system = unsafe { AXUIElement::new_system_wide() };
+    unsafe { system.set_messaging_timeout(MESSAGING_TIMEOUT_S) };
+    let mut hit: *const AXUIElement = ptr::null();
+    // SAFETY: `hit` is a valid out pointer; on success it holds a +1 reference that `from_raw` takes over.
+    let error = unsafe {
+        system.copy_element_at_position(at.x as f32, at.y as f32, NonNull::from(&mut hit))
+    };
+    if error != AXError::Success {
+        return Ok(None);
+    }
+    let Some(mut element) =
+        NonNull::new(hit.cast_mut()).map(|e| unsafe { CFRetained::from_raw(e) })
+    else {
+        return Ok(None);
+    };
+    let names = Names::new();
+    let mut first = None;
+    for _ in 0..=MAX_CLIMB {
+        let text = |name: &CFString| {
+            attribute(&element, name)
+                .and_then(|v| as_string(&v))
+                .unwrap_or_default()
+        };
+        if let Some(role) = role_of(&text(&names.role), &text(&names.subrole)) {
+            let found = reported_at(&element, role, &names);
+            if role.is_pressable() {
+                return Ok(Some(found));
+            }
+            first.get_or_insert(found);
+        }
+        match attribute(&element, &names.parent).and_then(as_element) {
+            Some(parent) => element = parent,
+            None => break,
+        }
+    }
+    Ok(first)
+}
+
+/// An element found under a point, described like the walk's elements but without its value, which nothing needs.
+fn reported_at(element: &AXUIElement, role: Role, names: &Names) -> RawElement {
+    let point = attribute(element, &names.position).and_then(|v| as_point(&v));
+    let size = attribute(element, &names.size).and_then(|v| as_size(&v));
+    let frame = point.zip(size).map_or(
+        OsRect {
+            x: 0.0,
+            y: 0.0,
+            w: 0.0,
+            h: 0.0,
+        },
+        |(p, s)| frame_of(p, s),
+    );
+    RawElement {
+        role,
+        label: label_of(element, names).unwrap_or_default(),
+        value: None,
+        focused: false,
+        frame,
+    }
+}
+
 fn label_of(element: &AXUIElement, names: &Names) -> Option<String> {
     [&names.title, &names.description]
         .into_iter()
@@ -154,6 +219,10 @@ struct Names {
     default_button: CFRetained<CFString>,
     windows: CFRetained<CFString>,
     role: CFRetained<CFString>,
+    subrole: CFRetained<CFString>,
+    parent: CFRetained<CFString>,
+    position: CFRetained<CFString>,
+    size: CFRetained<CFString>,
     title: CFRetained<CFString>,
     description: CFRetained<CFString>,
     value: CFRetained<CFString>,
@@ -180,6 +249,10 @@ impl Names {
             default_button: CFString::from_static_str("AXDefaultButton"),
             windows: CFString::from_static_str("AXWindows"),
             role: CFString::from_static_str("AXRole"),
+            subrole: CFString::from_static_str("AXSubrole"),
+            parent: CFString::from_static_str("AXParent"),
+            position: CFString::from_static_str("AXPosition"),
+            size: CFString::from_static_str("AXSize"),
             title: CFString::from_static_str("AXTitle"),
             description: CFString::from_static_str("AXDescription"),
             value: CFString::from_static_str("AXValue"),

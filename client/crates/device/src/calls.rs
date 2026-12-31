@@ -1,6 +1,6 @@
 //! The agent calls: `look`, `act`, `show` and `approve`.
-use std::sync::mpsc::RecvTimeoutError;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -16,8 +16,8 @@ use crate::geometry::{Display, OsPoint, PxRect};
 use crate::interrupt::Interrupt;
 use crate::keys::KeyCode;
 use crate::overlay::{ConfirmReply, Overlay, Question};
-use crate::person::PersonMonitor;
 use crate::person::Guard;
+use crate::person::PersonMonitor;
 use crate::plan::{Checkpoint, Context, Pauses, Plan, Step, act_question, key_risks, press_risk};
 use crate::platform::{Foreground, OsInput, Permission, Platform};
 use crate::prompts::{AGENT_NAME_MAX_CHARS, TASK_MAX_CHARS, one_line};
@@ -77,6 +77,7 @@ impl Calls {
             person,
             elements: Mutex::default(),
             one_at_a_time: Mutex::new(()),
+            asking: AtomicBool::new(false),
             timing,
         }
     }
@@ -222,7 +223,13 @@ impl Calls {
                 Step::Check(checkpoint) => {
                     self.check(checkpoint, confirm, allowed, &mut guard, interrupt)
                 }
-                other => self.run_step(other, &mut held, interrupt),
+                Step::Inject(input) => {
+                    self.platform.inject(std::slice::from_ref(input))?;
+                    held.note(input);
+                    Ok(())
+                }
+                Step::Pause(duration) => Ok(interrupt.sleep(*duration)?),
+                Step::Open(target) => self.platform.open(target),
             }
         });
         if result.is_err() && !held.is_empty() {
@@ -231,19 +238,6 @@ impl Calls {
             self.platform.inject(&held.releases()).ok();
         }
         result
-    }
-
-    fn run_step(&self, step: &Step, held: &mut Held, interrupt: &Interrupt) -> Result<()> {
-        match step {
-            Step::Inject(input) => {
-                self.platform.inject(std::slice::from_ref(input))?;
-                held.note(input);
-                Ok(())
-            }
-            Step::Pause(duration) => Ok(interrupt.sleep(*duration)?),
-            Step::Open(target) => self.platform.open(target),
-            Step::Check(_) => unreachable!("run_steps handles checkpoints"),
-        }
     }
 
     /// Looks at what the next press or key would do now, and asks the person about anything consequential they have
@@ -256,8 +250,11 @@ impl Calls {
         guard: &mut Option<Guard<'a>>,
         interrupt: &Arc<Interrupt>,
     ) -> Result<()> {
-        let new: Vec<String> =
-            self.risks_now(checkpoint)?.into_iter().filter(|risk| !allowed.contains(risk)).collect();
+        let new: Vec<String> = self
+            .risks_now(checkpoint)?
+            .into_iter()
+            .filter(|risk| !allowed.contains(risk))
+            .collect();
         if new.is_empty() {
             return Ok(());
         }
@@ -278,9 +275,12 @@ impl Calls {
     fn risks_now(&self, checkpoint: &Checkpoint) -> Result<Vec<String>> {
         let focus = self.platform.focus()?;
         Ok(match checkpoint {
-            Checkpoint::Press { at } => {
-                self.platform.element_at(*at)?.and_then(|element| press_risk(&element, &focus)).into_iter().collect()
-            }
+            Checkpoint::Press { at } => self
+                .platform
+                .element_at(*at)?
+                .and_then(|element| press_risk(&element, &focus))
+                .into_iter()
+                .collect(),
             Checkpoint::Key { key, typed } => key_risks(*key, typed, &focus),
         })
     }

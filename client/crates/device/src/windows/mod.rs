@@ -51,6 +51,9 @@ mod platform {
     use super::hooks::{HookError, HookWatch};
     use super::input::{self, InjectError};
     use super::uia::{Automation, UiaError};
+    use windows::Win32::Foundation::POINT;
+
+    use crate::elements::RawElement;
     use crate::error::{DeviceError, Result};
     use crate::geometry::{Display, OsPoint, PxSize};
     use crate::platform::{
@@ -138,6 +141,12 @@ mod platform {
 
         fn focus(&self) -> Result<Focus> {
             self.automation.focus().map_err(uia_error)
+        }
+
+        fn element_at(&self, at: OsPoint) -> Result<Option<RawElement>> {
+            // OS units are virtual-desktop pixels on Windows.
+            let point = POINT { x: at.x.round() as i32, y: at.y.round() as i32 };
+            self.automation.element_at(point).map_err(uia_error)
         }
 
         fn open(&self, target: &OpenTarget) -> Result<()> {

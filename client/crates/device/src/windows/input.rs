@@ -37,11 +37,13 @@ pub fn inject(events: &[OsInput]) -> Result<(), InjectError> {
     send(&inputs)
 }
 
+/// Checks where presses, wheel turns, keys and text would go. Moves and releases always pass: a release only ends what
+/// a press started, and must not leave a button or key held down because the pointer now rests on a refused window.
 fn check_targets(events: &[OsInput]) -> Result<(), InputRefusal> {
     let mut keyboard_checked = false;
     for event in events {
         match event {
-            OsInput::Move(_) => {}
+            OsInput::Move(_) | OsInput::Button { down: false, .. } | OsInput::Key { down: false, .. } => {}
             OsInput::Button { at, .. } | OsInput::Wheel { at, .. } => input_target::check_pointer_target(pixel_point(*at))?,
             OsInput::Key { .. } | OsInput::Text(_) if !keyboard_checked => {
                 input_target::check_keyboard_target()?;

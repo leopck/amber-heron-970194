@@ -1,18 +1,24 @@
 //! Everything around the conversations: signing in, the House and Access web views, the menu-bar/tray icon,
 //! notifications and settings. `crate::app` calls [`start_with`] once; the rest follows [`Session`].
 
+pub mod access;
 pub mod address;
+pub mod icon;
 pub mod login;
 pub mod preferences;
 pub mod secrets;
 pub mod session;
+pub mod signin;
+pub mod tray;
+pub mod webview;
 
 use std::path::PathBuf;
 
 use agenthub_core::{ConnectionState, Event};
-use gpui::{App, Global};
+use gpui::{App, AsyncApp, Global, Task};
 use url::Url;
 
+use login::LoginError;
 use preferences::Preferences;
 pub use session::Session;
 use session::ClientId;
@@ -101,6 +107,20 @@ pub fn update_preferences(cx: &mut App, change: impl FnOnce(&mut Preferences)) {
             }
         })
         .detach();
+}
+
+/// Signs in to `server`. When Cloudflare Access stands in front of it, its login opens first and the sign-in is
+/// tried once more afterwards.
+pub fn sign_in(server: Url, username: String, password: String, cx: &mut App) -> Task<Result<(), LoginError>> {
+    let first = session::sign_in(server.clone(), username.clone(), password.clone(), on_event, cx);
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let (client, login_url) = match first.await {
+            Err(session::SignInFailure { client: Some(client), error: LoginError::NeedsAccessLogin(url) }) => (client, url),
+            other => return other.map_err(|failure| failure.error),
+        };
+        cx.update(|cx| access::log_in(client, login_url, cx)).await.map_err(|e| LoginError::Refused(e.to_string()))?;
+        cx.update(|cx| session::sign_in(server, username, password, on_event, cx)).await.map_err(|failure| failure.error)
+    })
 }
 
 fn remember_server(server: Url, cx: &mut App) {

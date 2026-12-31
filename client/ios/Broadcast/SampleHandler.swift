@@ -9,6 +9,7 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
     private var host: BroadcastHost?
     private var settings: SharedSettings?
     private var heartbeat: DispatchSourceTimer?
+    private var stopSignal: DarwinSignal?
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         do {
@@ -23,6 +24,7 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
             self.host = host
             self.settings = settings
             startHeartbeat(settings)
+            stopSignal = DarwinSignal(BroadcastSignal.stopAgents.rawValue) { [weak self] in self?.link?.stopAgents() }
             DarwinSignal.post(BroadcastSignal.started.rawValue)
         } catch {
             finishBroadcastWithError(error)
@@ -46,6 +48,7 @@ final class SampleHandler: RPBroadcastSampleHandler, @unchecked Sendable {
     private func end() {
         heartbeat?.cancel()
         heartbeat = nil
+        stopSignal = nil
         link?.end()
         link = nil
         if let settings { BroadcastLease.release(in: settings.defaults) }

@@ -80,7 +80,12 @@ impl ScreenFeed {
             viewer: Mutex::default(),
             clock,
         };
-        Arc::new(Self { platform, frames: Arc::new(frames), capture: Mutex::default(), linger })
+        Arc::new(Self {
+            platform,
+            frames: Arc::new(frames),
+            capture: Mutex::default(),
+            linger,
+        })
     }
 
     pub fn start_viewer(&self, sink: FrameSink) -> Result<()> {
@@ -162,7 +167,11 @@ impl ScreenFeed {
     }
 
     /// Waits until no frame arrived for `rule.quiet`, counting from now, but not longer than `rule.longest`.
-    pub fn wait_settled(&self, rule: SettleRule, interrupt: &Interrupt) -> Result<Settled, StopReason> {
+    pub fn wait_settled(
+        &self,
+        rule: SettleRule,
+        interrupt: &Interrupt,
+    ) -> Result<Settled, StopReason> {
         let clock = &self.frames.clock;
         let since = clock.now();
         let deadline = since + rule.longest;

@@ -141,6 +141,35 @@ pub fn theme(cx: &App) -> &Theme {
     cx.global::<Theme>()
 }
 
+/// Switches the app to `mode`: our colours and gpui-component's (inputs, menus), then redraws every window.
+/// `gpui_component::init` must have run.
+pub fn set_mode(mode: Mode, cx: &mut App) {
+    let ours = Theme::new(mode);
+    let component_mode = match mode {
+        Mode::Light => gpui_component::ThemeMode::Light,
+        Mode::Dark => gpui_component::ThemeMode::Dark,
+    };
+    gpui_component::Theme::change(component_mode, None, cx);
+    gpui_component::Theme::update(cx, |c| {
+        c.background = ours.bg;
+        c.foreground = ours.text;
+        c.border = ours.border_2;
+        c.input = ours.border_2;
+        c.ring = ours.accent;
+        c.caret = ours.accent;
+        c.selection = ours.selection;
+        c.primary = ours.accent;
+        c.muted_foreground = ours.muted;
+        c.popover = ours.panel_2;
+        c.popover_foreground = ours.text;
+        c.font_family = ours.font.clone();
+        c.font_size = gpui::px(size::BODY);
+        c.mono_font_family = ours.mono.clone();
+    });
+    cx.set_global(ours);
+    cx.refresh_windows();
+}
+
 /// Text sizes in pixels, from `.md` and friends in styles.css.
 pub mod size {
     pub const BODY: f32 = 14.5;

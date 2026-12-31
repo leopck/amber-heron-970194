@@ -53,12 +53,13 @@ fun BlockView(core: CoreApi, block: Block, questionInteractive: Boolean, onAnswe
         )
         is Block.Code -> CodeView(block)
         is Block.Bullets -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            val start = block.start
             block.items.forEachIndexed { index, item ->
                 Row {
                     val marker = when {
                         item.task == true -> "☑"
                         item.task == false -> "☐"
-                        block.start != null -> "${block.start + index}."
+                        start != null -> "${start + index}."
                         else -> "•"
                     }
                     Text(marker, Modifier.width(28.dp), style = MaterialTheme.typography.bodyLarge)

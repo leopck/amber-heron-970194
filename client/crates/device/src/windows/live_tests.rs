@@ -319,6 +319,24 @@ fn ui_automation_lists_the_controls_and_never_a_password() {
 
 #[test]
 #[ignore = "needs a Windows desktop; see the module documentation"]
+fn the_element_under_a_click_is_the_control_there_and_nothing_over_plain_text() {
+    let window = TestWindow::open();
+    let _pixels = PhysicalPixels::enter();
+    let automation = Automation::default();
+    let point = |control: isize| {
+        let at = window.centre(control);
+        windows::Win32::Foundation::POINT { x: at.x as i32, y: at.y as i32 }
+    };
+    let send = automation.element_at(point(window.send)).expect("UI Automation answers").expect("the Send button is found");
+    assert_eq!((send.role, send.label.as_str()), (Role::Button, "Send"));
+    assert!(send.frame.w > 0.0 && send.frame.h > 0.0);
+    assert_eq!(automation.element_at(point(window.label)).expect("UI Automation answers"), None);
+    let field = automation.element_at(point(window.field)).expect("UI Automation answers").expect("the field is found");
+    assert_eq!((field.role, field.value), (Role::TextField, None));
+}
+
+#[test]
+#[ignore = "needs a Windows desktop; see the module documentation"]
 fn focus_names_the_focused_button_and_this_executable() {
     let window = TestWindow::open();
     window.click(window.send);

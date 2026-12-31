@@ -2,8 +2,10 @@
 
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use agenthub_core::api::Turn;
+use agenthub_core::{Client, api::Turn};
 use gpui::SharedString;
+
+use super::{prepare::turn_state, row::TurnState};
 
 /// One turn in the conversation's index: enough to estimate its height before it is loaded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -11,11 +13,18 @@ pub struct TurnSummary {
     pub id: SharedString,
     /// Bytes of prompt and answer text.
     pub weight: u32,
+    pub state: TurnState,
 }
 
 #[derive(Clone, Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct SourceError(pub String);
+
+impl From<agenthub_core::Error> for SourceError {
+    fn from(e: agenthub_core::Error) -> Self {
+        SourceError(e.to_string())
+    }
+}
 
 pub type SourceFuture<T> = Pin<Box<dyn Future<Output = Result<T, SourceError>> + Send>>;
 
@@ -25,4 +34,31 @@ pub trait TurnSource: Send + Sync + 'static {
     fn index(&self) -> SourceFuture<Vec<TurnSummary>>;
     /// These turns, in the order asked.
     fn load(&self, ids: Vec<SharedString>) -> SourceFuture<Vec<Arc<Turn>>>;
+}
+
+/// A conversation on the server, through the client's local store.
+pub struct ClientTurns {
+    pub client: Client,
+    pub conversation: String,
+}
+
+impl TurnSource for ClientTurns {
+    fn index(&self) -> SourceFuture<Vec<TurnSummary>> {
+        let (client, conversation) = (self.client.clone(), self.conversation.clone());
+        Box::pin(async move {
+            let index = client.turn_index(&conversation).await?;
+            Ok(index
+                .into_iter()
+                .map(|t| TurnSummary { id: t.id.into(), weight: t.weight, state: turn_state(&t.status) })
+                .collect())
+        })
+    }
+
+    fn load(&self, ids: Vec<SharedString>) -> SourceFuture<Vec<Arc<Turn>>> {
+        let client = self.client.clone();
+        Box::pin(async move {
+            let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+            Ok(client.turns(&ids).await?)
+        })
+    }
 }

@@ -1,0 +1,261 @@
+//! The sign-in page, after the website's login screen: server address, user name and password, then the forced
+//! change of a temporary password. The main window shows it while [`Session`] has no client.
+
+use gpui::{
+    App, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render, SharedString, Styled, Subscription,
+    Task, Window, div, prelude::FluentBuilder, px,
+};
+use gpui_component::{
+    Disableable,
+    button::{Button, ButtonVariants},
+    input::{Input, InputEvent, InputState},
+};
+
+use super::{
+    AppData,
+    address::ServerAddress,
+    session::{self, Phase, Session, SignedOutReason},
+};
+use crate::theme::{size, theme};
+
+const CARD_WIDTH: f32 = 380.0;
+
+/// What the page asks for, after the session's phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Form {
+    SignIn,
+    NewPassword,
+    /// Checking the saved login at start.
+    Waiting,
+}
+
+fn form_for(phase: &Phase) -> Form {
+    match phase {
+        Phase::SignedOut(_) | Phase::SignedIn { .. } => Form::SignIn,
+        Phase::MustChangePassword { .. } => Form::NewPassword,
+        Phase::Restoring => Form::Waiting,
+    }
+}
+
+pub struct SignInView {
+    server: Entity<InputState>,
+    username: Entity<InputState>,
+    password: Entity<InputState>,
+    new_password: Entity<InputState>,
+    repeat_password: Entity<InputState>,
+    error: Option<SharedString>,
+    /// The address as typed is plain http on a private network.
+    unencrypted: bool,
+    busy: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl SignInView {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let saved_server = cx.global::<AppData>().preferences.server.as_ref().map(|u| u.as_str().trim_end_matches('/').to_owned());
+        let field = |placeholder: &'static str, masked: bool, window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).masked(masked))
+        };
+        let server = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("https://agenthub.example.invalid").default_value(saved_server.unwrap_or_default())
+        });
+        let username = field("User name", false, window, cx);
+        let password = field("Password", true, window, cx);
+        let new_password = field("New password", true, window, cx);
+        let repeat_password = field("New password again", true, window, cx);
+        let mut subscriptions = vec![
+            cx.subscribe_in(&server, window, |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => this.address_changed(cx),
+                InputEvent::PressEnter { .. } => this.submit(window, cx),
+                _ => {}
+            }),
+            cx.observe_global::<Session>(|this, cx| {
+                this.error = this.signed_out_notice(cx);
+                cx.notify();
+            }),
+        ];
+        for input in [&username, &password, &new_password, &repeat_password] {
+            subscriptions.push(cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.submit(window, cx);
+                }
+            }));
+        }
+        let mut view = Self {
+            server,
+            username,
+            password,
+            new_password,
+            repeat_password,
+            error: None,
+            unencrypted: false,
+            busy: None,
+            _subscriptions: subscriptions,
+        };
+        view.address_changed(cx);
+        view.error = view.signed_out_notice(cx);
+        view
+    }
+
+    fn signed_out_notice(&self, cx: &App) -> Option<SharedString> {
+        match Session::phase(cx) {
+            Phase::SignedOut(SignedOutReason::EndedByServer) => Some("The server ended your login. Please sign in again.".into()),
+            _ => None,
+        }
+    }
+
+    fn address_changed(&mut self, cx: &mut Context<Self>) {
+        let typed = self.server.read(cx).value();
+        let unencrypted = ServerAddress::parse(&typed).is_ok_and(|a| a.is_unencrypted());
+        if unencrypted != self.unencrypted {
+            self.unencrypted = unencrypted;
+            cx.notify();
+        }
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        match form_for(Session::phase(cx)) {
+            Form::SignIn => self.sign_in(cx),
+            Form::NewPassword => self.save_new_password(cx),
+            Form::Waiting => {}
+        }
+        window.refresh();
+    }
+
+    fn sign_in(&mut self, cx: &mut Context<Self>) {
+        let address = match ServerAddress::parse(&self.server.read(cx).value()) {
+            Ok(address) => address,
+            Err(e) => return self.show_error(e.to_string(), cx),
+        };
+        let (username, password) = (self.username.read(cx).value().to_string(), self.password.read(cx).value().to_string());
+        let task = super::sign_in(address.url().clone(), username, password, cx);
+        self.run(task, cx);
+    }
+
+    fn save_new_password(&mut self, cx: &mut Context<Self>) {
+        let (new, repeated) = (self.new_password.read(cx).value().to_string(), self.repeat_password.read(cx).value().to_string());
+        let task = session::replace_temporary_password(new, repeated, cx);
+        self.run(task, cx);
+    }
+
+    fn run(&mut self, task: Task<Result<(), super::login::LoginError>>, cx: &mut Context<Self>) {
+        self.error = None;
+        self.busy = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.busy = None;
+                this.error = result.err().map(|e| e.to_string().into());
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn show_error(&mut self, message: String, cx: &mut Context<Self>) {
+        self.error = Some(message.into());
+        cx.notify();
+    }
+
+    fn sign_in_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(heading("Sign in", cx))
+            .child(labelled("Server", Input::new(&self.server), cx))
+            .when(self.unencrypted, |d| {
+                d.child(note(
+                    "This address uses plain http: your password crosses this network unencrypted. Use it only on a network you trust.",
+                    theme(cx).warn,
+                ))
+            })
+            .child(labelled("User name", Input::new(&self.username), cx))
+            .child(labelled("Password", Input::new(&self.password), cx))
+            .child(self.actions("sign-in", "Sign in", cx))
+    }
+
+    fn new_password_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let name = Session::user(cx).map(|u| u.display_name).unwrap_or_default();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(heading("Choose a new password", cx))
+            .child(note(format!("{name}, you signed in with a temporary password. Choose your own to continue."), theme(cx).text_2))
+            .child(labelled("New password", Input::new(&self.new_password), cx))
+            .child(labelled("Repeat it", Input::new(&self.repeat_password), cx))
+            .child(self.actions("save-password", "Save password", cx))
+            .child(Button::new("cancel-password").label("Sign out").ghost().on_click(|_, _, cx| session::sign_out(cx).detach()))
+    }
+
+    fn actions(&self, id: &'static str, label: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme(cx);
+        let busy = self.busy.is_some();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .when_some(self.error.clone(), |d, error| d.child(note(error, t.err)))
+            .child(
+                Button::new(id)
+                    .label(if busy { "One moment…" } else { label })
+                    .primary()
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+            )
+    }
+}
+
+fn heading(text: &'static str, cx: &App) -> impl IntoElement {
+    div().text_size(px(size::H2)).font_weight(FontWeight::SEMIBOLD).text_color(theme(cx).text).child(text)
+}
+
+fn labelled(label: &'static str, input: Input, cx: &App) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(5.))
+        .child(div().text_size(px(size::SMALL)).text_color(theme(cx).text_2).child(label))
+        .child(input)
+}
+
+fn note(text: impl Into<SharedString>, color: gpui::Hsla) -> impl IntoElement {
+    div().text_size(px(size::SMALL)).text_color(color).child(text.into())
+}
+
+impl Render for SignInView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme(cx).clone();
+        let form = form_for(Session::phase(cx));
+        let body = match form {
+            Form::SignIn => self.sign_in_form(cx).into_any_element(),
+            Form::NewPassword => self.new_password_form(cx).into_any_element(),
+            Form::Waiting => note("Signing in…", t.muted).into_any_element(),
+        };
+        div().size_full().flex().items_center().justify_center().bg(t.bg).child(
+            div()
+                .w(px(CARD_WIDTH))
+                .bg(t.bg_2)
+                .border_1()
+                .border_color(t.border)
+                .rounded(px(14.))
+                .p(px(24.))
+                .flex()
+                .flex_col()
+                .gap(px(18.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(div().size(px(28.)).rounded(px(8.)).bg(t.accent))
+                        .child(div().text_size(px(16.)).font_weight(FontWeight::BOLD).text_color(t.text).child("AgentHub")),
+                )
+                .child(body),
+        )
+    }
+}
