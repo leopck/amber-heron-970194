@@ -9,18 +9,82 @@ pub enum Clicks {
     Taken,
 }
 
-pub use imp::{give_keyboard_back, make_overlay, set_shown, window_number};
-#[cfg(windows)]
-pub use imp::unplaced;
+pub use imp::{give_keyboard_back, make_overlay, set_shown, unplaced, window_number};
+#[cfg(target_os = "macos")]
+pub use imp::{CgPoint, CgRect};
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use gpui::Window;
-    use objc2::msg_send;
+    use gpui::{Bounds, Pixels, Window};
+    use objc2::encode::{Encode, Encoding};
     use objc2::runtime::{AnyObject, Bool};
+    use objc2::{class, msg_send};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     use super::Clicks;
+
+    /// `NSWindowStyleMaskNonactivatingPanel` without `Titled`: a borderless panel, which AppKit never pushes below the
+    /// menu bar.
+    const BORDERLESS_PANEL: usize = 1 << 7;
+
+    /// CGPoint, and CGSize, which has the same layout.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    pub struct CgPoint {
+        pub x: f64,
+        pub y: f64,
+    }
+
+    // SAFETY: the layout of CGPoint / NSPoint: two doubles.
+    unsafe impl Encode for CgPoint {
+        const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    pub struct CgRect {
+        pub origin: CgPoint,
+        pub size: CgPoint,
+    }
+
+    // SAFETY: the layout of CGRect / NSRect: an origin and a size of two doubles each.
+    unsafe impl Encode for CgRect {
+        const ENCODING: Encoding =
+            Encoding::Struct("CGRect", &[CgPoint::ENCODING, Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING])]);
+    }
+
+    /// An overlay window to be moved to its place on the display.
+    pub struct Unplaced {
+        ns_window: *mut AnyObject,
+        bounds: Bounds<Pixels>,
+    }
+
+    /// The overlay window `window`, to be moved to `bounds` (window pixels from the primary display's top left) with
+    /// [`Unplaced::place`].
+    pub fn unplaced(window: &Window, bounds: Bounds<Pixels>) -> Option<Unplaced> {
+        Some(Unplaced { ns_window: ns_window(window)?, bounds })
+    }
+
+    impl Unplaced {
+        /// Call it outside gpui's update of the window: gpui hears of the new frame only while nothing holds the window.
+        pub fn place(self) {
+            let at = |v: Pixels| f64::from(f32::from(v));
+            // SAFETY: getters on NSScreen and a setter on a live window, on the main thread.
+            unsafe {
+                let screens: *mut AnyObject = msg_send![class!(NSScreen), screens];
+                let primary: *mut AnyObject = msg_send![screens, firstObject];
+                if primary.is_null() {
+                    return;
+                }
+                // Cocoa counts from the primary display's bottom.
+                let screen: CgRect = msg_send![primary, frame];
+                let (width, height) = (at(self.bounds.size.width), at(self.bounds.size.height));
+                let origin = CgPoint { x: at(self.bounds.origin.x), y: screen.size.y - at(self.bounds.origin.y) - height };
+                let frame = CgRect { origin, size: CgPoint { x: width, y: height } };
+                let _: () = msg_send![self.ns_window, setFrame: frame, display: Bool::YES];
+            }
+        }
+    }
 
     /// `NSWindowSharingNone`: left out of the legacy capture APIs; ScreenCaptureKit leaves the window out through
     /// `Overlay::excluded_windows`.
@@ -48,6 +112,11 @@ mod imp {
             let _: () = msg_send![ns_window, setCanHide: Bool::NO];
             // Clicking a button must not make the panel the key window, which would take the keyboard.
             let _: () = msg_send![ns_window, setBecomesKeyOnlyIfNeeded: Bool::YES];
+            // gpui's windows are titled, and AppKit keeps a titled window below the menu bar: the frames of `show` must
+            // cover the whole display. Click-through, they never block the menu bar.
+            if clicks == Clicks::PassThrough {
+                let _: () = msg_send![ns_window, setStyleMask: BORDERLESS_PANEL];
+            }
         }
     }
 

@@ -29,7 +29,7 @@ use objc2_core_graphics::{
 };
 use serde_json::Value;
 
-use super::capture::{FrameCounts, MacCapture};
+use super::capture::{FrameCounts, MacCapture, PICTURES_TAKEN};
 use super::display::main_display;
 use super::elements::{element_at, focus, foreground, system_wide_focus};
 use super::input::Injector;
@@ -1014,6 +1014,10 @@ const CHANGE_DEADLINE: Duration = Duration::from_millis(1500);
 /// The pause after each change, in turn: quick changes, and ones after a still screen.
 const TOGGLE_GAPS_MS: [u64; 8] = [16, 40, 120, 300, 600, 16, 900, 250];
 
+/// Stillness after which `ScreenFeed` glances at the screen least often.
+const LONG_STILLNESS: Duration = Duration::from_secs(12);
+const LONG_STILL_CHANGES: usize = 4;
+
 /// The pad state a BGRA pixel shows, by its strongest channel: 0 blue, 1 red, 2 green.
 pub(super) fn pad_state_of(pixel: [u8; 4]) -> usize {
     let [blue, green, red, _] = pixel;
@@ -1181,6 +1185,8 @@ struct CheckTally {
     /// Agent answers, after the screen settled, that showed the pad as it was before the change.
     stale_answers: usize,
     answers: usize,
+    /// Pictures taken apart from the stream: full, small, small after a stall.
+    pictures: [u32; 3],
     own: Duration,
     server: Duration,
     seconds: f64,
@@ -1200,7 +1206,7 @@ impl CheckTally {
              of {all_new_quick} after a short pause and {new_paused} of {all_new_paused} after 300 ms or more, back \
              to the colour two changes earlier {back_quick} of {all_back_quick} and {back_paused} of \
              {all_back_paused}; {} of {} agent answers showed the pad before the change; this process {:.1} % of a \
-             core, WindowServer {:.1} %",
+             core, WindowServer {:.1} %; pictures taken apart from the stream: {} full, {} small, {} after a stall",
             self.clicks_missed,
             self.clicks,
             CLICK_DEADLINE.as_millis(),
@@ -1214,6 +1220,9 @@ impl CheckTally {
             self.answers,
             share(self.own, self.seconds),
             share(self.server, self.seconds),
+            self.pictures[0],
+            self.pictures[1],
+            self.pictures[2],
         )
     }
 }
@@ -1259,6 +1268,22 @@ impl PadRounds {
             }
             pause(index);
         }
+    }
+
+    /// Changes the window makes by itself after [`LONG_STILLNESS`], when `ScreenFeed` glances only every few seconds:
+    /// how long each took to reach the viewer, `None` for longer than [`WAIT`].
+    fn changes_after_long_stillness(&mut self, trace: &ViewerTrace) -> Vec<Option<Duration>> {
+        (0..LONG_STILL_CHANGES)
+            .map(|_| {
+                thread::sleep(LONG_STILLNESS);
+                let state = (self.states[0] + 1) % 3;
+                let sent = Instant::now();
+                self.window.command(&format!("pad {state}"));
+                self.window.next("painted");
+                self.changed_to(state);
+                trace.wait_for(sent, state, WAIT).map(|at| at - sent)
+            })
+            .collect()
     }
 
     /// `count` changes the window makes by itself, through all three colours, each also as an agent's answer.
@@ -1378,13 +1403,43 @@ fn separate_pictures_of_a_still_screen_match_the_stream() {
 }
 
 /// The processor time of this process and of WindowServer, as shares of one core, over `seconds` of a still screen.
-fn still_screen_cost(seconds: u64) -> (f64, f64) {
-    let (own, server) = (own_processor_time(), processor_time_of("WindowServer"));
+/// The pictures taken apart from the stream so far: full, small, and small ones after a stall.
+fn pictures_taken() -> [u32; 3] {
+    [
+        &PICTURES_TAKEN.full,
+        &PICTURES_TAKEN.small,
+        &PICTURES_TAKEN.after_stall,
+    ]
+    .map(|n| n.load(Ordering::Relaxed))
+}
+
+/// Pictures taken apart from the stream since `before`, per second over `seconds`.
+fn pictures_per_second(before: [u32; 3], seconds: f64) -> String {
+    let [full, small, after_stall] = pictures_taken();
+    let rate = |now: u32, then: u32| f64::from(now - then) / seconds;
+    format!(
+        "pictures per second: {:.2} full, {:.2} small, {:.2} after a stall",
+        rate(full, before[0]),
+        rate(small, before[1]),
+        rate(after_stall, before[2])
+    )
+}
+
+/// The processor time of this process and of WindowServer, as shares of one core, and the pictures taken, over
+/// `seconds` of a still screen.
+fn still_screen_cost(seconds: u64) -> String {
+    let (own, server, pictures) = (
+        own_processor_time(),
+        processor_time_of("WindowServer"),
+        pictures_taken(),
+    );
     thread::sleep(Duration::from_secs(seconds));
     let share = |time: Duration| 100.0 * time.as_secs_f64() / seconds as f64;
-    (
+    format!(
+        "this process {:.2} % of a core, WindowServer {:.2} %; {}",
         share(own_processor_time() - own),
         share(processor_time_of("WindowServer") - server),
+        pictures_per_second(pictures, seconds as f64)
     )
 }
 
@@ -1397,7 +1452,7 @@ fn still_screen_cost(seconds: u64) -> (f64, f64) {
 fn every_change_reaches_the_viewer_and_the_agent() {
     const ROUNDS: usize = 4;
     const PER_ROUND: usize = 25;
-    const STILL_SECONDS: u64 = 5;
+    const STILL_SECONDS: u64 = 20;
     require_disposable_mac();
     let display = main_display().expect("the main display");
     let window = TestWindow::open();
@@ -1423,35 +1478,50 @@ fn every_change_reaches_the_viewer_and_the_agent() {
         (Capturing::Checked, CheckTally::default()),
     ];
     let mut still = Vec::new();
+    let mut long_still = Vec::new();
     for round in 0..ROUNDS {
         for (capturing, tally) in &mut tallies {
             let trace = ViewerTrace::new(probe);
             let running = Running::start(*capturing, &display, &trace);
-            let (own, server, started) = (
+            let (own, server, started, pictures) = (
                 own_processor_time(),
                 processor_time_of("WindowServer"),
                 Instant::now(),
+                pictures_taken(),
             );
             rounds.clicks(&running, &trace, PER_ROUND, tally);
             rounds.changes(&running, &trace, PER_ROUND, tally);
+            for (sum, (now, then)) in tally
+                .pictures
+                .iter_mut()
+                .zip(pictures_taken().into_iter().zip(pictures))
+            {
+                *sum += now - then;
+            }
             tally.own += own_processor_time() - own;
             tally.server += processor_time_of("WindowServer") - server;
             tally.seconds += started.elapsed().as_secs_f64();
             if round == 0 {
                 still.push((*capturing, still_screen_cost(STILL_SECONDS)));
+                if *capturing == Capturing::Checked {
+                    long_still.extend(rounds.changes_after_long_stillness(&trace));
+                }
             }
             running.stop();
         }
     }
-    for (capturing, (own, server)) in still {
+    for (capturing, cost) in still {
         report(format!(
-            "{capturing:?}, still screen with a viewer for {STILL_SECONDS} s: this process {own:.2} % of a core, \
-             WindowServer {server:.2} %"
+            "{capturing:?}, still screen with a viewer for {STILL_SECONDS} s: {cost}"
         ));
     }
     for (capturing, tally) in &mut tallies {
         report(tally.describe(*capturing));
     }
+    report(format!(
+        "Checked, changes without input after {} s of stillness: change to frame {long_still:?}",
+        LONG_STILLNESS.as_secs()
+    ));
     let checked = &tallies[1].1;
     assert_eq!(
         (

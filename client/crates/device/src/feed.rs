@@ -5,8 +5,9 @@
 //! and agent would go on seeing a picture that is no longer there. So the newest frame is compared with a picture
 //! taken apart from the capture (`CaptureStream::picture_now`) once after injected input, when the screen was still
 //! for [`RECHECK_AFTER`], and before every agent answer. While a viewer watches a still screen, small pictures
-//! (`CaptureStream::small_picture`) are taken at [`FIRST_GLANCES`] after the newest frame and then every
-//! [`GLANCE_EVERY`]; when one differs from the one before and no frame explains it, the full comparison runs.
+//! (`CaptureStream::small_picture`) are taken at [`FIRST_GLANCES`] after the newest frame, then every [`GLANCE_EVERY`],
+//! and every [`GLANCE_EVERY_WHEN_STILL`] once the screen was still for [`STILL_FOR`]; when one differs from the one
+//! before and no frame explains it, the full comparison runs.
 use std::mem;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
@@ -30,8 +31,14 @@ const LINGER: Duration = Duration::from_secs(10);
 const RECHECK_AFTER: Duration = Duration::from_millis(100);
 /// While a viewer watches, the small pictures taken this long after the newest frame …
 const FIRST_GLANCES: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(300)];
-/// … and then at this interval, as long as no frame arrives.
+/// … then at this interval …
 const GLANCE_EVERY: Duration = Duration::from_secs(1);
+/// … until the screen has been still this long, …
+const STILL_FOR: Duration = Duration::from_secs(10);
+/// … and from then on at this one.
+const GLANCE_EVERY_WHEN_STILL: Duration = Duration::from_secs(3);
+/// Taking a picture apart from the stream makes it deliver a frame of what it missed, within this time.
+const BROUGHT_WITHIN: Duration = Duration::from_millis(100);
 /// The longest the glancing thread sleeps before it looks whether the viewer is still there.
 const VIEWER_CHECK: Duration = Duration::from_millis(100);
 
@@ -385,20 +392,21 @@ impl ScreenFeed {
     /// Takes a small picture, and runs the full comparison when it differs from the last one while no frame
     /// arrived in between: a change the stream did not report.
     fn glance(&self, glances: &mut Glances, arrivals: u64) {
+        let started = Instant::now();
         let small = match &self.lock().stream {
             Some((stream, _)) => stream.small_picture(),
             None => return,
         };
         // A glance that fails is like none: the stream's own frames remain.
         let Ok(Some(small)) = small else {
-            glances.taken(None, arrivals);
+            glances.taken(None, arrivals, started);
             return;
         };
         if glances.is_unexplained(&small, arrivals) {
             let _checking = self.checking.lock().unwrap_or_else(PoisonError::into_inner);
             self.compare_with_picture().ok();
         }
-        glances.taken(Some(small), arrivals);
+        glances.taken(Some(small), arrivals, started);
     }
 
     /// When the newest frame arrived, and how many frames did so far.
@@ -473,44 +481,71 @@ impl ScreenFeed {
 struct Glances {
     last: Option<Arc<dyn CapturedFrame>>,
     /// The frames that had arrived when the last picture was taken.
-    arrivals_then: u64,
-    last_at: Option<Instant>,
-    /// Pictures taken since the newest frame arrived.
+    arrivals_at_last: u64,
+    last_started: Option<Instant>,
+    /// The frames the schedule has seen, and when the newest of them that restarted it arrived.
+    frames_seen: u64,
+    frame_at: Option<Instant>,
+    /// Pictures taken since that frame.
     since_frame: usize,
 }
 
 impl Glances {
-    /// When the next picture is due, given the newest frame's arrival and the frames so far.
+    /// When the next picture is due, given the newest frame's arrival and the frames so far. A frame that the last
+    /// picture made the stream deliver does not restart the schedule: on a still screen that would repeat for ever.
     fn next_at(&mut self, arrived_at: Option<Instant>, arrivals: u64) -> Instant {
-        if arrivals != self.arrivals_then {
-            self.since_frame = 0;
+        if arrivals != self.frames_seen {
+            self.frames_seen = arrivals;
+            if !self.brought_by_last(arrived_at) {
+                self.frame_at = arrived_at;
+                self.since_frame = 0;
+            }
         }
-        let first = arrived_at
+        let first = self
+            .frame_at
             .zip(FIRST_GLANCES.get(self.since_frame))
             .map(|(arrived, after)| arrived + *after);
-        match (first, self.last_at) {
+        match (first, self.last_started) {
             (Some(due), _) => due,
-            (None, Some(last)) => last + GLANCE_EVERY,
+            (None, Some(last)) => last + self.interval_after(last),
             (None, None) => Instant::now(),
+        }
+    }
+
+    fn interval_after(&self, last: Instant) -> Duration {
+        let still_for = self
+            .frame_at
+            .map_or(Duration::MAX, |frame| last.saturating_duration_since(frame));
+        if still_for >= STILL_FOR {
+            GLANCE_EVERY_WHEN_STILL
+        } else {
+            GLANCE_EVERY
+        }
+    }
+
+    fn brought_by_last(&self, arrived_at: Option<Instant>) -> bool {
+        match (self.last_started, arrived_at) {
+            (Some(started), Some(arrived)) => {
+                arrived >= started && arrived < started + BROUGHT_WITHIN
+            }
+            _ => false,
         }
     }
 
     /// Whether `small` shows a change that no frame since the last picture accounts for.
     fn is_unexplained(&self, small: &Arc<dyn CapturedFrame>, arrivals: u64) -> bool {
-        arrivals == self.arrivals_then
+        arrivals == self.arrivals_at_last
             && self
                 .last
                 .as_ref()
                 .is_some_and(|last| !changed_tiles(&last.frame(), &small.frame()).is_empty())
     }
 
-    fn taken(&mut self, small: Option<Arc<dyn CapturedFrame>>, arrivals: u64) {
-        if arrivals != self.arrivals_then {
-            self.since_frame = 0;
-        }
+    /// Notes a picture started at `started`, when `arrivals` frames had arrived.
+    fn taken(&mut self, small: Option<Arc<dyn CapturedFrame>>, arrivals: u64, started: Instant) {
         self.last = small;
-        self.arrivals_then = arrivals;
-        self.last_at = Some(Instant::now());
+        self.arrivals_at_last = arrivals;
+        self.last_started = Some(started);
         self.since_frame += 1;
     }
 }
@@ -548,4 +583,48 @@ impl SettleRule {
 pub(crate) enum Settled {
     Quiet,
     StillChanging,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    /// Takes the pictures `Glances` asks for until `until`, with no frame after the one at `frame_at`; returns
+    /// their times as milliseconds after that frame.
+    fn schedule(glances: &mut Glances, frame_at: Instant, until: Duration) -> Vec<u128> {
+        let mut taken = Vec::new();
+        loop {
+            let due = glances.next_at(Some(frame_at), 1);
+            if due > frame_at + until {
+                return taken;
+            }
+            glances.taken(None, 1, due);
+            taken.push((due - frame_at).as_millis());
+        }
+    }
+
+    #[test]
+    fn a_still_screen_is_glanced_at_ever_less_often() {
+        let frame_at = Instant::now();
+        let taken = schedule(&mut Glances::default(), frame_at, Duration::from_secs(17));
+        assert_eq!(
+            taken,
+            vec![
+                100, 300, 1300, 2300, 3300, 4300, 5300, 6300, 7300, 8300, 9300, 10300, 13300, 16300
+            ]
+        );
+    }
+
+    #[test]
+    fn a_frame_a_picture_brought_along_keeps_the_schedule_and_another_restarts_it() {
+        let frame_at = Instant::now();
+        let mut glances = Glances::default();
+        schedule(&mut glances, frame_at, 300 * MS);
+        let brought = frame_at + 320 * MS;
+        assert_eq!(glances.next_at(Some(brought), 2), frame_at + 1300 * MS);
+        let other = frame_at + 900 * MS;
+        assert_eq!(glances.next_at(Some(other), 3), other + 100 * MS);
+    }
 }

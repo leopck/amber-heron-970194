@@ -20,37 +20,12 @@ mod imp {
     use std::ffi::c_void;
 
     use gpui::{Bounds, Pixels, Point, Window, point, px, size};
-    use objc2::encode::{Encode, Encoding};
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     use super::{TopWindow, WindowId};
-    use crate::devices::native;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct CgPoint {
-        x: f64,
-        y: f64,
-    }
-
-    // SAFETY: the layout of CGPoint / NSPoint: two doubles.
-    unsafe impl Encode for CgPoint {
-        const ENCODING: Encoding = Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct CgRect {
-        origin: CgPoint,
-        size: CgPoint,
-    }
-
-    // SAFETY: the layout of CGRect / NSRect: an origin and a size of two doubles each.
-    unsafe impl Encode for CgRect {
-        const ENCODING: Encoding = Encoding::Struct("CGRect", &[CgPoint::ENCODING, Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING])]);
-    }
+    use crate::devices::native::{self, CgPoint, CgRect};
 
     /// The window's content area on the screen as AppKit reports it, in window pixels from the primary display's top
     /// left (Cocoa counts from its bottom, `primary_height` up).

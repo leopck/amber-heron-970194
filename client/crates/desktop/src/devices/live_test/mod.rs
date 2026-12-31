@@ -48,6 +48,8 @@ const TARGET_COLOR: u32 = 0xff00ff;
 const COLOR_TOLERANCE: u8 = 48;
 /// A frame of `show`, in window pixels from the primary display's top left, away from the question and indicator.
 const MARK: (f32, f32, f32, f32) = (120., 520., 260., 90.);
+/// A point this far below the display's top edge lies in the menu bar on macOS.
+const TOP_EDGE: f32 = 8.;
 /// Where the indicator's middle is, below the display's top edge.
 const INDICATOR_MIDDLE: f32 = 60.;
 /// How far, in window pixels, an overlay window's edges may be from where it should stand.
@@ -232,7 +234,11 @@ impl Desk {
         self.overlay.update(cx, |overlay, cx| overlay.show("Overlay live test".into(), vec![mark], cx));
         self.bring_target_to_front(cx).await;
         let edge = self.places.mark_edge();
-        let mut checks = vec![self.expect_top(cx, "the system sends a click on a frame of show to the window below", edge, Expected::Target)];
+        let top = point(self.places.display.center().x, self.places.display.origin.y + px(TOP_EDGE));
+        let mut checks = vec![
+            self.expect_top(cx, "the system sends a click on a frame of show to the window below", edge, Expected::Target),
+            self.expect_top(cx, "the frames of show leave the top edge of the display (the menu bar on macOS) clickable", top, Expected::NotOverlay),
+        ];
         let clicks = self.target_state(cx, |target| target.clicks);
         os::click(edge, self.scale);
         cx.background_executor().timer(SETTLE).await;
@@ -469,6 +475,7 @@ impl Desk {
         let passed = match (expected, top) {
             (Expected::Target, Some(top)) => Some(top.id) == target,
             (Expected::Overlay, Some(TopWindow { id, own })) => own && Some(id) != target,
+            (Expected::NotOverlay, Some(TopWindow { id, own })) => !own || Some(id) == target,
             (_, None) => false,
         };
         Check::new(name, passed, || format!("at {at:?} the system names {top:?}; the test window is {target:?}"))
@@ -574,6 +581,9 @@ enum Expected {
     Target,
     /// One of the overlay's windows, above the test window.
     Overlay,
+    /// Whatever the system has there without the overlay (the menu bar on macOS, the test window on Windows): the
+    /// overlay lets the click through.
+    NotOverlay,
 }
 
 /// The answer a click gave the question.
