@@ -4,6 +4,7 @@
 //! desktop programs and Store apps alike, by the names a person sees. Nothing else can be started this way: no paths,
 //! no command lines, no other kinds of address.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -25,6 +26,26 @@ const SIGDN_PARENT_RELATIVE_PARSING: SIGDN = SIGDN(0x8001_8001_u32 as i32);
 const SHELL_EXECUTE_OK: isize = 32;
 /// The longest an `open` waits for the shell, which can hang on a broken shell extension.
 const SHELL_DEADLINE: Duration = Duration::from_secs(15);
+/// At most this many threads wait on the shell at once; a shell that hangs for good must not collect threads.
+const MAX_SHELL_THREADS: usize = 2;
+/// Shell threads that have not ended yet, abandoned ones included.
+static SHELL_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts a shell thread from its start until it ends, however it ends.
+struct ShellThread;
+
+impl ShellThread {
+    fn claim() -> Option<Self> {
+        let claimed = SHELL_THREADS.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_SHELL_THREADS).then_some(n + 1));
+        claimed.ok().map(|_| ShellThread)
+    }
+}
+
+impl Drop for ShellThread {
+    fn drop(&mut self) {
+        SHELL_THREADS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
@@ -40,6 +61,8 @@ pub enum OpenError {
     TimedOut(Duration),
     #[error("the thread that starts apps ended without an answer")]
     Ended,
+    #[error("the Windows shell is still stuck on earlier requests")]
+    ShellStuck,
 }
 
 pub(super) struct App {
@@ -66,8 +89,10 @@ pub fn open_app(wanted: &str) -> Result<(), OpenError> {
 /// Runs `work` on a fresh single-threaded COM apartment, which the shell needs: its extensions may assume one. Waits
 /// at most [`SHELL_DEADLINE`]; a shell that hangs keeps only that thread.
 pub(super) fn on_shell_thread<T: Send + 'static>(work: impl FnOnce() -> Result<T, OpenError> + Send + 'static) -> Result<T, OpenError> {
+    let claim = ShellThread::claim().ok_or(OpenError::ShellStuck)?;
     let (answer, answered) = mpsc::sync_channel(1);
     std::thread::Builder::new().name("agenthub-open".into()).spawn(move || {
+        let _claim = claim;
         // SAFETY: this thread initialises COM once and uninitialises it after `work`, which drops every COM object.
         let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok() }.map_err(OpenError::from).and_then(|()| {
             let result = work();

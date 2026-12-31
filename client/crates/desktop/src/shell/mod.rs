@@ -11,6 +11,8 @@ pub mod inbox;
 pub mod login;
 pub mod notifications;
 pub mod notify;
+#[cfg(feature = "window-pictures")]
+pub mod pictures;
 pub mod preferences;
 #[cfg(windows)]
 mod registry;
@@ -44,6 +46,9 @@ pub struct Options {
     pub data_dir: Option<PathBuf>,
     /// `--background`: started at sign-in on Windows; stay in the tray.
     pub background: bool,
+    /// `--close-windows-after <seconds>`: closes every window after that time, as the person closing them would,
+    /// to measure the app idling in the menu bar or notification area.
+    pub close_windows_after: Option<std::time::Duration>,
 }
 
 /// Whether the main window should open now.
@@ -103,6 +108,9 @@ pub fn start_with(cx: &mut App, options: Options) -> Result<Start, StartError> {
     }
     cx.observe_global::<Session>(show_unread).detach();
     session::restore_saved(on_event, cx);
+    if let Some(delay) = options.close_windows_after {
+        idle::close_windows_after(delay, cx);
+    }
     Ok(if options.background || launched_at_login() { Start::Background } else { Start::OpenWindow })
 }
 
@@ -182,6 +190,7 @@ fn signed_in(cx: &mut App) {
     let Some(client) = Session::client(cx) else { return };
     let settings = device_settings(&cx.global::<AppData>().preferences.device);
     crate::devices::init(client, settings, Rc::new(save_device_settings), cx);
+    notifications::signed_in(cx);
 }
 
 /// Called before the session lets go of its client.
@@ -196,6 +205,7 @@ fn on_event(id: ClientId, event: Event, cx: &mut App) {
         return;
     }
     crate::devices::on_event(&event, cx);
+    crate::chat::on_event(&event, cx);
     match &event {
         Event::SignedOut => session::ended_by_server(cx),
         Event::Connection(ConnectionState::Online) => session::refresh_meta(cx),

@@ -126,6 +126,7 @@ data class Notification(
     val projectId: String?,
     val conversationId: String?,
     val turnId: String?,
+    /** Read, answered or dismissed: nothing is waiting for the person any more. */
     val read: Boolean,
     val createdAtMs: Long,
 )

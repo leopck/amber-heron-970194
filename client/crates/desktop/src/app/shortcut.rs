@@ -22,7 +22,6 @@ pub fn default_hotkey() -> HotKey {
 }
 
 /// The registration, kept for the life of the app; dropping the manager would unregister the shortcut.
-#[expect(dead_code, reason = "used by the Change shortcut control on the Devices page, which DesktopDevices is writing")]
 struct Registered {
     manager: GlobalHotKeyManager,
     current: HotKey,
@@ -36,14 +35,13 @@ impl Global for Registered {}
 pub enum ShortcutError {
     #[error("{0}")]
     System(#[from] global_hotkey::Error),
-    #[expect(dead_code, reason = "used by the Change shortcut control on the Devices page, which DesktopDevices is writing")]
     #[error("the global shortcut was not installed")]
     NotInstalled,
 }
 
-pub fn install(cx: &mut App) -> Result<(), ShortcutError> {
+/// Registers `hotkey` (the saved one, or [`default_hotkey`]) for the life of the app.
+pub fn install(hotkey: HotKey, cx: &mut App) -> Result<(), ShortcutError> {
     let manager = GlobalHotKeyManager::new()?;
-    let hotkey = default_hotkey();
     manager.register(hotkey)?;
     let id = Arc::new(AtomicU32::new(hotkey.id()));
     let (tx, rx) = async_channel::unbounded::<()>();
@@ -64,13 +62,11 @@ pub fn install(cx: &mut App) -> Result<(), ShortcutError> {
 }
 
 /// The shortcut that opens the assistant now.
-#[expect(dead_code, reason = "used by the Change shortcut control on the Devices page, which DesktopDevices is writing")]
 pub fn current(cx: &App) -> Option<HotKey> {
     cx.try_global::<Registered>().map(|r| r.current)
 }
 
 /// Uses `hotkey` instead of the current shortcut. On failure (taken by another app) the old one stays.
-#[expect(dead_code, reason = "used by the Change shortcut control on the Devices page, which DesktopDevices is writing")]
 pub fn change(cx: &mut App, hotkey: HotKey) -> Result<(), ShortcutError> {
     if !cx.has_global::<Registered>() {
         return Err(ShortcutError::NotInstalled);

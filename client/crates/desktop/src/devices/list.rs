@@ -63,6 +63,7 @@ pub fn presence(device: &Device, now_ms: i64) -> String {
         0 => "Last seen just now".to_owned(),
         1..=59 => format!("Last seen {minutes} min ago"),
         60..=1439 => format!("Last seen {} h ago", minutes / 60),
+        1440..=2879 => "Last seen yesterday".to_owned(),
         _ => format!("Last seen {} days ago", minutes / 1440),
     }
 }

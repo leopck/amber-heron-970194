@@ -219,8 +219,44 @@ pub struct Notification {
     pub project_id: Option<String>,
     pub conversation_id: Option<String>,
     pub turn_id: Option<String>,
-    pub read: bool,
+    pub status: NotificationStatus,
     pub created_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum NotificationStatus {
+    Unread,
+    Read,
+    /// A question that was answered with the next message.
+    Answered,
+    Dismissed,
+    Other(String),
+}
+
+impl NotificationStatus {
+    pub fn is_unread(&self) -> bool {
+        *self == NotificationStatus::Unread
+    }
+
+    pub(crate) fn parse(text: &str) -> Self {
+        match text {
+            "unread" => NotificationStatus::Unread,
+            "read" => NotificationStatus::Read,
+            "answered" => NotificationStatus::Answered,
+            "dismissed" => NotificationStatus::Dismissed,
+            other => NotificationStatus::Other(other.to_string()),
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            NotificationStatus::Unread => "unread",
+            NotificationStatus::Read => "read",
+            NotificationStatus::Answered => "answered",
+            NotificationStatus::Dismissed => "dismissed",
+            NotificationStatus::Other(other) => other,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

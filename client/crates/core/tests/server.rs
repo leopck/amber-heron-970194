@@ -5,7 +5,7 @@ use agenthub_testkit as common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agenthub_core::api::{NotificationFilter, Part, PixelFormat, Status};
+use agenthub_core::api::{NotificationFilter, NotificationStatus, Part, PixelFormat, Status};
 use agenthub_core::{ConversationChange, Error, Event, TurnChange};
 use common::{Server, client, client_in, device, sign_in, words};
 
@@ -199,7 +199,7 @@ async fn lists_notifications_and_searches() {
     let hits = client.search("Findable").await.unwrap();
     assert_eq!(hits.iter().map(|h| h.conversation_id.clone()).collect::<Vec<_>>(), [conversation.id]);
     let list = client.notifications(NotificationFilter::All).await.unwrap();
-    assert_eq!(list.unread as usize, list.items.iter().filter(|n| !n.read).count());
+    assert_eq!(list.unread as usize, list.items.iter().filter(|n| n.status.is_unread()).count());
     client.read_all_notifications().await.unwrap();
     assert_eq!(client.notifications(NotificationFilter::Unread).await.unwrap().unread, 0);
 }
@@ -233,4 +233,110 @@ async fn an_interrupted_turn_continues_after_the_server_restarts() {
     });
     assert_eq!(done.0, Status::Done);
     assert!(done.1.starts_with("w001"), "the continued turn answered: {:?}", done.1);
+}
+
+const APNS_TOKEN: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+
+/// The push token the server keeps for a device, read from its database.
+fn stored_push_token(server: &Server, device: &str) -> Option<String> {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let db = rusqlite::Connection::open_with_flags(server.database(), flags).unwrap();
+    db.query_row("SELECT push_token FROM devices WHERE id = ?1", [device], |r| r.get(0)).unwrap()
+}
+
+async fn wait_push_token(server: &Server, device: &str, want: Option<&str>) {
+    for _ in 0..300 {
+        if stored_push_token(server, device).as_deref() == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the server's push token for {device} never became {want:?}: {:?}", stored_push_token(server, device));
+}
+
+fn phone(id: &str) -> agenthub_core::DeviceInfo {
+    let mut info = device(id, "Phone");
+    info.platform = agenthub_core::Platform::Ios;
+    info.push = agenthub_core::PushRegistration::Set(agenthub_core::PushTarget::Apns { token: APNS_TOKEN.into(), sandbox: true });
+    info
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signing_out_makes_the_server_forget_the_push_token() {
+    let server = Server::start();
+    let (client, _events, _) = client(&server, "phone", phone("core-test-phone"));
+    sign_in(&client).await;
+    wait_push_token(&server, "core-test-phone", Some(APNS_TOKEN)).await;
+    client.logout().await.unwrap();
+    wait_push_token(&server, "core-test-phone", None).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_out_while_offline_is_caught_up_after_a_restart() {
+    let mut server = Server::start();
+    let (client, _events, data_dir) = client(&server, "phone", phone("core-test-phone"));
+    sign_in(&client).await;
+    wait_push_token(&server, "core-test-phone", Some(APNS_TOKEN)).await;
+
+    server.kill();
+    client.logout().await.unwrap();
+    assert!(!client.is_signed_in());
+    drop(client);
+    server.start_again();
+    assert_eq!(stored_push_token(&server, "core-test-phone").as_deref(), Some(APNS_TOKEN), "the server heard nothing yet");
+
+    let (_again, _) = client_in(&server, &data_dir, phone("core-test-phone"));
+    wait_push_token(&server, "core-test-phone", None).await;
+    for _ in 0..100 {
+        if !data_dir.join("secrets/push-clear").exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the caught-up sign-out is still pending");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_arrives_once_and_is_marked_answered() {
+    let server = Server::start();
+    let (client, events, _) = client(&server, "a", device("core-test-device-a", "A"));
+    sign_in(&client).await;
+    events.wait_for("the socket", TURN_TIMEOUT, |e| matches!(e, Event::Connection(agenthub_core::ConnectionState::Online)).then_some(()));
+    let project = client.create_project("Questions").await.unwrap();
+    let conversation = client.create_conversation(&project.id, None).await.unwrap();
+    client.send(&conversation.id, "chunks=2 delay=5 e2e:question", &[], &[]).await.unwrap();
+    let question = events.wait_for("the question", TURN_TIMEOUT, |e| match e {
+        Event::Notification(n) if n.conversation_id.as_deref() == Some(conversation.id.as_str()) => Some(n.clone()),
+        _ => None,
+    });
+    assert_eq!(question.status, NotificationStatus::Unread);
+
+    // Reconnecting brings no second copy; a question made while offline arrives after the reconnect, once.
+    client.set_device_connection(false);
+    events.wait_for("the socket to close", TURN_TIMEOUT, |e| matches!(e, Event::Connection(agenthub_core::ConnectionState::Disabled)).then_some(()));
+    let second = client.create_conversation(&project.id, None).await.unwrap();
+    let turn = client.send(&second.id, "chunks=2 delay=5 e2e:question", &[], &[]).await.unwrap();
+    events.wait_for("the offline turn to finish", TURN_TIMEOUT, |e| match e {
+        Event::Turn { turn: t, change: TurnChange::Finished(_), .. } if t.id == turn.id => Some(()),
+        _ => None,
+    });
+    client.set_device_connection(true);
+    let mut seen = Vec::new();
+    events.wait_for("the offline question", TURN_TIMEOUT, |e| match e {
+        Event::Notification(n) => {
+            seen.push(n.id.clone());
+            (n.conversation_id.as_deref() == Some(second.id.as_str())).then_some(())
+        }
+        _ => None,
+    });
+    assert!(!seen.contains(&question.id), "the first question did not arrive again");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Answering it (the next message) marks it answered, and the app hears so.
+    client.send(&conversation.id, "chunks=1 delay=5 Yes", &[], &[]).await.unwrap();
+    let answered = events.wait_for("the question to be answered", TURN_TIMEOUT, |e| match e {
+        Event::Notification(n) if n.id == question.id => Some(n.status.clone()),
+        _ => None,
+    });
+    assert_eq!(answered, NotificationStatus::Answered);
 }

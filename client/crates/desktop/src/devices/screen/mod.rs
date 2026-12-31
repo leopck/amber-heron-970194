@@ -24,6 +24,8 @@ pub fn open_window(device_name: SharedString, target: Platform, cx: &mut App) ->
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions { title: Some(format!("{device_name} — AgentHub").into()), ..Default::default() }),
         focus: true,
+        // A screen being watched keeps its full frame rate while the person works in another window.
+        inactive_frame_interval: None,
         window_min_size: Some(size(px(360.), px(240.))),
         ..Default::default()
     };

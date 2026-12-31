@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use agenthub_core::api::{Account, AccountChoice, Attachment, Model};
 use gpui::{
-    AnyElement, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter, ExternalPaths, FontWeight,
+    AnyElement, AppContext, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter, ExternalPaths, FontWeight,
     InteractiveElement, IntoElement, MouseButton, ParentElement, PathPromptOptions, Render, SharedString,
     StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, deferred, div, prelude::FluentBuilder, px,
 };

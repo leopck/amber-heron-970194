@@ -97,6 +97,14 @@ impl SignInView {
         view
     }
 
+    /// Types made-up values into the fields, for `--shell-pictures`.
+    #[cfg(feature = "window-pictures")]
+    pub fn fill_for_pictures(&mut self, server: &str, username: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.server.update(cx, |input, cx| input.set_value(server.to_owned(), window, cx));
+        self.username.update(cx, |input, cx| input.set_value(username.to_owned(), window, cx));
+        self.address_changed(cx);
+    }
+
     fn signed_out_notice(&self, cx: &App) -> Option<SharedString> {
         match Session::phase(cx) {
             Phase::SignedOut(SignedOutReason::EndedByServer) => Some("The server ended your login. Please sign in again.".into()),

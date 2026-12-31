@@ -15,6 +15,7 @@ import com.agenthub.core.HubDeviceInfo
 import com.agenthub.core.HubEvent
 import com.agenthub.core.HubEventListener
 import com.agenthub.core.HubNotification
+import com.agenthub.core.HubNotificationStatus
 import com.agenthub.core.HubPart
 import com.agenthub.core.HubPartKind
 import com.agenthub.core.HubPlatform
@@ -297,7 +298,8 @@ private fun HubAccount.toKit() = Account(id, provider, label, model, models.map 
 private fun HubProject.toKit() = Project(id, name, description, color, updatedAt, conversationCount.toInt())
 private fun HubConversation.toKit() = Conversation(id, projectId, title, createdAt, updatedAt, turnCount?.toInt(), lastPrompt)
 private fun HubAttachment.toKit() = Attachment(id, name, size.toLong(), url, previewUrl)
-private fun HubNotification.toKit() = Notification(id, kind, title, body, projectId, conversationId, turnId, read, createdAt)
+private fun HubNotification.toKit() =
+    Notification(id, kind, title, body, projectId, conversationId, turnId, read = status != HubNotificationStatus.Unread, createdAt)
 private fun HubSessionInfo.toKit() = SessionInfo(id.toLong(), from, when (kind) {
     HubSessionKind.VIEW -> SessionKind.View
     HubSessionKind.CONTROL -> SessionKind.Control

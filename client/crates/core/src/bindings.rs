@@ -563,8 +563,17 @@ pub struct HubNotification {
     pub project_id: Option<String>,
     pub conversation_id: Option<String>,
     pub turn_id: Option<String>,
-    pub read: bool,
+    pub status: HubNotificationStatus,
     pub created_at: i64,
+}
+
+#[derive(uniffi::Enum)]
+pub enum HubNotificationStatus {
+    Unread,
+    Read,
+    Answered,
+    Dismissed,
+    Other { name: String },
 }
 
 impl From<api::Notification> for HubNotification {
@@ -577,7 +586,13 @@ impl From<api::Notification> for HubNotification {
             project_id: n.project_id,
             conversation_id: n.conversation_id,
             turn_id: n.turn_id,
-            read: n.read,
+            status: match n.status {
+                api::NotificationStatus::Unread => HubNotificationStatus::Unread,
+                api::NotificationStatus::Read => HubNotificationStatus::Read,
+                api::NotificationStatus::Answered => HubNotificationStatus::Answered,
+                api::NotificationStatus::Dismissed => HubNotificationStatus::Dismissed,
+                api::NotificationStatus::Other(name) => HubNotificationStatus::Other { name },
+            },
             created_at: n.created_at,
         }
     }

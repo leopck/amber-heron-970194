@@ -2,7 +2,6 @@
 //! runtime, so it can be awaited from any executor (gpui's, Swift's, Kotlin's).
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -26,14 +25,12 @@ use crate::net::http::{EventSink, Http};
 use crate::secret::{FileSecretStore, SecretStore};
 use crate::store::Store;
 use crate::turns::{self, LiveTurn, turns_from_json};
-use crate::{download, upload};
+use crate::{download, notifications, upload};
 use crate::wire;
 
 /// Turns per page, as the web reads them.
 const PAGE: usize = 30;
 const WORKER_THREADS: usize = 2;
-/// How long signing out waits for the server to hear that this device wants no more pushes.
-const CLEAR_PUSH_WAIT: Duration = Duration::from_millis(300);
 
 /// Cheap to clone; every clone is the same client. Dropping the last one stops its threads.
 #[derive(Clone)]
@@ -113,7 +110,9 @@ impl Client {
         let secrets: Arc<dyn SecretStore> =
             config.secrets.clone().unwrap_or_else(|| Arc::new(FileSecretStore::new(config.data_dir.join("secrets"))));
         let credentials = Arc::new(Credentials::load(secrets)?);
-        let events: EventSink = Arc::new(events);
+        let app_events: EventSink = Arc::new(events);
+        let notified = Arc::new(std::sync::OnceLock::new());
+        let events = notifications::filtered(app_events.clone(), notified.clone());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(WORKER_THREADS)
             .thread_name("agenthub")
@@ -123,7 +122,8 @@ impl Client {
         let store = Store::open(&config.data_dir.join("store.sqlite"))?;
         let socket = DeviceSocket::start(config.server, config.device, credentials, events.clone(), runtime.handle().clone());
         let images = Images::new(http.clone(), config.data_dir.join("images"));
-        let live = Arc::new(LiveContext { http, store, events, following: Following::default() });
+        let _ = notified.set((http.clone(), store.clone()));
+        let live = Arc::new(LiveContext { http, store, events: app_events, following: Following::default() });
         let shared = Arc::new(Shared { live, socket, images });
         Ok(Self { inner: Arc::new(Inner { runtime: Some(runtime), shared }) })
     }
@@ -192,7 +192,10 @@ impl Client {
     pub async fn logout(&self) -> Result<()> {
         let shared = self.shared();
         self.spawn(async move {
-            shared.socket.clear_push(CLEAR_PUSH_WAIT).await;
+            // The device connects once more with this login to say `push: null`, now or as soon as it can.
+            if let Some(session) = shared.http().credentials().session_value() {
+                shared.http().credentials().set_pending_push_clear(Some(&session))?;
+            }
             if let Err(e) = shared.http().post::<Value>("/api/auth/logout", &json!({})).await {
                 log::info!("the server did not hear the logout: {e}");
             }
@@ -432,6 +435,8 @@ impl Client {
             let turn = LiveTurn::from_json(&answer)?.turn().clone();
             shared.on_blocking(move |store| store.save_turns(&[answer])).await?;
             shared.follow_running(std::slice::from_ref(&turn));
+            // A message answers the conversation's open questions: the app hears they changed.
+            notifications::spawn_catch_up(shared.http().clone(), shared.store().clone(), shared.live.events.clone());
             Ok(turn)
         })
         .await

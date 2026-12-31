@@ -16,7 +16,8 @@ use super::hosting::windows::{IndicatorView, MarksView, QuestionView};
 use super::hosting::{DesktopOverlay, OverlayState};
 use super::screen::synthetic::{DesktopPainter, SyntheticScreen};
 use super::state::{DevicesState, HostState};
-use super::{DeviceSettings, assistant, page, screen};
+use super::assistant::bar::{self, BarKeyboard};
+use super::{DeviceSettings, page, screen};
 use crate::pictures::Pictures;
 use crate::theme::{Mode, Theme};
 
@@ -155,7 +156,7 @@ async fn take_pictures(state: &Entity<DevicesState>, pictures: &Pictures, cx: &m
     refused_window
         .update(cx, |view, _, cx| view.refused("Turn on \u{201c}Allow control\u{201d} on Pixel 9 first".into(), cx))
         .map_err(|e| format!("{e:#}"))?;
-    cx.update(|cx| assistant::bar::toggle(state, cx));
+    cx.update(|cx| bar::show(state, BarKeyboard::Leave, cx));
     cx.background_executor().timer(SETTLE).await;
     let bar = cx.update(|cx| state.read(cx).assistant.read(cx).bar()).ok_or("the assistant bar did not open")?;
     let mut shots: Vec<(AnyWindowHandle, &str)> =
@@ -218,7 +219,11 @@ fn overlay_windows(cx: &mut App) -> Vec<(AnyWindowHandle, &'static str)> {
 fn save_all(shots: &[(AnyWindowHandle, &str)], pictures: &Pictures, cx: &mut AsyncApp) -> Result<(), String> {
     for (window, name) in shots {
         window
-            .update(cx, |_, window, _| pictures.save(window, name))
+            .update(cx, |_, window, cx| {
+                // Windows behind other apps' windows are not redrawn by themselves; draw the newest state now.
+                window.draw(cx).clear(cx);
+                pictures.save(window, name)
+            })
             .map_err(|e| format!("{name}: {e:#}"))?
             .map_err(|e| format!("{name}: {e}"))?;
     }

@@ -18,9 +18,11 @@ use crate::keys::KeyCode;
 use crate::overlay::{ConfirmReply, Overlay, Question};
 use crate::person::Guard;
 use crate::person::PersonMonitor;
-use crate::plan::{Checkpoint, Context, Pauses, Plan, Step, act_question, key_risks, press_risk};
+use crate::plan::{
+    Checkpoint, Context, Pauses, Plan, Step, act_question, agent_confirmed, key_risks, press_risk,
+};
 use crate::platform::{Foreground, OsInput, Permission, Platform};
-use crate::prompts::{AGENT_NAME_MAX_CHARS, TASK_MAX_CHARS, one_line};
+use crate::prompts::{self, AGENT_NAME_MAX_CHARS, TASK_MAX_CHARS, one_line};
 
 /// How often a wait for the person's answer looks whether the call was stopped meanwhile.
 const ANSWER_CHECK: Duration = Duration::from_millis(20);
@@ -119,7 +121,9 @@ impl Calls {
         self.require(Permission::ScreenCapture)?;
         self.require(Permission::Control)?;
         let feed = self.feed.begin_call()?;
-        let focus = self.platform.focus()?;
+        // Without the focus the plan recognises less in advance; every press, Enter and Space still has a checkpoint,
+        // which asks when it cannot see either.
+        let focus = self.platform.focus().unwrap_or_default();
         let plan = {
             let elements = self.elements.lock().unwrap_or_else(PoisonError::into_inner);
             Plan::new(
@@ -128,6 +132,7 @@ impl Calls {
                     elements: &elements,
                     focus: &focus,
                     display: &feed.display,
+                    agent_confirmed: agent_confirmed(confirm),
                 },
                 self.timing.pauses,
             )?
@@ -251,7 +256,7 @@ impl Calls {
         interrupt: &Arc<Interrupt>,
     ) -> Result<()> {
         let new: Vec<String> = self
-            .risks_now(checkpoint)?
+            .risks_now(checkpoint, agent_confirmed(confirm))
             .into_iter()
             .filter(|risk| !allowed.contains(risk))
             .collect();
@@ -272,17 +277,24 @@ impl Calls {
         Ok(())
     }
 
-    fn risks_now(&self, checkpoint: &Checkpoint) -> Result<Vec<String>> {
-        let focus = self.platform.focus()?;
-        Ok(match checkpoint {
-            Checkpoint::Press { at } => self
-                .platform
-                .element_at(*at)?
-                .and_then(|element| press_risk(&element, &focus))
-                .into_iter()
-                .collect(),
-            Checkpoint::Key { key, typed } => key_risks(*key, typed, &focus),
-        })
+    /// What the checkpoint's press or key would do now. When the device cannot look, that is itself the risk: the
+    /// step must not run unasked.
+    fn risks_now(&self, checkpoint: &Checkpoint, agent_confirmed: bool) -> Vec<String> {
+        let cannot_see = |error: DeviceError| vec![prompts::cannot_see(&error.to_string())];
+        let focus = match self.platform.focus() {
+            Ok(focus) => focus,
+            Err(error) => return cannot_see(error),
+        };
+        match checkpoint {
+            Checkpoint::Press { at } => match self.platform.element_at(*at) {
+                Ok(element) => element
+                    .and_then(|e| press_risk(e.role, &e.label, &focus, agent_confirmed))
+                    .into_iter()
+                    .collect(),
+                Err(error) => cannot_see(error),
+            },
+            Checkpoint::Key { key, typed } => key_risks(*key, typed, &focus, agent_confirmed),
+        }
     }
 
     fn answer(

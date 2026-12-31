@@ -48,8 +48,10 @@ final class Pad: NSView {
         window?.makeFirstResponder(self)
         dragged = false
         pressed.toggle()
-        needsDisplay = true
-        emit(["ev": "down", "pressed": pressed].merging(location(event)) { a, _ in a })
+        // Drawn and handed to the window server now, so "down" means the new colour is on its way to the screen.
+        display()
+        CATransaction.flush()
+        emit(["ev": "down", "pressed": pressed, "active": NSApp.isActive].merging(location(event)) { a, _ in a })
     }
 
     override func mouseDragged(with event: NSEvent) { dragged = true }
@@ -97,7 +99,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     let send = NSButton(title: "Send", target: nil, action: nil)
     var animation: Timer?
 
+    /// Keeps macOS from napping this app when another one is in front, which would hold back its drawing.
+    var awake: NSObjectProtocol?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        awake = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "device tests")
         window.title = "AgentHub device test"
         window.level = .floating
         let content = window.contentView!

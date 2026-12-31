@@ -43,6 +43,13 @@ impl NotificationsPage {
         page
     }
 
+    /// A list of made-up notifications that never reloads, for `--shell-pictures`.
+    #[cfg(feature = "window-pictures")]
+    pub fn with_items(items: Vec<Notification>, cx: &mut Context<Self>) -> Self {
+        let session = cx.observe_global::<Session>(|_, _| {});
+        Self { list: List::Loaded(items), shown_unread: Session::unread(cx), loading: None, _session: session }
+    }
+
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.shown_unread = Session::unread(cx);
         let Some(client) = Session::client(cx) else { return };
@@ -72,6 +79,7 @@ impl NotificationsPage {
     fn row(&self, index: usize, notification: &Notification, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx).clone();
         let target = notifications::target_of(notification);
+        let unread = notification.status.is_unread();
         div()
             .id(("notification", index))
             .flex()
@@ -80,8 +88,8 @@ impl NotificationsPage {
             .rounded(px(10.))
             .border_1()
             .border_color(t.border)
-            .bg(if notification.read { t.bg } else { t.bg_2 })
-            .child(div().pt(px(6.)).w(px(8.)).when(!notification.read, |d| d.child(dot(t.accent))))
+            .bg(if unread { t.bg_2 } else { t.bg })
+            .child(div().pt(px(6.)).w(px(8.)).when(unread, |d| d.child(dot(t.accent))))
             .child(
                 div()
                     .flex()
@@ -91,7 +99,7 @@ impl NotificationsPage {
                     .child(
                         div()
                             .text_size(px(size::BODY))
-                            .font_weight(if notification.read { FontWeight::NORMAL } else { FontWeight::SEMIBOLD })
+                            .font_weight(if unread { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
                             .text_color(t.text)
                             .child(notification.title.clone()),
                     )

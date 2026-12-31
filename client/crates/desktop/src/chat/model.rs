@@ -121,6 +121,20 @@ impl ConversationModel {
         cx.notify();
     }
 
+    /// Shows no conversation.
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.generation += 1;
+        self.source = None;
+        self.slots.clear();
+        self.loading.clear();
+        self.states.clear();
+        self.context = PrepareContext::default();
+        self.visible = (usize::MAX, usize::MAX);
+        self.index = IndexStatus::Ready;
+        self.view.update(cx, |view, cx| view.reset(Vec::new(), cx));
+        cx.notify();
+    }
+
     /// Reads the list of turns again, after the client stored more of the conversation's history.
     pub fn refresh_index(&mut self, cx: &mut Context<Self>) {
         self.fetch_index(cx);
@@ -145,10 +159,10 @@ impl ConversationModel {
         let index = match index {
             Ok(index) => index,
             Err(e) => {
+                log::warn!("the conversation's turns could not be listed: {e}");
                 if self.view.read(cx).turn_count() == 0 {
                     self.index = IndexStatus::Failed(e.0.into());
                 }
-                log::warn!("the conversation's turns could not be listed: {e}");
                 cx.notify();
                 return;
             }

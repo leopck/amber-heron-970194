@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
@@ -57,7 +58,13 @@ pub enum UiaError {
     Ended,
     #[error("an app did not answer UI Automation within {0:?}")]
     TimedOut(Duration),
+    #[error("UI Automation is unavailable: earlier requests are still stuck in an app that does not answer")]
+    Stuck,
 }
+
+/// At most this many UI Automation threads exist at once, the current one included. Each abandoned one waits inside an
+/// app that hangs; beyond this, elements are reported unavailable until one of them returns.
+const MAX_THREADS: usize = 3;
 
 /// The longest a caller waits for the elements of the app in front; windows are read one by one, each bounded by the
 /// transaction timeout, so a slow but working app still fits.
@@ -73,6 +80,8 @@ type Job = Box<dyn FnOnce(Result<&Session, &windows::core::Error>) + Send>;
 pub struct Automation {
     /// The current thread's queue; shared so a caller that gave up can tell whether it is still the current one.
     jobs: Mutex<Option<Arc<mpsc::Sender<Job>>>>,
+    /// UI Automation threads that have not ended yet, abandoned ones included.
+    threads: Arc<AtomicUsize>,
 }
 
 impl Automation {
@@ -104,7 +113,8 @@ impl Automation {
         let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
         let sender = match jobs.as_ref() {
             Some(sender) => Arc::clone(sender),
-            None => Arc::clone(jobs.insert(Arc::new(start_thread()?))),
+            None if self.threads.load(Ordering::Acquire) >= MAX_THREADS => return Err(UiaError::Stuck),
+            None => Arc::clone(jobs.insert(Arc::new(start_thread(Arc::clone(&self.threads))?))),
         };
         if sender.send(job).is_err() {
             *jobs = None;
@@ -131,9 +141,23 @@ impl Automation {
     }
 }
 
-fn start_thread() -> Result<mpsc::Sender<Job>, UiaError> {
+/// Counts a UI Automation thread from its start until it ends, however it ends.
+struct ThreadCount(Arc<AtomicUsize>);
+
+impl Drop for ThreadCount {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn start_thread(threads: Arc<AtomicUsize>) -> Result<mpsc::Sender<Job>, UiaError> {
     let (sender, receiver) = mpsc::channel::<Job>();
-    std::thread::Builder::new().name("agenthub-ui-automation".into()).spawn(move || automation_thread(&receiver))?;
+    threads.fetch_add(1, Ordering::AcqRel);
+    let count = ThreadCount(threads);
+    std::thread::Builder::new().name("agenthub-ui-automation".into()).spawn(move || {
+        let _count = count;
+        automation_thread(&receiver);
+    })?;
     Ok(sender)
 }
 
@@ -295,7 +319,7 @@ impl Session {
         let front = unsafe { GetForegroundWindow() };
         let names = window_process(front).map(|pid| self.process_names(pid));
         let (app, executable) = names.map_or((None, None), |names| (names.display, names.executable));
-        Ok(Focus { app, executable, default_button: dialog_default_button(front), focused_button: self.focused_button() })
+        Ok(Focus { app, executable, default_button: dialog_default_button(front), focused_button: self.focused_button()? })
     }
 
     /// The names of process `pid`, remembered by id and start time: a later process with the same id (ids are reused)
@@ -311,35 +335,36 @@ impl Session {
     }
 
     /// What a click at `point` (virtual-desktop pixels) would press: the element there and up to [`MAX_CLIMB`] of its
-    /// parents, chosen by `element_under_click`.
+    /// parents, chosen by `element_under_click`. Any failure to read them is an error, never "nothing there": the
+    /// check before a click asks the person when it cannot see what the click would press.
     fn element_at(&self, point: POINT) -> Result<Option<RawElement>, UiaError> {
         let mut path = Vec::with_capacity(MAX_CLIMB + 1);
         // SAFETY: calls on valid UI Automation objects of this thread, reading properties the cache request asked for.
         unsafe {
             let mut element = self.automation.ElementFromPointBuildCache(point, &self.walk_cache)?;
             for _ in 0..=MAX_CLIMB {
-                if let Ok(properties) = uia_element(&element) {
-                    path.push(properties);
-                }
-                // The root has no parent; then the path is complete.
+                path.push(uia_element(&element)?);
                 match self.walker.GetParentElementBuildCache(&element, &self.walk_cache) {
                     Ok(parent) => element = parent,
-                    Err(_) => break,
+                    // The root has no parent: the walker answers with no element and no failure code.
+                    Err(error) if error.code().is_ok() => break,
+                    Err(error) => return Err(error.into()),
                 }
             }
         }
         Ok(element_under_click(path))
     }
 
-    /// The label of the focused element when Enter or Space would press it; one cached request.
-    fn focused_button(&self) -> Option<String> {
+    /// The label of the focused element when Enter or Space would press it; one cached request. A failure to read it is
+    /// an error, so the check before Enter or Space asks instead of assuming nothing is pressed.
+    fn focused_button(&self) -> Result<Option<String>, UiaError> {
         // SAFETY: calls on valid UI Automation objects of this thread, reading properties the cache request asked for.
         unsafe {
-            let focused = self.automation.GetFocusedElementBuildCache(&self.cache).ok()?;
-            if !is_pressable(focused.CachedControlType().ok()?.0) {
-                return None;
+            let focused = self.automation.GetFocusedElementBuildCache(&self.cache)?;
+            if !is_pressable(focused.CachedControlType()?.0) {
+                return Ok(None);
             }
-            Some(focused.CachedName().ok()?.to_string())
+            Ok(Some(focused.CachedName()?.to_string()))
         }
     }
 

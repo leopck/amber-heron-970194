@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agenthub_core::{Platform, ScreenSize};
-use gpui::{App, AppContext, Bounds, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, WindowBounds, WindowOptions, div, px, size};
+use gpui::{App, AppContext, Bounds, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, WindowBounds, WindowKind, WindowOptions, div, px, size};
 
 use super::screen::RemoteScreenView;
 use super::screen::synthetic::{DesktopPainter, SyntheticScreen};
@@ -29,7 +29,8 @@ pub fn run(frames: usize, cx: &mut App) {
     let latency: LatencyLog = Rc::default();
     let cpu: Rc<RefCell<Vec<Duration>>> = Rc::default();
     let bounds = Bounds::centered(None, size(px(1280.), px(764.)), cx);
-    let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), focus: false, ..Default::default() };
+    // Above other windows, so it is drawn (macOS does not draw hidden windows), without taking the keyboard.
+    let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), focus: false, kind: WindowKind::PopUp, inactive_frame_interval: None, ..Default::default() };
     let (view_source, view_latency, view_cpu) = (source.clone(), latency.clone(), cpu.clone());
     let opened = cx.open_window(options, move |window, cx| {
         let screen = cx.new(|cx| {

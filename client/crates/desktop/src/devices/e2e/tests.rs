@@ -155,7 +155,7 @@ fn a_viewer_sees_the_screen_in_tiles_controls_it_and_closes_it() {
 }
 
 #[test]
-fn refusals_ends_and_a_lost_connection_say_why() {
+fn refusals_ends_and_a_lost_device_say_why() {
     let p = pair();
     p.shown.set_device(false, false);
     std::thread::sleep(Duration::from_millis(300));
@@ -184,6 +184,19 @@ fn refusals_ends_and_a_lost_connection_say_why() {
     });
     assert!(!reason.is_empty(), "the window says why the screen went away");
     drop(p.server);
+}
+
+#[test]
+fn a_lost_server_connection_closes_the_screen_and_says_why() {
+    let mut p = pair();
+    let screen = block_on(p.viewer.open_device(SHOWN, true)).unwrap();
+    p.server.kill();
+    let reason = p.viewer_events.wait_for("the session to close with the connection", WAIT, |e| match e {
+        Event::Session(SessionEvent::Closed { session, reason }) if *session == screen.session() => Some(reason.clone()),
+        _ => None,
+    });
+    assert!(!reason.is_empty());
+    assert!(matches!(screen.input(&[InputEvent::Move { x: 1, y: 1 }]), Err(Error::NotConnected)), "a closed screen takes no input");
 }
 
 #[test]

@@ -1,8 +1,12 @@
 //! What becomes a system notification, and what a click on one opens. Alerts appear only while no AgentHub window
-//! is in front: questions and House news from the server, and answers that finished.
+//! is in front: questions and House news from the server, and answers that finished. The server repeats its
+//! notifications after every reconnect (once per id and status), so each one alerts at most once, only if it is
+//! newer than the sign-in, and its alert is withdrawn once it is no longer unread (answered or read elsewhere).
+
+use std::collections::HashSet;
 
 use agenthub_core::api::{Notification, Status, Turn};
-use gpui::App;
+use gpui::{App, Global};
 
 use super::{
     Session,
@@ -28,7 +32,7 @@ pub fn target_of(notification: &Notification) -> Option<Target> {
 
 /// The alert for a notification from the server, if it is one the app shows.
 pub fn alert_for_notification(notification: &Notification) -> Option<Alert> {
-    if notification.read {
+    if !notification.status.is_unread() {
         return None;
     }
     let target = target_of(notification)?;
@@ -63,12 +67,38 @@ fn app_in_front(cx: &App) -> bool {
     cx.active_window().is_some()
 }
 
-/// A notification arrived from the server.
-pub fn arrived(notification: &Notification, cx: &mut App) {
-    if !notification.read {
-        Session::set_unread(Session::unread(cx).saturating_add(1), cx);
+/// The alerts of the current sign-in.
+struct Alerts {
+    /// Notifications created before this (server time, milliseconds) were there before the sign-in.
+    since_ms: i64,
+    alerted: HashSet<String>,
+}
+
+impl Global for Alerts {}
+
+/// Starts counting alerts afresh for a new sign-in.
+pub fn signed_in(cx: &mut App) {
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    cx.set_global(Alerts { since_ms: now_ms, alerted: HashSet::new() });
+}
+
+/// Whether `notification` is news that has not alerted yet; remembers it as alerted.
+fn first_news(notification: &Notification, cx: &mut App) -> bool {
+    if !cx.has_global::<Alerts>() {
+        return false;
     }
-    if app_in_front(cx) {
+    let alerts = cx.global_mut::<Alerts>();
+    notification.created_at >= alerts.since_ms && alerts.alerted.insert(notification.id.clone())
+}
+
+/// A notification arrived from the server: new, or a new status of one seen before.
+pub fn arrived(notification: &Notification, cx: &mut App) {
+    super::session::refresh_meta(cx);
+    if !notification.status.is_unread() {
+        notify::withdraw(&notification.id);
+        return;
+    }
+    if app_in_front(cx) || !first_news(notification, cx) {
         return;
     }
     if let Some(alert) = alert_for_notification(notification) {
@@ -114,9 +144,11 @@ fn mark_read(id: String, cx: &mut App) {
 mod tests {
     use std::sync::Arc;
 
+    use agenthub_core::api::NotificationStatus;
+
     use super::*;
 
-    fn notification(kind: &str, conversation: Option<&str>, read: bool) -> Notification {
+    fn notification(kind: &str, conversation: Option<&str>, status: NotificationStatus) -> Notification {
         Notification {
             id: "n1".into(),
             kind: kind.into(),
@@ -125,7 +157,7 @@ mod tests {
             project_id: Some("p1".into()),
             conversation_id: conversation.map(Into::into),
             turn_id: None,
-            read,
+            status,
             created_at: 0,
         }
     }
@@ -145,7 +177,7 @@ mod tests {
 
     #[test]
     fn a_question_opens_its_conversation_and_marks_itself_read() {
-        let alert = alert_for_notification(&notification(QUESTION, Some("c1"), false)).unwrap();
+        let alert = alert_for_notification(&notification(QUESTION, Some("c1"), NotificationStatus::Unread)).unwrap();
         assert_eq!(alert.target, Target::Conversation { conversation: "c1".into(), notification: Some("n1".into()) });
         assert_eq!(alert.body, "Which pots should I order?");
         assert_eq!(alert.thread.as_deref(), Some("c1"));
@@ -153,15 +185,17 @@ mod tests {
 
     #[test]
     fn house_news_opens_the_house() {
-        let alert = alert_for_notification(&notification(HOUSE, None, false)).unwrap();
+        let alert = alert_for_notification(&notification(HOUSE, None, NotificationStatus::Unread)).unwrap();
         assert_eq!(alert.target, Target::House { notification: "n1".into() });
     }
 
     #[test]
-    fn read_unknown_or_conversationless_questions_raise_no_alert() {
-        assert_eq!(alert_for_notification(&notification(QUESTION, Some("c1"), true)), None);
-        assert_eq!(alert_for_notification(&notification("something-new", Some("c1"), false)), None);
-        assert_eq!(alert_for_notification(&notification(QUESTION, None, false)), None);
+    fn answered_read_unknown_or_conversationless_questions_raise_no_alert() {
+        for status in [NotificationStatus::Read, NotificationStatus::Answered, NotificationStatus::Dismissed] {
+            assert_eq!(alert_for_notification(&notification(QUESTION, Some("c1"), status)), None);
+        }
+        assert_eq!(alert_for_notification(&notification("something-new", Some("c1"), NotificationStatus::Unread)), None);
+        assert_eq!(alert_for_notification(&notification(QUESTION, None, NotificationStatus::Unread)), None);
     }
 
     #[test]

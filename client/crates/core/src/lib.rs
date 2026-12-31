@@ -11,6 +11,7 @@ mod images;
 mod live;
 pub mod markdown;
 mod net;
+mod notifications;
 pub mod screen;
 pub mod secret;
 mod store;

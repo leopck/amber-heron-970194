@@ -78,7 +78,17 @@ struct FakePlatform {
     /// What foreground() lists and element_at() finds; tests change it to make buttons appear.
     elements: Mutex<Vec<RawElement>>,
     focus: Mutex<Focus>,
+    /// Makes focus() or element_at() fail, as when an app does not answer in time.
+    blind: Mutex<Option<Blind>>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Blind {
+    Focus,
+    ElementAt,
+}
+
+const NO_ANSWER: &str = "the app did not answer in time";
 
 impl FakePlatform {
     fn new(elements: Vec<RawElement>) -> Arc<Self> {
@@ -89,6 +99,7 @@ impl FakePlatform {
                 control: true,
             }),
             elements: Mutex::new(elements),
+            blind: Mutex::default(),
             focus: Mutex::new(Focus {
                 app: Some("Mail".into()),
                 ..Focus::default()
@@ -233,10 +244,16 @@ impl Platform for Shared {
     }
 
     fn focus(&self) -> Result<Focus> {
+        if *self.0.blind.lock().unwrap() == Some(Blind::Focus) {
+            return Err(DeviceError::os("focus", NO_ANSWER));
+        }
         Ok(self.0.focus.lock().unwrap().clone())
     }
 
     fn element_at(&self, at: OsPoint) -> Result<Option<RawElement>> {
+        if *self.0.blind.lock().unwrap() == Some(Blind::ElementAt) {
+            return Err(DeviceError::os("element_at", NO_ANSWER));
+        }
         let inside =
             |r: &OsRect| at.x >= r.x && at.y >= r.y && at.x < r.x + r.w && at.y < r.y + r.h;
         Ok(self
@@ -1015,6 +1032,122 @@ fn answering_a_question_with_the_mouse_is_not_a_takeover_and_remote_input_waits_
             .iter()
             .any(|i| matches!(i, OsInput::Button { at, .. } if at.x == 25.0 && at.y == 15.0))
     );
+}
+
+fn presses(setup: &Setup) -> usize {
+    let injected = setup.platform.injected();
+    injected
+        .iter()
+        .filter(|i| matches!(i, OsInput::Button { down: true, .. }))
+        .count()
+}
+
+fn cannot_see(call: &'static str) -> String {
+    crate::prompts::cannot_see(&DeviceError::os(call, NO_ANSWER).to_string())
+}
+
+#[test]
+fn a_press_the_device_cannot_look_at_is_asked_about_and_refusing_stops_it() {
+    let setup = setup(Answer::Refuse);
+    *setup.platform.blind.lock().unwrap() = Some(Blind::ElementAt);
+    let result = setup.act(vec![click(Target::Point { x: 10, y: 8 })]);
+    assert_eq!(result.unwrap_err(), DeviceError::RefusedPartway.into());
+    assert_eq!(
+        setup.overlay.questions(),
+        vec![Question::Act {
+            device_sees: vec![cannot_see("element_at")],
+            agent_says: None
+        }]
+    );
+    assert_eq!(presses(&setup), 0);
+}
+
+#[test]
+fn a_press_the_device_cannot_look_at_runs_when_allowed() {
+    let setup = setup(Answer::Allow);
+    *setup.platform.blind.lock().unwrap() = Some(Blind::ElementAt);
+    screen(
+        setup
+            .act(vec![click(Target::Point { x: 10, y: 8 })])
+            .unwrap(),
+    );
+    assert_eq!(setup.overlay.questions().len(), 1);
+    assert_eq!(presses(&setup), 1);
+}
+
+#[test]
+fn enter_with_an_unreadable_focus_is_asked_about() {
+    let setup = setup(Answer::Refuse);
+    *setup.platform.blind.lock().unwrap() = Some(Blind::Focus);
+    let result = setup.act(vec![Action::Type {
+        text: "hello\n".into(),
+    }]);
+    assert_eq!(result.unwrap_err(), DeviceError::RefusedPartway.into());
+    assert_eq!(
+        setup.overlay.questions(),
+        vec![Question::Act {
+            device_sees: vec![cannot_see("focus")],
+            agent_says: None
+        }]
+    );
+    assert_eq!(
+        setup.platform.injected(),
+        vec![OsInput::Text("hello".into())],
+        "Enter was not pressed"
+    );
+}
+
+/// A window whose only button has no label, at the point clicked.
+fn unlabelled_window(answer: Answer, default_button: Option<&str>) -> Setup {
+    let setup = setup(answer);
+    *setup.platform.elements.lock().unwrap() = vec![button("", 2.0)];
+    setup.platform.focus.lock().unwrap().default_button = default_button.map(Into::into);
+    setup
+}
+
+#[test]
+fn an_unlabelled_button_is_pressed_without_asking_when_nothing_points_to_a_risk() {
+    let setup = unlabelled_window(Answer::Refuse, Some("OK"));
+    screen(
+        setup
+            .act(vec![click(Target::Point { x: 10, y: 8 })])
+            .unwrap(),
+    );
+    assert!(setup.overlay.questions().is_empty());
+    assert_eq!(presses(&setup), 1);
+}
+
+#[test]
+fn an_unlabelled_button_is_asked_about_where_enter_would_send() {
+    let setup = unlabelled_window(Answer::Refuse, Some("Send"));
+    let result = setup.act(vec![click(Target::Point { x: 10, y: 8 })]);
+    assert_eq!(result.unwrap_err(), DeviceError::RefusedPartway.into());
+    let unlabelled = crate::prompts::press_unlabelled(Some("Mail"));
+    assert_eq!(
+        setup.overlay.questions(),
+        vec![Question::Act {
+            device_sees: vec![unlabelled],
+            agent_says: None
+        }]
+    );
+    assert_eq!(presses(&setup), 0);
+}
+
+#[test]
+fn an_unlabelled_button_is_named_in_the_question_when_the_agent_announced_a_risk() {
+    let setup = unlabelled_window(Answer::Allow, None);
+    setup.look();
+    let answer = setup.act_confirming(vec![click(Target::Element(1))], Some("Pay the invoice"));
+    screen(answer.unwrap());
+    assert_eq!(
+        setup.overlay.questions(),
+        vec![Question::Act {
+            device_sees: vec![crate::prompts::press_unlabelled(Some("Mail"))],
+            agent_says: Some("Pay the invoice".into()),
+        }],
+        "asked once, before anything ran"
+    );
+    assert_eq!(presses(&setup), 1);
 }
 
 #[test]
