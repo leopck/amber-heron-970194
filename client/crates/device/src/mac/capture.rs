@@ -24,14 +24,15 @@ use objc2_core_video::{
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol, NSString};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCDisplay, SCFrameStatus, SCScreenshotManager, SCShareableContent, SCStream,
-    SCStreamConfiguration, SCStreamFrameInfoDirtyRects, SCStreamFrameInfoDisplayTime,
-    SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
+    SCStreamConfiguration, SCStreamDelegate, SCStreamErrorCode, SCStreamFrameInfoDirtyRects,
+    SCStreamFrameInfoDisplayTime, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
+    SCWindow,
 };
 
 use super::stall::{CallbackClock, StallWatch};
 use crate::error::{DeviceError, Result};
 use crate::geometry::Display;
-use crate::platform::{CaptureMethod, CaptureStream, CapturedFrame, FrameReceiver};
+use crate::platform::{CaptureMethod, CaptureStream, CapturedFrame, FrameReceiver, StreamEnd};
 
 /// Frames ScreenCaptureKit may have out at once: the newest one kept by the shared part, one with core's encoder,
 /// and room to keep capturing meanwhile.
@@ -81,6 +82,11 @@ pub(super) struct PictureCounts {
     /// Stalls of the stream's callbacks reported to the receiver.
     pub stalls: std::sync::atomic::AtomicU32,
 }
+
+/// The error code of the last stream that stopped by itself, for the hand check to show.
+#[cfg(test)]
+pub(super) static LAST_STOP_CODE: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
 
 #[cfg(test)]
 pub(super) static PICTURES_TAKEN: PictureCounts = PictureCounts {
@@ -160,13 +166,14 @@ impl MacCapture {
                 &content.excluded,
             );
             let config = configuration(display, minimum_interval);
+            let output = FrameOutput::new(Arc::clone(&frames), Arc::clone(&callbacks));
+            // The stream keeps its delegate weakly; `_output` keeps it alive as long as the stream.
             let stream = SCStream::initWithFilter_configuration_delegate(
                 SCStream::alloc(),
                 &filter,
                 &config,
-                None,
+                Some(ProtocolObject::from_ref(&*output)),
             );
-            let output = FrameOutput::new(Arc::clone(&frames), Arc::clone(&callbacks));
             let queue = DispatchQueue::new("agenthub.capture", None);
             stream
                 .addStreamOutput_type_sampleHandlerQueue_error(
@@ -418,7 +425,25 @@ define_class!(
             }
         }
     }
+
+    unsafe impl SCStreamDelegate for FrameOutput {
+        #[unsafe(method(stream:didStopWithError:))]
+        fn stream_did_stop(&self, _stream: &SCStream, error: &NSError) {
+            #[cfg(test)]
+            LAST_STOP_CODE.store(error.code(), Ordering::Relaxed);
+            self.ivars().frames.stream_ended(stream_end(error));
+        }
+    }
 );
+
+/// Why the stream stopped: the person's Stop Sharing (`SCStreamErrorUserStopped`), or anything else.
+fn stream_end(error: &NSError) -> StreamEnd {
+    if error.code() == SCStreamErrorCode::UserStopped.0 {
+        StreamEnd::StoppedByPerson
+    } else {
+        StreamEnd::Failed(error.localizedDescription().to_string())
+    }
+}
 
 impl FrameOutput {
     fn new(frames: Arc<dyn FrameReceiver>, callbacks: Arc<CallbackClock>) -> Retained<Self> {

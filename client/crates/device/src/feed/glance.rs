@@ -15,6 +15,8 @@ use crate::platform::CapturedFrame;
 
 /// Taking a picture apart from the stream makes it deliver a frame of what it missed, within this time.
 const BROUGHT_WITHIN: Duration = Duration::from_millis(100);
+/// The pause between starts of a capture lost while a viewer watches.
+const RESTORE_GAP: Duration = Duration::from_millis(500);
 /// How often the glancing thread looks whether a picture is due or the viewer left.
 const GLANCE_CHECK: Duration = Duration::from_millis(25);
 const MIN_GAP: Duration = Duration::from_millis(100);
@@ -69,7 +71,12 @@ impl ScreenFeed {
         #[cfg(test)]
         let _running = crate::background::Running::start();
         let (mut pace, mut last) = (GlancePace::default(), LastGlance::default());
+        let mut next_restore = Instant::now();
         while self.viewer_generation.load(Ordering::SeqCst) == generation {
+            if Instant::now() >= next_restore {
+                self.restore_for_viewer();
+                next_restore = Instant::now() + RESTORE_GAP;
+            }
             if self.input_since_glance.swap(false, Ordering::Relaxed) {
                 pace.input_injected();
             }
@@ -91,9 +98,13 @@ impl ScreenFeed {
         let started = Instant::now();
         let arrivals = self.arrivals();
         let before = self.newest_frame();
-        let small = match &self.lock().stream {
-            Some(running) => running.stream.small_picture(),
-            None => return false,
+        let small = {
+            let mut capture = self.lock();
+            self.follow_display(&mut capture);
+            match &capture.stream {
+                Some(running) => running.stream.small_picture(),
+                None => return false,
+            }
         };
         // A picture that fails is like none: the stream's own frames remain.
         let Ok(Some(small)) = small else {

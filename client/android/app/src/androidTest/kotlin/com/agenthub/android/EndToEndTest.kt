@@ -7,6 +7,8 @@ import android.os.SystemClock
 import android.view.accessibility.AccessibilityManager
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.BySelector
 import androidx.test.uiautomator.Configurator
@@ -231,7 +233,9 @@ class EndToEndTest {
      * System UI's own questions are guarded, its notification shade is not. Another app's screen-recording request
      * (here this test's own, which AgentHub's consent gate does not cover) shows System UI's dialog; an agent's tap on
      * its positive button is refused. What the dialog consists of goes to `systemui-dialog.txt` beside the pictures,
-     * since the rule rests on its button ids. Then a tap on a notification in the shade still works.
+     * since the rule rests on its button ids. Then a tap on a notification in the shade still works. System UI closes
+     * the dialog at once when nobody waits for its result (no calling package), so the request is started for a result
+     * from the app's activity in front.
      */
     @Test
     fun l_systemUiQuestionsAreGuardedAndTheShadeIsNot() {
@@ -244,7 +248,10 @@ class EndToEndTest {
         val phone = phoneId()
 
         val projection = instrumentation.targetContext.getSystemService(android.media.projection.MediaProjectionManager::class.java)
-        instrumentation.targetContext.startActivity(projection.createScreenCaptureIntent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        instrumentation.runOnMainSync {
+            ActivityLifecycleMonitorRegistry.getInstance().getActivitiesInStage(Stage.RESUMED).first()
+                .startActivityForResult(projection.createScreenCaptureIntent(), SCREEN_CAPTURE_REQUEST)
+        }
         val dialog = find(By.pkg("com.android.systemui").clickable(true), timeoutMs = 10_000)
         SystemClock.sleep(1000)
         val parts = device.findObjects(By.pkg("com.android.systemui"))
@@ -266,12 +273,37 @@ class EndToEndTest {
         device.pressBack()
     }
 
+    /**
+     * Typed control characters act as keys in a terminal (Esc sequences, Ctrl+C), so an agent's `type` holding one is
+     * refused before anything of the act runs: the Home key before it is not pressed either.
+     */
+    @Test
+    fun m_aControlCharacterInTypedTextRefusesTheWholeAct() {
+        startControlService()
+        home()
+        find(By.desc("Settings")).click()
+        val agents = find(By.res("settings-allow-agents"))
+        if (!agents.isChecked) agents.click()
+        SystemClock.sleep(1500)
+        val refused = act(
+            phoneId(),
+            JSONObject().put("type", "key").put("keys", "home"),
+            JSONObject().put("type", "type").put("text", "ls\u001b[A"),
+        )
+        assertTrue(
+            "the act is refused with the desktops' words: $refused",
+            refused.optString("error").contains("cannot type the control character '\\u{1b}': only text, line breaks and tabs can be typed"),
+        )
+        assertTrue("Home was not pressed", device.wait(Until.hasObject(By.res("settings-allow-agents")), 2_000))
+    }
+
     // ------------------------------------------------------------ helpers
 
     private fun look(phone: String): JSONObject = JSONObject(call(phone, "look", JSONObject().put("edge", 640))).getJSONObject("result")
 
-    private fun act(phone: String, action: JSONObject): JSONObject =
-        JSONObject(call(phone, "act", JSONObject().put("edge", 640).put("actions", org.json.JSONArray().put(action)))).getJSONObject("result")
+    private fun act(phone: String, vararg actions: JSONObject): JSONObject = JSONObject(
+        call(phone, "act", JSONObject().put("edge", 640).put("actions", org.json.JSONArray().apply { actions.forEach { put(it) } })),
+    ).getJSONObject("result")
 
     /** The id of the first element whose label contains `label`, or null. */
     private fun elementLabelled(screen: JSONObject, label: String?): Int? {
@@ -339,6 +371,11 @@ class EndToEndTest {
             check(SystemClock.uptimeMillis() < deadline) { "AgentHub's control service did not start" }
             SystemClock.sleep(200)
         }
+    }
+
+    private companion object {
+        /** The request code of test l's screen-capture request, whose result nobody reads. */
+        const val SCREEN_CAPTURE_REQUEST = 7
     }
 
     private fun desktopInputs(): Int = JSONObject(get("/standin/state")).getJSONArray("desktopInputs").length()

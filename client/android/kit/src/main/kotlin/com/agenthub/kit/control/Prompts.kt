@@ -42,6 +42,7 @@ object Prompts {
     const val AGENT_SAYS_MAX_CHARS = 300
     const val LABEL_MAX_CHARS = 80
     const val APP_NAME_MAX_CHARS = 60
+    const val COMMAND_MAX_CHARS = 200
 
     /**
      * One line of plain text, at most `maxChars` characters (code points): line breaks, tabs, control and invisible
@@ -69,6 +70,19 @@ object Prompts {
 
     /** The keyboard's Enter sends a message in many apps, so the phone asks before an agent presses it. */
     fun pressEnter(app: String?): String = "Press the keyboard's Enter key${inApp(app)}, which may send what is typed"
+
+    /** A paste into a terminal: the pasted text may end in a line break, which runs it. */
+    fun pasteInTerminal(app: String?): String = "Paste into a terminal${inApp(app)}, which runs the pasted text if it holds a line break"
+
+    /** Enter, Ctrl+O or Ctrl+X in a terminal, which runs `typed`, the line typed in this act since the last Enter. */
+    fun runInTerminal(typed: String, app: String?): String {
+        val command = oneLine(typed, COMMAND_MAX_CHARS)
+        return if (command.isEmpty()) {
+            "Press Enter in a terminal${inApp(app)}, which runs what is typed there"
+        } else {
+            "Run a command in a terminal${inApp(app)}: $command (together with anything typed there before)"
+        }
+    }
 
     private fun inApp(app: String?): String = app?.let { oneLine(it, APP_NAME_MAX_CHARS) }?.takeIf { it.isNotEmpty() }?.let { " in $it" }.orEmpty()
 

@@ -49,8 +49,8 @@ pub(crate) struct ScreenFeed {
     viewer_generation: AtomicU64,
     /// Set by injected input, for the glancing thread.
     input_since_glance: AtomicBool,
-    /// Called when the person stopped the capture with the system's own control.
-    sharing_stopped: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Called when the capture ended for good while in use.
+    capture_ended: OnceLock<Box<dyn Fn(CaptureEnded) + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -66,12 +66,16 @@ struct Capture {
     stream: Option<Running>,
     next_stream_id: u64,
     /// Viewers started and not yet stopped. Counted, because a viewer who reconnects at once may start before the
-    /// stop of their previous session arrives.
+    /// stop of their previous session arrives. `DeviceHost` names no viewer, so when core stops twice for one start
+    /// (the viewer left while the capture was starting) and another viewer started in between, that viewer gets no
+    /// pictures until they reconnect; nothing keeps capturing for nobody.
     viewers: u32,
     calls: u32,
     last_call_end: Option<Instant>,
     /// The stream failed and was started again; a second failure is not retried until the capture stopped.
     restarted_after_failure: bool,
+    /// Starts tried for a watching viewer whose capture was lost.
+    starts_for_viewer: u32,
 }
 
 impl Capture {
@@ -110,10 +114,15 @@ struct Newest {
 }
 
 impl Frames {
-    fn receive(&self, frame: Arc<dyn CapturedFrame>) {
+    /// Takes a frame of the stream `stream`, unless another stream replaced it.
+    fn receive(&self, stream: u64, frame: Arc<dyn CapturedFrame>) {
         #[cfg(test)]
         self.received.fetch_add(1, Ordering::Relaxed);
+        // Under the viewer's lock, which a stream's start holds while it changes the current stream.
         let viewer = self.viewer.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.current_stream.load(Ordering::SeqCst) != stream {
+            return;
+        }
         if let Some(sink) = &*viewer {
             sink.push(&frame.frame());
         }
@@ -189,14 +198,20 @@ impl ScreenFeed {
             checking: Mutex::new(()),
             viewer_generation: AtomicU64::new(0),
             input_since_glance: AtomicBool::new(false),
-            sharing_stopped: OnceLock::new(),
+            capture_ended: OnceLock::new(),
         })
     }
 
-    /// Calls `stopped` when the person stopped the capture with the system's own control; set once, by the host.
-    pub fn when_sharing_stopped(&self, stopped: impl Fn() + Send + Sync + 'static) {
+    /// Calls `ended` when the capture ended for good while in use; set once, by the host.
+    pub fn when_capture_ended(&self, ended: impl Fn(CaptureEnded) + Send + Sync + 'static) {
         // Set once, right after the feed was made; a second call would be a wiring mistake and is ignored.
-        self.sharing_stopped.set(Box::new(stopped)).ok();
+        self.capture_ended.set(Box::new(ended)).ok();
+    }
+
+    fn tell_capture_ended(&self, ended: CaptureEnded) {
+        if let Some(tell) = self.capture_ended.get() {
+            tell(ended);
+        }
     }
 
     pub fn start_viewer(self: &Arc<Self>, sink: FrameSink) -> Result<()> {
@@ -218,6 +233,7 @@ impl ScreenFeed {
             return Err(error);
         }
         capture.viewers += 1;
+        capture.starts_for_viewer = 0;
         if let Some(frame) = self.newest_frame() {
             // A running capture only sends changes, so the new viewer gets the whole screen once.
             let whole = Frame {
@@ -464,19 +480,27 @@ impl ScreenFeed {
                 return;
             }
             capture.restarted_after_failure = false;
+            capture.starts_for_viewer = 0;
             capture.stream.take()
         };
         // Stopping waits for the platform's frame thread, which may be inside `Frames::receive`; a frame that
         // arrived meanwhile is forgotten with the others, unless a new capture started.
         drop(stream);
-        if self.lock().stream.is_none() {
-            self.forget_frames();
-        }
+        self.forget_frames_if_stopped();
     }
 
     fn lock(&self) -> MutexGuard<'_, Capture> {
         self.capture.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Why the capture ended for good while in use; the viewers are gone from the feed by then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaptureEnded {
+    /// The person stopped it with the system's own control (macOS's Stop Sharing): end viewing and stop the agents.
+    StoppedByPerson,
+    /// It could not be started again, or the permission to capture is gone: end viewing.
+    Lost,
 }
 
 /// A call's use of the capture.

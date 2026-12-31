@@ -35,6 +35,17 @@ impl PixelRect {
     }
 }
 
+/// A stable number for a monitor from its name: the device interface name Windows keeps for the physical monitor
+/// (the same after a restart or a resolution change), or its `\\.\DISPLAYn` name when it has none. 64-bit FNV-1a, so
+/// the number is the same in every process and every run.
+pub fn monitor_id_hash(name: &str) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    name.to_lowercase().bytes().fold(OFFSET, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(PRIME)
+    })
+}
+
 /// The largest value of `SendInput`'s normalised absolute mouse coordinates.
 const NORMALIZED_SPAN: i64 = 65_536;
 
@@ -156,6 +167,31 @@ mod tests {
     fn huge_deltas_saturate_instead_of_wrapping() {
         assert_eq!(vertical_wheel_data(i32::MAX), i32::MIN);
         assert_eq!(horizontal_wheel_data(i32::MAX), i32::MAX);
+    }
+
+    #[test]
+    fn a_monitor_keeps_its_number_and_two_monitors_get_different_ones() {
+        let first =
+            r"\\?\DISPLAY#DEL4123#5&1a2b3c4d&0&UID4353#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        let second =
+            r"\\?\DISPLAY#DEL4123#5&1a2b3c4d&0&UID4354#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+        assert_eq!(monitor_id_hash(first), monitor_id_hash(first));
+        assert_ne!(
+            monitor_id_hash(first),
+            monitor_id_hash(second),
+            "two equal monitors on different ports"
+        );
+        // Windows does not keep the case of these names stable between its APIs.
+        assert_eq!(
+            monitor_id_hash(first),
+            monitor_id_hash(&first.to_uppercase())
+        );
+        assert_ne!(
+            monitor_id_hash(r"\\.\DISPLAY1"),
+            monitor_id_hash(r"\\.\DISPLAY2")
+        );
+        // The published FNV-1a 64-bit value for "a", so the number never changes with a library update.
+        assert_eq!(monitor_id_hash("a"), 0xaf63_dc4c_8601_ec8c);
     }
 
     #[test]

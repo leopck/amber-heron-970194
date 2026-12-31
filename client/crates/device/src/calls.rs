@@ -3,18 +3,16 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use agenthub_core::host::{
-    Action, Call, CallAnswer, CancelToken, Mark, MouseButton, ScreenAnswer, ScreenSize,
-};
+use agenthub_core::host::{Action, Call, CallAnswer, CancelToken, Mark, ScreenAnswer, ScreenSize};
 use agenthub_core::screen::{DEFAULT_QUALITY, encode_picture};
 
 use crate::elements::{ElementTable, MAX_ELEMENTS};
 use crate::error::{DeviceError, Result};
 use crate::feed::{ScreenFeed, SettleRule, Settled};
 use crate::gate::InputGate;
-use crate::geometry::{Display, OsPoint, PxRect};
+use crate::geometry::{Display, PxRect};
+use crate::held::Held;
 use crate::interrupt::Interrupt;
-use crate::keys::KeyCode;
 use crate::overlay::{ConfirmReply, Overlay, Question};
 use crate::person::Guard;
 use crate::person::PersonMonitor;
@@ -51,6 +49,8 @@ pub(crate) struct Calls {
     person: Arc<PersonMonitor>,
     /// The elements of the last answer, which ids in the next call refer to.
     elements: Mutex<ElementTable>,
+    /// The display of the last answer, which the coordinates in the next `act` refer to.
+    answered_display: Mutex<Option<Display>>,
     one_at_a_time: Mutex<()>,
     gate: Arc<InputGate>,
     timing: Timing,
@@ -71,6 +71,7 @@ impl Calls {
             overlay,
             person,
             elements: Mutex::default(),
+            answered_display: Mutex::default(),
             one_at_a_time: Mutex::new(()),
             gate,
             timing,
@@ -100,6 +101,8 @@ impl Calls {
 
     fn look(&self, edge: u32, interrupt: &Interrupt) -> Result<CallAnswer> {
         self.require(Permission::ScreenCapture)?;
+        // A call withdrawn while it waited for the one before must not start a capture.
+        interrupt.check()?;
         let feed = self.feed.begin_call()?;
         self.answer(&feed.display, edge, None, interrupt)
     }
@@ -113,7 +116,16 @@ impl Calls {
     ) -> Result<CallAnswer> {
         self.require(Permission::ScreenCapture)?;
         self.require(Permission::Control)?;
+        interrupt.check()?;
         let feed = self.feed.begin_call()?;
+        let answered = *self
+            .answered_display
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if feed.display_changed || answered.is_some_and(|display| display != feed.display) {
+            // The agent's coordinates and elements belong to a picture of another display.
+            return Err(DeviceError::DisplayChanged);
+        }
         // Without the focus the plan recognises less in advance; every press, Enter and Space still has a checkpoint,
         // which asks when it cannot see either.
         let focus = self.platform.focus().unwrap_or_default();
@@ -133,11 +145,19 @@ impl Calls {
         let mut allowed = Vec::new();
         if let Some(question) = plan.question(confirm) {
             self.ask(question, interrupt)?;
+            self.require_display(&feed.display)?;
             allowed.clone_from(&plan.recognised);
         }
         // One watch for the person from the first step until the screen settled.
         let mut guard = Some(self.person.guard(Arc::clone(interrupt))?);
-        self.run_steps(&plan.steps, confirm, &mut allowed, &mut guard, interrupt)?;
+        self.run_steps(
+            &plan.steps,
+            &feed.display,
+            confirm,
+            &mut allowed,
+            &mut guard,
+            interrupt,
+        )?;
         let settled = self.feed.wait_settled(self.timing.settle, interrupt)?;
         drop(guard);
         let note = (settled == Settled::StillChanging).then(|| {
@@ -203,6 +223,7 @@ impl Calls {
     fn run_steps<'a>(
         &'a self,
         steps: &[Step],
+        display: &Display,
         confirm: Option<&str>,
         allowed: &mut Vec<String>,
         guard: &mut Option<Guard<'a>>,
@@ -215,7 +236,9 @@ impl Calls {
             interrupt.check()?;
             match step {
                 Step::Check(checkpoint) => {
-                    self.check(checkpoint, confirm, ran, allowed, guard, interrupt)
+                    self.check(checkpoint, confirm, ran, allowed, guard, interrupt)?;
+                    // A question may stay open for minutes, long enough to plug in a monitor.
+                    self.require_display(display)
                 }
                 Step::Inject(input) => {
                     self.gate.admit(input, &held.keys)?;
@@ -239,6 +262,15 @@ impl Calls {
             self.platform.inject(&held.releases()).ok();
         }
         result
+    }
+
+    /// Refuses to go on when the shared display is no longer `display`, which the plan's positions refer to.
+    fn require_display(&self, display: &Display) -> Result<()> {
+        if self.platform.display()? == *display {
+            Ok(())
+        } else {
+            Err(DeviceError::DisplayChanged)
+        }
     }
 
     /// Looks at what the next press or key would do now, and asks the person about anything consequential they have
@@ -323,6 +355,10 @@ impl Calls {
         let table = ElementTable::new(foreground.elements, display);
         let elements = table.to_wire();
         *self.elements.lock().unwrap_or_else(PoisonError::into_inner) = table;
+        *self
+            .answered_display
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(*display);
         Ok(CallAnswer::Screen(ScreenAnswer {
             app: foreground.app,
             title: foreground.title,
@@ -362,52 +398,5 @@ impl Calls {
         } else {
             Err(DeviceError::PermissionMissing(permission))
         }
-    }
-}
-
-/// Keys and buttons that were pressed and not yet released.
-#[derive(Default)]
-struct Held {
-    keys: Vec<KeyCode>,
-    buttons: Vec<(MouseButton, OsPoint)>,
-}
-
-impl Held {
-    fn note(&mut self, input: &OsInput) {
-        match *input {
-            OsInput::Key { key, down: true } => self.keys.push(key),
-            OsInput::Key { key, down: false } => self.keys.retain(|&k| k != key),
-            OsInput::Button {
-                at,
-                button,
-                down: true,
-                ..
-            } => self.buttons.push((button, at)),
-            OsInput::Button {
-                button,
-                down: false,
-                ..
-            } => self.buttons.retain(|&(b, _)| b != button),
-            OsInput::Move(_) | OsInput::Wheel { .. } | OsInput::Text(_) => {}
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.keys.is_empty() && self.buttons.is_empty()
-    }
-
-    fn releases(&self) -> Vec<OsInput> {
-        let buttons = self.buttons.iter().map(|&(button, at)| OsInput::Button {
-            at,
-            button,
-            down: false,
-            clicks: 1,
-        });
-        let keys = self
-            .keys
-            .iter()
-            .rev()
-            .map(|&key| OsInput::Key { key, down: false });
-        buttons.chain(keys).collect()
     }
 }

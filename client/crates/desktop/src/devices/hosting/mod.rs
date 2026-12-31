@@ -69,6 +69,10 @@ impl Overlay for DesktopOverlay {
         self.send(OverlayRequest::Stopped(reason));
     }
 
+    fn viewers_lost(&self) {
+        self.stopper.end_viewer_sessions();
+    }
+
     fn sessions_changed(&self, sessions: &[SessionInfo]) {
         self.send(OverlayRequest::Sessions(sessions.to_vec()));
     }
