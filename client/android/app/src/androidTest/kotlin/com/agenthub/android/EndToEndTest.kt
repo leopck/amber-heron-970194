@@ -74,8 +74,8 @@ class EndToEndTest {
     fun a_signsInAndShowsProjects() {
         launch()
         // The first screen (sign-in or projects) shows once the core has loaded; until then neither does.
-        find(By.res(java.util.regex.Pattern.compile("sign-in|projects")), timeoutMs = 20_000)
-        if (device.hasObject(By.res("sign-in"))) signIn(server)
+        find(SIGN_IN_OR_PROJECTS, timeoutMs = 20_000)
+        if (device.hasObject(By.res("sign-in-form"))) signIn(server)
         find(By.res("projects"), timeoutMs = 20_000)
         screenshot("01-projects")
     }
@@ -299,8 +299,8 @@ class EndToEndTest {
 
     /**
      * The indicator over all apps names whoever uses the phone and goes when they are gone: the stand-in viewer
-     * watching (ended with Stop in the connection notification), then an agent asking (ended with the indicator's own
-     * Stop, which also refuses the open question).
+     * watching (ended once with Stop in the connection notification, once with the indicator's own Stop), then an agent
+     * asking (ended with the indicator's Stop, which also refuses the open question).
      */
     @Test
     fun n_theIndicatorShowsWhoUsesThePhoneAndStopEndsIt() {
@@ -324,6 +324,13 @@ class EndToEndTest {
             assertTrue("Stop in the notification ends the viewer's session", device.wait(Until.gone(watched), 10_000))
             assertTrue("the stand-in viewer's session is over", !standInSessionOpen(session))
             device.pressBack()
+
+            val again = JSONObject(request("POST", "/standin/open", JSONObject().put("device", phone).put("control", false).toString())).getInt("session")
+            allowEntireScreenSharing()
+            find(watched, timeoutMs = 15_000)
+            find(By.pkg(packageName).text("Stop")).click()
+            assertTrue("Stop in the indicator ends the viewer's session", device.wait(Until.gone(watched), 10_000))
+            assertTrue("the second viewer's session is over", !standInSessionOpen(again))
 
             var answer: String? = null
             val approve = Thread {
@@ -362,10 +369,10 @@ class EndToEndTest {
             find(By.textContains("asks for a browser check, which an app cannot pass"))
             screenshot("21-app-key-asked")
             find(By.res("app-key")).text = "not-the-key"
-            find(By.res("sign-in").enabled(true)).click()
+            pressSignIn()
             find(By.textContains("although the app key was sent"), timeoutMs = 20_000)
             find(By.res("app-key")).text = appKey
-            find(By.res("sign-in").enabled(true)).click()
+            pressSignIn()
             find(By.res("projects"), timeoutMs = 20_000)
             screenshot("22-signed-in-with-app-key")
             find(By.desc("Settings")).click()
@@ -405,12 +412,27 @@ class EndToEndTest {
             assertTrue("the look answers without an error: $screen", !screen.has("error"))
             assertTrue("the look ends within $LOOK_LIMIT_MS ms, not $tookMs ms", tookMs <= LOOK_LIMIT_MS)
             assertTrue("the look says part of the screen was not read: ${screen.optString("note")}", screen.optString("note").contains("could not be read in time"))
-            assertTrue("the look has its picture", answer.optInt("pictureBytes") > 0)
+            assertRealPicture(answer)
         } finally {
             // Waits until it answers again and has closed, so the next test finds a working phone.
             SystemClock.sleep(NotAnsweringActivity.FROZEN_MS)
             device.wait(Until.gone(By.pkg(other.packageName)), 15_000)
         }
+    }
+
+    /**
+     * An agent's look gives what is on the screen: the elements (here the projects list) and a real picture of the size
+     * it states, not a blank one (Android gives a picture only to a service allowed to take screenshots).
+     */
+    @Test
+    fun q_aLookShowsTheScreenAsItIs() {
+        allowAgents()
+        home()
+        val answer = JSONObject(call(phoneId(), "look", JSONObject().put("edge", 640)))
+        val screen = answer.getJSONObject("result")
+        assertTrue("the look answers without an error: $screen", !screen.has("error"))
+        assertNotNull("the agent sees the project \"Demo\": $screen", elementLabelled(screen, "Demo"))
+        assertRealPicture(answer)
     }
 
     /** AgentHub control on, with agents allowed in Settings. */
@@ -430,19 +452,25 @@ class EndToEndTest {
         find(By.res("username")).text = arguments.getString("username") ?: "person"
         // Text set this way opens no keyboard, so nothing covers the button (and Back would leave the app).
         find(By.res("password")).text = arguments.getString("password") ?: "standin-password"
-        find(By.res("sign-in")).click()
+        pressSignIn()
+    }
+
+    /** Sign in, scrolled to on a small screen, once it takes a press. */
+    private fun pressSignIn() {
+        val button = By.res("sign-in").enabled(true)
+        if (!device.hasObject(button)) find(By.res("sign-in-form")).scrollUntil(Direction.DOWN, Until.findObject(By.res("sign-in")))
+        find(button, timeoutMs = 20_000).click()
     }
 
     /** From wherever the app is to its sign-in screen, through Settings' Sign out when signed in. */
     private fun signOut() {
         launch()
-        val first = By.res(java.util.regex.Pattern.compile("sign-in|projects"))
-        while (!device.wait(Until.hasObject(first), 5_000) && device.hasObject(By.desc("Back"))) device.pressBack()
-        find(first, timeoutMs = 20_000)
-        if (device.hasObject(By.res("sign-in"))) return
+        while (!device.wait(Until.hasObject(SIGN_IN_OR_PROJECTS), 5_000) && device.hasObject(By.desc("Back"))) device.pressBack()
+        find(SIGN_IN_OR_PROJECTS, timeoutMs = 20_000)
+        if (device.hasObject(By.res("sign-in-form"))) return
         find(By.desc("Settings")).click()
         scrollSettingsTo(By.res("sign-out")).click()
-        find(By.res("sign-in"), timeoutMs = 20_000)
+        find(By.res("sign-in-form"), timeoutMs = 20_000)
     }
 
     /** Scrolls Settings down until `selector` shows. */
@@ -461,21 +489,19 @@ class EndToEndTest {
     }
 
     /**
-     * The Stop action of AgentHub's connection notification in the open shade, scrolled to and expanded when needed
-     * (picture 18-notification-stop). When it is not there, what the shade shows goes to `shade.txt` beside the
-     * pictures.
+     * The Stop action of AgentHub's connection notification in the open shade, expanded when needed (picture
+     * 18-notification-stop). When it is not there, the shade's picture, its window content (`shade.xml`) and Android's
+     * notification records (`notifications.txt`) go beside the pictures.
      */
     private fun tapNotificationStop() {
-        val systemUi = By.pkg("com.android.systemui")
         val title = By.pkg("com.android.systemui").textContains("can see this screen")
         val stop = By.pkg("com.android.systemui").text(java.util.regex.Pattern.compile("(?i)stop"))
-        val notification = device.wait(Until.findObject(title), 5_000)
-            ?: device.findObject(By.res("com.android.systemui:id/notification_stack_scroller"))?.scrollUntil(Direction.DOWN, Until.findObject(title))
-            ?: run {
-                screenshot("failed-shade")
-                record("shade.txt", device.findObjects(systemUi).joinToString("\n") { "${it.className} id=${it.resourceName} text=${it.text} desc=${it.contentDescription}" })
-                throw AssertionError("AgentHub's notification is not in the shade")
-            }
+        val notification = device.wait(Until.findObject(title), 10_000) ?: run {
+            screenshot("failed-shade")
+            record("shade.xml", java.io.ByteArrayOutputStream().also { device.dumpWindowHierarchy(it) }.toString())
+            record("notifications.txt", device.executeShellCommand("dumpsys notification --noredact"))
+            throw AssertionError("AgentHub's notification is not in the shade")
+        }
         if (!device.hasObject(stop)) notification.swipe(Direction.DOWN, 1f)
         val action = find(stop)
         screenshot("18-notification-stop")
@@ -496,7 +522,35 @@ class EndToEndTest {
 
     // ------------------------------------------------------------ helpers
 
-    private fun look(phone: String): JSONObject = JSONObject(call(phone, "look", JSONObject().put("edge", 640))).getJSONObject("result")
+    /** The agent's look; a look that answers must have a real picture. */
+    private fun look(phone: String): JSONObject {
+        val answer = JSONObject(call(phone, "look", JSONObject().put("edge", 640)))
+        if (!answer.getJSONObject("result").has("error")) assertRealPicture(answer)
+        return answer.getJSONObject("result")
+    }
+
+    /**
+     * The picture of a look's answer (the stand-in passes it on in base64) is a JPEG of the size the answer states,
+     * its long side at most the asked 640, and shows something: not one colour, not black.
+     */
+    private fun assertRealPicture(answer: JSONObject) {
+        val stated = answer.getJSONObject("result").getJSONObject("picture")
+        val encoded = answer.optString("picture").takeIf { it.isNotEmpty() } ?: throw AssertionError("The look has no picture: ${answer.getJSONObject("result")}")
+        val bytes = android.util.Base64.decode(encoded, android.util.Base64.DEFAULT)
+        val picture = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: throw AssertionError("The look's picture is not an image (${bytes.size} bytes)")
+        try {
+            assertTrue(
+                "the picture is ${picture.width}×${picture.height} as stated ($stated), at most 640 on its long side",
+                picture.width == stated.getInt("width") && picture.height == stated.getInt("height") && maxOf(picture.width, picture.height) in 1..640,
+            )
+            val pixels = IntArray(picture.width * picture.height).also { picture.getPixels(it, 0, picture.width, 0, 0, picture.width, picture.height) }
+            val brightness = pixels.map { (Color.red(it) + Color.green(it) + Color.blue(it)) / 3 }
+            assertTrue("the picture is not black: brightest ${brightness.max()}", brightness.max() > 64)
+            assertTrue("the picture is not one colour: ${brightness.min()}..${brightness.max()}", brightness.max() - brightness.min() > 64)
+        } finally {
+            picture.recycle()
+        }
+    }
 
     private fun act(phone: String, vararg actions: JSONObject): JSONObject = JSONObject(
         call(phone, "act", JSONObject().put("edge", 640).put("actions", org.json.JSONArray().apply { actions.forEach { put(it) } })),
@@ -555,19 +609,24 @@ class EndToEndTest {
      * it the service); on a phone the person does it in Settings.
      */
     private fun startControlService() {
-        // Through UiDevice, whose accessibility connection keeps the services on (instrumentation.uiAutomation would
-        // reconnect without that flag). Cleared first: writing the value it already has would not start the service.
-        device.executeShellCommand("settings delete secure enabled_accessibility_services")
-        device.executeShellCommand("settings put secure enabled_accessibility_services $packageName/$packageName.device.ControlService")
-        device.executeShellCommand("settings put secure accessibility_enabled 1")
         val accessibility = instrumentation.targetContext.getSystemService(AccessibilityManager::class.java)
-        val deadline = SystemClock.uptimeMillis() + 10_000
-        while (accessibility.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
-                .none { it.resolveInfo.serviceInfo.packageName == packageName }
-        ) {
-            check(SystemClock.uptimeMillis() < deadline) { "AgentHub's control service did not start" }
-            SystemClock.sleep(200)
+        fun running() = accessibility.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+            .any { it.resolveInfo.serviceInfo.packageName == packageName }
+        // Android sometimes misses a setting that changes twice at once; then it is written again.
+        repeat(SERVICE_START_ATTEMPTS) {
+            // Through UiDevice, whose accessibility connection keeps the services on (instrumentation.uiAutomation
+            // would reconnect without that flag). Cleared first: writing the value it already has would not start it.
+            device.executeShellCommand("settings delete secure enabled_accessibility_services")
+            SystemClock.sleep(1_000)
+            device.executeShellCommand("settings put secure enabled_accessibility_services $packageName/$packageName.device.ControlService")
+            device.executeShellCommand("settings put secure accessibility_enabled 1")
+            val deadline = SystemClock.uptimeMillis() + 10_000
+            while (SystemClock.uptimeMillis() < deadline) {
+                if (running()) return
+                SystemClock.sleep(200)
+            }
         }
+        error("AgentHub's control service did not start")
     }
 
     /** Whether a picture of the screen holds `color` (give or take a little) within `timeoutMs`. */
@@ -593,6 +652,8 @@ class EndToEndTest {
         val AGENT_SHOWS_ORANGE = Color.rgb(255, 170, 0)
         /** How long an agent's look may take, the stand-in's way to and from the phone included. */
         const val LOOK_LIMIT_MS = 5_000L
+        const val SERVICE_START_ATTEMPTS = 3
+        val SIGN_IN_OR_PROJECTS: BySelector = By.res(java.util.regex.Pattern.compile("sign-in-form|projects"))
     }
 
     private fun desktopInputs(): Int = JSONObject(get("/standin/state")).getJSONArray("desktopInputs").length()

@@ -30,8 +30,13 @@ extension UIColor {
 
 extension View {
     /// Lists and forms on the website's page colour, with rows on its panel colour.
+    // The background also fills the keyboard's area: a list shrinks above the keyboard, and the window's white showed below it.
     func hubListStyle() -> some View {
-        scrollContentBackground(.hidden).background(.hubBackground)
+        scrollContentBackground(.hidden).hubPageBackground()
+    }
+
+    func hubPageBackground() -> some View {
+        background { Color.hubBackground.ignoresSafeArea() }
     }
 }
 

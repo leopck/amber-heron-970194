@@ -56,7 +56,7 @@ fun SignInScreen(onSignedIn: () -> Unit) {
     var needsAppKey by rememberSaveable { mutableStateOf(false) }
     // Not saved: after Android restarted the app no sign-in is running any more.
     var busy by remember { mutableStateOf(false) }
-    // On a small screen the message, and the app key field above it, can lie below the fold.
+    // On a small screen the message and the Sign in button below it can lie below the fold.
     val errorInView = remember { BringIntoViewRequester() }
     LaunchedEffect(error) {
         if (error != null) {
@@ -102,7 +102,7 @@ fun SignInScreen(onSignedIn: () -> Unit) {
 
     Surface(Modifier.fillMaxSize()) {
         Column(
-            Modifier.systemBarsPadding().imePadding().verticalScroll(rememberScrollState()).padding(24.dp),
+            Modifier.systemBarsPadding().imePadding().verticalScroll(rememberScrollState()).padding(24.dp).testTag("sign-in-form"),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text("AgentHub", style = MaterialTheme.typography.headlineMedium)
@@ -138,12 +138,14 @@ fun SignInScreen(onSignedIn: () -> Unit) {
                     supportingText = { Text("Sent only to this server, over https. You can change it later in Settings.") },
                 )
             }
-            error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.bringIntoViewRequester(errorInView)) }
-            Button(
-                onClick = ::signIn,
-                enabled = !busy && form.server.isNotBlank() && form.username.isNotBlank() && form.password.isNotEmpty(),
-                modifier = Modifier.fillMaxWidth().testTag("sign-in"),
-            ) { Text(if (busy) "Signing in…" else "Sign in") }
+            Column(Modifier.bringIntoViewRequester(errorInView), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                Button(
+                    onClick = ::signIn,
+                    enabled = !busy && form.server.isNotBlank() && form.username.isNotBlank() && form.password.isNotEmpty(),
+                    modifier = Modifier.fillMaxWidth().testTag("sign-in"),
+                ) { Text(if (busy) "Signing in…" else "Sign in") }
+            }
         }
     }
 }
