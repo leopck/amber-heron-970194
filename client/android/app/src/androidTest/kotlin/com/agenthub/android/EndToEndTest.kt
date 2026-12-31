@@ -484,12 +484,21 @@ class EndToEndTest {
         find(button, timeoutMs = 20_000).click()
     }
 
-    /** From wherever the app is to its sign-in screen, through Settings' Sign out when signed in. */
+    /**
+     * From wherever the app is to its sign-in screen, through Settings' Sign out when signed in. The home screen may
+     * show no projects (Cloudflare's check stopping a server whose app key was forgotten), only its Settings button.
+     */
     private fun signOut() {
         launch()
-        while (!device.wait(Until.hasObject(SIGN_IN_OR_PROJECTS), 5_000) && device.hasObject(By.desc("Back"))) device.pressBack()
-        find(SIGN_IN_OR_PROJECTS, timeoutMs = 20_000)
-        if (device.hasObject(By.res("sign-in-form"))) return
+        val signIn = By.res("sign-in-form")
+        val home = By.pkg(packageName).desc("Settings")
+        val deadline = SystemClock.uptimeMillis() + 20_000
+        while (!device.hasObject(signIn) && !device.hasObject(home)) {
+            if (SystemClock.uptimeMillis() >= deadline) find(signIn)
+            if (device.hasObject(By.desc("Back"))) device.pressBack()
+            SystemClock.sleep(500)
+        }
+        if (device.hasObject(signIn)) return
         find(By.desc("Settings")).click()
         scrollSettingsTo(By.res("sign-out")).click()
         find(By.res("sign-in-form"), timeoutMs = 20_000)
