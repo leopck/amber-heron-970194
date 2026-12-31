@@ -13,6 +13,14 @@ ios=$(cd "$(dirname "$0")/.." && pwd)
 server=${AGENTHUB_SERVER:-http://127.0.0.1:8787}
 username=${AGENTHUB_USERNAME:-person}
 password=${AGENTHUB_PASSWORD:-standin-password}
+# A second AgentHub that plays Cloudflare's browser check (the stand-in with STANDIN_APP_KEY): the app-key test runs
+# only when it is there and actually stops requests without the key.
+keyed_server=${AGENTHUB_KEYED_SERVER:-http://127.0.0.1:8788}
+app_key=${AGENTHUB_APP_KEY:-standin-app-key}
+if [ "$(curl -s -o /dev/null -w '%{http_code}' "$keyed_server/api/meta")" != 403 ]; then
+  echo "No key-guarded AgentHub at $keyed_server: the app-key test is skipped"
+  keyed_server= app_key=
+fi
 derived="$out/DerivedData"
 unsigned=(CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= PROVISIONING_PROFILE_SPECIFIER=)
 
@@ -47,6 +55,7 @@ for kind in iPhone iPad; do
     rm -rf "$result"
     TEST_RUNNER_AGENTHUB_SERVER=$server TEST_RUNNER_AGENTHUB_USERNAME=$username TEST_RUNNER_AGENTHUB_PASSWORD=$password \
       TEST_RUNNER_AGENTHUB_APPEARANCE=$appearance \
+      TEST_RUNNER_AGENTHUB_KEYED_SERVER=$keyed_server TEST_RUNNER_AGENTHUB_APP_KEY=$app_key \
       xcodebuild test-without-building -project "$ios/AgentHub.xcodeproj" -scheme AgentHub \
       -destination "id=$udid" -derivedDataPath "$derived" -resultBundlePath "$result" "${unsigned[@]}" || status=1
     mkdir -p "$out/screenshots/$kind-$appearance"

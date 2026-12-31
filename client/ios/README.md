@@ -41,6 +41,8 @@ app says so at launch.
 
 - **Sharing the screen:** Devices → Allow viewing → Share this screen; open the iPhone from the Mac. The picture
   follows the screen, rotating the iPhone turns the picture, and nothing can be tapped from the Mac.
+- **Who is watching:** while sharing, open the iPhone from the Mac: a notification names the Mac at once and
+  disappears when the Mac closes it; an agent's look gives "An agent is looking at this iPhone".
 - **Lock screen:** start sharing, lock the iPhone, and look from the other device: neither the lock screen nor a
   notification on it may be visible.
 - **Agents:** with Allow agents to look, let an agent ask to look; the iPhone shows Allow / Refuse as a notification,

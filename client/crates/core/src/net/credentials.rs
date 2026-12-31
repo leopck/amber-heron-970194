@@ -269,6 +269,39 @@ mod tests {
     }
 
     #[test]
+    fn the_app_key_goes_only_over_https_or_to_this_computer() {
+        let dir = std::env::temp_dir().join(format!("agenthub-app-key-{}", std::process::id()));
+        let credentials = Credentials::load(Arc::new(FileSecretStore::new(&dir))).unwrap();
+        credentials.set_app_key(Some("secret")).unwrap();
+        let key_for = |url: &str| credentials.app_key_for(&url.parse().unwrap());
+        for protected in [
+            "https://hub.example.com/",
+            "wss://hub.example.com/",
+            "http://127.0.0.1:3000/",
+            "http://[::1]/",
+            "http://localhost/",
+        ] {
+            assert_eq!(key_for(protected).as_deref(), Some("secret"), "{protected}");
+        }
+        for clear in [
+            "http://hub.example.com/",
+            "ws://hub.example.com/",
+            "http://192.168.77.20/",
+        ] {
+            assert_eq!(key_for(clear), None, "{clear}");
+        }
+        let reloaded = Credentials::load(Arc::new(FileSecretStore::new(&dir))).unwrap();
+        assert!(reloaded.has_app_key(), "kept with the login");
+        reloaded.set_app_key(None).unwrap();
+        assert!(
+            !Credentials::load(Arc::new(FileSecretStore::new(&dir)))
+                .unwrap()
+                .has_app_key()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn keeps_a_login_from_set_cookie_and_forgets_it_on_logout() {
         let dir = std::env::temp_dir().join(format!("agenthub-cred-{}", std::process::id()));
         let credentials = Credentials::load(Arc::new(FileSecretStore::new(&dir))).unwrap();

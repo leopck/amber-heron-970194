@@ -38,6 +38,28 @@ impl<T> Loadable<T> {
     }
 }
 
+/// Whether the chat's requests get to the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    Reachable,
+    /// No answer: the chat shows what this computer has kept.
+    Unreachable,
+    /// Cloudflare in front of the server answers with its browser check instead; `app_key_sent`: although the app key
+    /// was sent (so it is the wrong one).
+    CloudflareChallenge { app_key_sent: bool },
+}
+
+impl Reach {
+    /// What the last request to find out says.
+    fn of(answer: &Result<agenthub_core::api::Me, agenthub_core::Error>) -> Self {
+        match answer {
+            Err(agenthub_core::Error::Network(_)) => Reach::Unreachable,
+            Err(agenthub_core::Error::CloudflareChallenge { app_key_sent }) => Reach::CloudflareChallenge { app_key_sent: *app_key_sent },
+            _ => Reach::Reachable,
+        }
+    }
+}
+
 /// What the library tells the open conversation.
 #[derive(Clone, Debug)]
 pub enum LibraryEvent {
@@ -52,10 +74,10 @@ pub struct Library {
     projects: Loadable<Vec<Project>>,
     conversations: HashMap<String, Loadable<Vec<Conversation>>>,
     expanded: HashSet<String>,
-    /// Whether the server answered the last request made to find out. `false` shows the offline notice. The device
-    /// link's state says nothing about the chat: servers before device support have no device link at all, and the
-    /// chat works over plain requests either way.
-    reachable: bool,
+    /// What the last request made to find out says; anything but reachable shows a notice and stops sending. The
+    /// device link's state alone says nothing about the chat: servers before device support have no device link at
+    /// all, and the chat works over plain requests either way.
+    reach: Reach,
     /// Asks the server now and then while the device link is down.
     probing: Option<Task<()>>,
     search: Option<(SharedString, Loadable<Vec<SearchHit>>)>,
@@ -114,7 +136,7 @@ impl Library {
             projects: Loadable::Loading,
             conversations: HashMap::new(),
             expanded: HashSet::new(),
-            reachable: true,
+            reach: Reach::Reachable,
             probing: None,
             search: None,
             search_task: None,
@@ -139,9 +161,13 @@ impl Library {
         self.expanded.contains(project)
     }
 
-    /// The server cannot be reached: the chat shows what this computer has kept.
+    pub fn reach(&self) -> Reach {
+        self.reach
+    }
+
+    /// The chat's requests do not get to the server: it shows what this computer has kept and sends nothing.
     pub fn is_offline(&self) -> bool {
-        !self.reachable
+        self.reach != Reach::Reachable
     }
 
     pub fn search(&self) -> Option<&(SharedString, Loadable<Vec<SearchHit>>)> {
@@ -339,10 +365,15 @@ impl Library {
         if let ConnectionState::Offline { reason } = &state {
             log::info!("the device link is down: {reason}");
         }
-        if state == ConnectionState::Online {
-            self.probing = None;
-            self.set_reachable(true, cx);
-        } else if self.probing.is_none() {
+        match state {
+            ConnectionState::Online => {
+                self.probing = None;
+                self.set_reach(Reach::Reachable, cx);
+            }
+            ConnectionState::CloudflareChallenge { app_key_sent } => self.set_reach(Reach::CloudflareChallenge { app_key_sent }, cx),
+            _ => {}
+        }
+        if state != ConnectionState::Online && self.probing.is_none() {
             self.probing = Some(self.probe(cx));
         }
         cx.notify();
@@ -354,21 +385,40 @@ impl Library {
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             loop {
-                let reachable = !matches!(client.me().await, Err(agenthub_core::Error::Network(_)));
-                let Ok(()) = this.update(cx, |this, cx| this.set_reachable(reachable, cx)) else { return };
+                let reach = Reach::of(&client.me().await);
+                let Ok(()) = this.update(cx, |this, cx| this.set_reach(reach, cx)) else { return };
                 cx.background_executor().timer(PROBE_INTERVAL).await;
             }
         })
     }
 
-    fn set_reachable(&mut self, reachable: bool, cx: &mut Context<Self>) {
-        if self.reachable == reachable {
+    fn set_reach(&mut self, reach: Reach, cx: &mut Context<Self>) {
+        if self.reach == reach {
             return;
         }
-        self.reachable = reachable;
-        if reachable {
+        self.reach = reach;
+        if reach == Reach::Reachable {
             self.refresh_projects(cx);
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use agenthub_core::Error;
+
+    use super::Reach;
+
+    #[test]
+    fn the_answer_to_a_probe_says_how_far_requests_get() {
+        assert_eq!(Reach::of(&Ok(())), Reach::Reachable);
+        assert_eq!(Reach::of::<()>(&Err(Error::Network("refused".into()))), Reach::Unreachable);
+        assert_eq!(
+            Reach::of::<()>(&Err(Error::CloudflareChallenge { app_key_sent: true })),
+            Reach::CloudflareChallenge { app_key_sent: true }
+        );
+        let refused = Error::Server { status: 500, message: "broken".into() };
+        assert_eq!(Reach::of::<()>(&Err(refused)), Reach::Reachable, "the server answered, so the chat is online");
     }
 }

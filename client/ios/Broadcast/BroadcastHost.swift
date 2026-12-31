@@ -15,6 +15,8 @@ final class BroadcastHost: HubDeviceHost, @unchecked Sendable {
     private var sink: HubFrameSink?
     /// The newest upright, scaled frame: viewers get it at once, and an agent's look is answered from it.
     private var latest: CVPixelBuffer?
+    /// Sessions announced to the person, oldest first.
+    private var watchers: [UInt32] = []
 
     init(settings: SharedSettings) throws(FrameConverterError) {
         converter = try FrameConverter()
@@ -91,8 +93,17 @@ final class BroadcastHost: HubDeviceHost, @unchecked Sendable {
         }
     }
 
+    /// iOS's recording mark only says that the screen is shared, not who looks: each new viewer or agent is announced
+    /// with a notification, which stays until that one is gone.
     func sessionChanged(sessions: [HubSessionInfo]) {
-        // iOS shows its own recording indicator for as long as the broadcast runs.
+        let (started, ended) = lock.withLock { () -> ([HubSessionInfo], [UInt32]) in
+            let known = Set(watchers)
+            let current = Set(sessions.map(\.id))
+            watchers = sessions.map(\.id)
+            return (sessions.filter { !known.contains($0.id) }, known.subtracting(current).sorted())
+        }
+        WatcherNotice.withdraw(ended)
+        for session in started { WatcherNotice.announce(session) }
     }
 
     private func look(edge: UInt32) throws -> HubCallAnswer {
@@ -138,4 +149,27 @@ struct ApprovalPrompt {
         content.userInfo = [AgentApproval.requestKey: request]
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: request, content: content, trigger: nil))
     }
+}
+
+/// A notification per viewer or agent looking at this iPhone; the extension has no other way to show it.
+enum WatcherNotice {
+    static func announce(_ session: HubSessionInfo) {
+        let content = UNMutableNotificationContent()
+        let from = AgentApproval.plainText(session.from, maxLength: AgentApproval.maxAgentLength)
+        switch session.kind {
+        case .agent: content.title = String(localized: "An agent is looking at this iPhone")
+        case .view, .control: content.title = String(localized: "\(from) is watching this iPhone")
+        }
+        content.body = String(localized: "Stop sharing in Control Center to end it.")
+        content.threadIdentifier = "watchers"
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: identifier(session.id), content: content, trigger: nil))
+    }
+
+    static func withdraw(_ sessions: [UInt32]) {
+        guard !sessions.isEmpty else { return }
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: sessions.map(identifier))
+    }
+
+    private static func identifier(_ session: UInt32) -> String { "watcher-\(session)" }
 }

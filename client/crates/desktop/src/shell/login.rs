@@ -43,12 +43,22 @@ pub enum LoginError {
     #[error("This server is behind Cloudflare Access; log in there first.")]
     NeedsAccessLogin(Url),
     /// Cloudflare's browser check stops the app; `app_key_sent`: although an app key was sent.
-    #[error("{}", Error::CloudflareChallenge { app_key_sent: *app_key_sent })]
+    #[error("{}", challenge_message(*app_key_sent))]
     CloudflareChallenge { app_key_sent: bool },
     #[error("The server cannot be reached: {0}")]
     Unreachable(String),
     #[error("{0}")]
     Refused(String),
+}
+
+fn challenge_message(app_key_sent: bool) -> &'static str {
+    if app_key_sent {
+        "Cloudflare is still stopping the app before it reaches your server, although the app key was sent: the key \
+         is not the one in the server's Cloudflare rule, or the rule cannot skip this check."
+    } else {
+        "Cloudflare is stopping the app before it reaches your server. Enter the server's app key: the server's \
+         Cloudflare rule lets requests with it through."
+    }
 }
 
 impl From<Error> for LoginError {
@@ -137,6 +147,48 @@ mod tests {
     #[cfg(unix)]
     fn has_login(secrets: &MemorySecretStore) -> bool {
         secrets.get("session").unwrap().is_some()
+    }
+
+    /// A server behind Cloudflare's browser check: every request gets 403 with `cf-mitigated: challenge`. Returns
+    /// its address; the thread ends with the test process.
+    fn challenging_server() -> Url {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = [0u8; 8192];
+                let _ = stream.read(&mut request);
+                let body = "<html>Just a moment...</html>";
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn the_browser_check_asks_for_the_app_key_and_says_when_a_sent_key_was_not_enough() {
+        let dir = std::env::temp_dir().join(format!("agenthub-login-challenge-{}", std::process::id()));
+        let secrets = Arc::new(MemorySecretStore::default());
+        let mut config = ClientConfig::new(challenging_server(), dir.clone(), test_device());
+        config.secrets = Some(secrets.clone() as Arc<dyn SecretStore>);
+        let client = Client::new(config, |_| {}).unwrap();
+        pollster::block_on(async {
+            let first = sign_in(&client, "admin", "pw").await;
+            assert_eq!(first, Err(LoginError::CloudflareChallenge { app_key_sent: false }));
+            assert!(!first.unwrap_err().to_string().contains("password"), "never told as a wrong password");
+            set_app_key(&client, Some("a-long-random-app-key")).await.unwrap();
+            assert!(client.has_app_key());
+            assert_eq!(sign_in(&client, "admin", "pw").await, Err(LoginError::CloudflareChallenge { app_key_sent: true }));
+            set_app_key(&client, None).await.unwrap();
+            assert!(!client.has_app_key());
+        });
+        drop(client);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// A client of a server address where nothing listens, with its own data directory.

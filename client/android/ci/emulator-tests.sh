@@ -9,6 +9,9 @@ out=$2
 APP=com.agenthub.android
 SERVER=http://10.0.2.2:8787
 ACCOUNT=(-e username person -e password standin-password)
+# The stand-in behind a Cloudflare-like browser check (test o). The core sends the app key over plain http only to a
+# loopback address, so the emulator reaches it on its own 127.0.0.1 through `adb reverse`.
+KEYED=(-e keyedServer http://127.0.0.1:8789 -e appKey standin-app-key)
 mkdir -p "$out"
 
 # `am instrument` exits 0 even when tests fail; its report ends in "OK (n tests)" only when all passed.
@@ -65,6 +68,7 @@ status=0
 
 # A notification's banner would lie over the app's toolbar when the next test starts and take its taps.
 adb shell settings put global heads_up_notifications_enabled 0
+adb reverse tcp:8789 tcp:8789
 install -g "$apks/agenthub-debug.apk"
 install "$apks/agenthub-e2e.apk"
 E2E_RUNNER="$APP.test/androidx.test.runner.AndroidJUnitRunner"
@@ -97,7 +101,7 @@ for theme in light dark; do
   adb shell rm -rf "$shots"
   adb logcat -c
   for test in "${tests[@]}"; do
-    instrument "e2e-$theme-${test#*#}" -e class "$test" -e server "$SERVER" "${ACCOUNT[@]}" "$E2E_RUNNER" || status=1
+    instrument "e2e-$theme-${test#*#}" -e class "$test" -e server "$SERVER" "${ACCOUNT[@]}" "${KEYED[@]}" "$E2E_RUNNER" || status=1
     pull_screenshots "$out/screenshots-$theme" || status=1
   done
   adb logcat -d >"$out/logcat-e2e-$theme.txt"
