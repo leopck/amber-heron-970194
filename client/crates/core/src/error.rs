@@ -79,6 +79,16 @@ impl Error {
     pub fn is_no_answer(&self) -> bool {
         matches!(self, Error::Network(_) | Error::TimedOut)
     }
+
+    /// The server's answer cannot be had for now: no answer, or Cloudflare stops the app before the server (its
+    /// browser check, an Access login). What is stored here is shown meanwhile; the connection state tells why.
+    pub fn is_out_of_reach(&self) -> bool {
+        self.is_no_answer()
+            || matches!(
+                self,
+                Error::CloudflareChallenge { .. } | Error::NeedsAccessLogin(_)
+            )
+    }
 }
 
 impl From<serde_json::Error> for Error {

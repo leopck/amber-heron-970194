@@ -11,6 +11,7 @@ import com.agenthub.kit.ConversationState
 import com.agenthub.kit.CoreApi
 import com.agenthub.kit.CoreEvent
 import com.agenthub.kit.CoreException
+import com.agenthub.kit.Reach
 import com.agenthub.kit.TooManyAttachmentsException
 import com.agenthub.kit.model.Account
 import kotlinx.coroutines.Dispatchers
@@ -58,10 +59,22 @@ class ChatViewModel(application: Application, private val core: CoreApi, val con
             val page = core.openConversation(conversationId)
             _state.update { it.withNewest(page) }
         }
-        guarded {
-            val accounts = core.meta().accounts
+        // The agents come with meta, which the core never answers from the store: asked again once the server can
+        // be reached, and a failure for want of the server is said by the composer, not as an error.
+        viewModelScope.launch {
+            connection.reach.collect { reach -> if (reach == Reach.Reachable && _accounts.value.isEmpty()) loadAccounts() }
+        }
+    }
+
+    private val connection get() = getApplication<Application>().app.connection
+
+    private suspend fun loadAccounts() {
+        try {
+            val accounts = connection.reaching { core.meta() }.accounts
             _accounts.value = accounts
             if (_selected.value == null) _selected.value = accounts.firstOrNull()
+        } catch (e: CoreException) {
+            if (Reach.of(e) == Reach.Reachable) _error.value = e.message
         }
     }
 
@@ -73,10 +86,13 @@ class ChatViewModel(application: Application, private val core: CoreApi, val con
         val first = _state.value.turns.firstOrNull() ?: return
         if (loadingEarlier || !_state.value.hasEarlier) return
         loadingEarlier = true
-        guarded {
+        viewModelScope.launch {
             try {
                 val page = core.earlierTurns(conversationId, first.id)
                 _state.update { it.withEarlier(page) }
+            } catch (e: CoreException) {
+                // Out of reach the core gives what is stored; beyond that the composer already says why.
+                if (Reach.of(e) == Reach.Reachable) _error.value = e.message
             } finally {
                 loadingEarlier = false
             }
@@ -86,6 +102,7 @@ class ChatViewModel(application: Application, private val core: CoreApi, val con
     /** Sends the prompt with the uploaded files; false when there is nothing to send yet. */
     fun send(prompt: String): Boolean {
         val tray = _tray.value
+        if (connection.reach.value != Reach.Reachable) return false
         if (tray.isUploading || (prompt.isBlank() && tray.attachmentIds.isEmpty())) return false
         val accounts = listOfNotNull(_selected.value)
         guarded {

@@ -47,8 +47,11 @@ open class CoreException(message: String, cause: Throwable? = null) : Exception(
  */
 class CloudflareChallengeException(message: String, val appKeySent: Boolean, cause: Throwable? = null) : CoreException(message, cause)
 
+/** No answer came: the network is gone, or the connection died or stalled (the core's `Error::is_no_answer`). */
+open class NoAnswerException(message: String, cause: Throwable? = null) : CoreException(message, cause)
+
 /** The server did not answer within the core's limit (20 s for an ordinary request). */
-class TimedOutException(message: String, cause: Throwable? = null) : CoreException(message, cause)
+class TimedOutException(message: String, cause: Throwable? = null) : NoAnswerException(message, cause)
 
 /** What the person reads when Cloudflare's browser check stops the app; the core's wording (crates/core/src/error.rs). */
 object CloudflareCheck {

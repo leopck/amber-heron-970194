@@ -55,6 +55,7 @@ import com.agenthub.android.app
 import com.agenthub.android.ui.BackBar
 import com.agenthub.android.ui.Navigation
 import com.agenthub.android.ui.Screen
+import com.agenthub.android.ui.rememberReach
 import com.agenthub.kit.AttachmentTray
 import com.agenthub.kit.ChatRow
 import com.agenthub.kit.ChatRowId
@@ -75,9 +76,10 @@ fun ChatScreen(core: CoreApi, screen: Screen.Chat, navigation: Navigation) {
         onDispose { if (app.connection.visibleConversation == screen.conversationId) app.connection.visibleConversation = null }
     }
 
+    val reach = rememberReach(core)
     Scaffold(
         topBar = { BackBar(screen.title.ifEmpty { "Conversation" }, navigation) },
-        bottomBar = { Composer(model) },
+        bottomBar = { Composer(model, sendingOff = reach.message) },
     ) { padding ->
         ChatList(core, state, model, Modifier.padding(padding))
     }
@@ -201,8 +203,9 @@ private fun statusText(status: com.agenthub.kit.model.Status): String? = when (s
     else -> null
 }
 
+/** `sendingOff`: why nothing can be sent now (the server is out of reach), or null. */
 @Composable
-private fun Composer(model: ChatViewModel) {
+private fun Composer(model: ChatViewModel, sendingOff: String?) {
     val tray by model.tray.collectAsStateWithLifecycle()
     val accounts by model.accounts.collectAsStateWithLifecycle()
     val selected by model.selected.collectAsStateWithLifecycle()
@@ -211,6 +214,12 @@ private fun Composer(model: ChatViewModel) {
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris -> model.attach(uris) }
 
     Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface).navigationBarsPadding().imePadding().padding(8.dp)) {
+        sendingOff?.let {
+            Text(
+                it, Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp).testTag("sending-off"),
+                color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall,
+            )
+        }
         if (tray.items.isNotEmpty()) TrayRow(tray, model::removeAttachment)
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = { pick.launch(arrayOf("*/*")) }) { Icon(Icons.Default.Add, "Attach files") }
@@ -220,7 +229,7 @@ private fun Composer(model: ChatViewModel) {
             )
             IconButton(
                 onClick = { if (model.send(text)) text = "" },
-                enabled = !tray.isUploading && (text.isNotBlank() || tray.attachmentIds.isNotEmpty()),
+                enabled = sendingOff == null && !tray.isUploading && (text.isNotBlank() || tray.attachmentIds.isNotEmpty()),
                 modifier = Modifier.testTag("send"),
             ) { Icon(Icons.AutoMirrored.Filled.Send, "Send") }
         }

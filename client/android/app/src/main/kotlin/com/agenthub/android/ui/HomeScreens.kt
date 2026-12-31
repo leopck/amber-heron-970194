@@ -29,6 +29,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
@@ -43,14 +44,21 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.agenthub.android.app
 import com.agenthub.kit.CoreApi
 import com.agenthub.kit.CoreException
+import com.agenthub.kit.Reach
 import com.agenthub.kit.model.ConnectionState
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(core: CoreApi, navigation: Navigation) {
-    val meta = rememberLoad(Unit) { core.meta() }
+    val connection = LocalContext.current.app.connection
+    // The core never answers meta from the store: whether it comes is whether the server can be reached.
+    val meta = rememberLoad(Unit) { connection.reaching { core.meta() } }
     val projects = rememberLoad(Unit) { core.projects() }
+    val reachable = connection.reach.collectAsStateWithLifecycle().value == Reach.Reachable
+    LaunchedEffect(reachable) {
+        if (reachable && meta.value is Load.Failed) meta.retry()
+    }
     Scaffold(
         topBar = {
             TopAppBar(
@@ -68,7 +76,7 @@ fun HomeScreen(core: CoreApi, navigation: Navigation) {
     ) { padding ->
         Column(Modifier.padding(padding)) {
             ConnectionLine()
-            LoadView(projects) { list ->
+            StoredListView(core, projects) { list ->
                 LazyColumn(Modifier.fillMaxSize().testTag("projects")) {
                     items(list, key = { it.id }) { project ->
                         ListRow(
@@ -105,7 +113,7 @@ fun ConversationsScreen(core: CoreApi, screen: Screen.Conversations, navigation:
         },
     ) { padding ->
         Box(Modifier.padding(padding)) {
-            LoadView(conversations) { list ->
+            StoredListView(core, conversations) { list ->
                 LazyColumn(Modifier.fillMaxSize().testTag("conversations")) {
                     items(list, key = { it.id }) { c ->
                         ListRow(
@@ -139,10 +147,16 @@ fun ListRow(title: String, subtitle: String?, color: Color?, onClick: () -> Unit
     HorizontalDivider()
 }
 
-/** A line under the title while the connection is not online, saying why. */
+/**
+ * A line under the title while the connection is not online, saying why. None while the server cannot be reached:
+ * the notice above the stored list says so then.
+ */
 @Composable
 fun ConnectionLine() {
-    val state by LocalContext.current.app.connection.state.collectAsStateWithLifecycle()
+    val connection = LocalContext.current.app.connection
+    val state by connection.state.collectAsStateWithLifecycle()
+    val reach by connection.reach.collectAsStateWithLifecycle()
+    if (reach != Reach.Reachable) return
     val text = when (val s = state) {
         ConnectionState.Online, ConnectionState.Disabled -> return
         ConnectionState.Connecting -> "Connecting…"

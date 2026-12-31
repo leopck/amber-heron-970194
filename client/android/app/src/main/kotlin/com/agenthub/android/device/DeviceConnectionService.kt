@@ -26,6 +26,8 @@ import com.agenthub.kit.control.HostingIndicator
  * Android 15). `mediaProjection` is added only while a screen-sharing session runs, after the person agreed.
  */
 class DeviceConnectionService : LifecycleService() {
+    /** A screen-sharing projection runs: the service is a `mediaProjection` service. Read on the main thread too. */
+    @Volatile
     private var projecting = false
 
     override fun onCreate() {
@@ -46,9 +48,22 @@ class DeviceConnectionService : LifecycleService() {
     }
 
     private fun enterForeground() {
-        val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
-            (if (projecting) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0)
-        ServiceCompat.startForeground(this, Notifications.ID_CONNECTION, notification(app.connection.hosting.value), type)
+        val notification = notification(app.connection.hosting.value)
+        if (projecting) {
+            try {
+                ServiceCompat.startForeground(
+                    this, Notifications.ID_CONNECTION, notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
+                )
+                return
+            } catch (e: SecurityException) {
+                // Android refuses the type once the projection is over; it can end (the person's own controls, the
+                // screen locking) before ScreenCapture's onStop reaches endProjection.
+                Log.i("AgentHub", "Screen sharing has ended; the connection stays without it: ${e.message}")
+                projecting = false
+            }
+        }
+        ServiceCompat.startForeground(this, Notifications.ID_CONNECTION, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
     }
 
     private fun notification(hosting: HostingIndicator): Notification {
