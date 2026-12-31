@@ -636,3 +636,44 @@ async fn a_server_that_hangs_up_on_the_device_link_is_unavailable_after_two_trie
     drop(client);
     let _ = std::fs::remove_dir_all(data_dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_redirected_to_another_address_is_not_followed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Where a hostile redirect points: it must never see the password.
+    let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let elsewhere_port = elsewhere.local_addr().unwrap().port();
+    let reached = Arc::new(AtomicU32::new(0));
+    let counted = reached.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = elsewhere.accept().await {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}").await;
+        }
+    });
+    // The server the client talks to answers the login with a 307 that keeps the body.
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = server.accept().await {
+            let mut buffer = [0u8; 4096];
+            let n = stream.read(&mut buffer).await.unwrap_or(0);
+            let answer = if is_upgrade(&buffer[..n]) {
+                "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+            } else {
+                format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{elsewhere_port}/api/auth/login\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+            };
+            let _ = stream.write_all(answer.as_bytes()).await;
+        }
+    });
+    let data_dir = std::env::temp_dir().join(format!("agenthub-redirect-{}-{port}", std::process::id()));
+    let config = agenthub_core::ClientConfig::new(format!("http://127.0.0.1:{port}/").parse().unwrap(), data_dir.clone(), device("core-test-redirect", "R"));
+    let client = agenthub_core::Client::new(config, |_| {}).unwrap();
+    let refused = client.login("admin", "the password").await;
+    let named = format!("127.0.0.1:{elsewhere_port}");
+    assert!(matches!(&refused, Err(Error::Refused(message)) if message.contains(&named)), "{refused:?}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(reached.load(Ordering::SeqCst), 0, "the other address never got the request");
+    drop(client);
+    let _ = std::fs::remove_dir_all(data_dir);
+}

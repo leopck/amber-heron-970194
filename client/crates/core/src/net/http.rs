@@ -70,7 +70,7 @@ impl Http {
             if is_access_login(attempt.url()) {
                 return attempt.stop();
             }
-            let target = attempt.url().host_str().unwrap_or("another address").to_string();
+            let target = attempt.url().origin().ascii_serialization();
             if attempt.previous().len() >= MAX_REDIRECTS {
                 return attempt.error(LeftTheServer(format!("{target} (too many redirects)")));
             }

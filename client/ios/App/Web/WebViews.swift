@@ -107,6 +107,14 @@ private struct AccessLoginView: UIViewRepresentable {
             onHost(webView.url?.host() ?? "")
         }
 
+        /// Identity providers' pages may load, but only over https (or plain http on a private network). Certificate
+        /// errors are not handled here, so WebKit refuses such pages and offers no way past them.
+        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+            guard let url = action.request.url else { return .cancel }
+            // Sign-in pages build frames from about:blank; it loads nothing from the network.
+            return ServerAddress.mayLoad(url) || url.absoluteString == "about:blank" ? .allow : .cancel
+        }
+
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             guard !delivered, let url = webView.url, ServerAddress.isSameOrigin(url, as: server) else { return }
             Task { await deliverAccessCookie(from: webView.configuration.websiteDataStore.httpCookieStore) }
