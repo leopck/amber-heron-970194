@@ -62,6 +62,8 @@ class EndToEndTest {
     @Test
     fun a_signsInAndShowsProjects() {
         launch()
+        // The first screen (sign-in or projects) shows once the core has loaded; until then neither does.
+        find(By.res(java.util.regex.Pattern.compile("sign-in|projects")), timeoutMs = 20_000)
         if (device.hasObject(By.res("sign-in"))) {
             find(By.res("server")).text = server
             if (server.startsWith("http://")) find(By.res("plain-http-warning"))
@@ -296,10 +298,10 @@ class EndToEndTest {
         device.wait(Until.hasObject(By.pkg(packageName).depth(0)), 15_000)
     }
 
+    /** The projects, from wherever the app is: Back only while there is a screen to go back from (never out of it). */
     private fun home() {
         launch()
-        repeat(5) { if (!device.hasObject(By.res("projects"))) device.pressBack() }
-        if (!device.hasObject(By.res("projects"))) launch()
+        while (!device.wait(Until.hasObject(By.res("projects")), 5_000) && device.hasObject(By.desc("Back"))) device.pressBack()
         find(By.res("projects"), timeoutMs = 15_000)
     }
 

@@ -32,8 +32,16 @@ EXAMPLE_ADDRESSES=(
   10.0.2.2 10.20.30.4 10.20.30.40 100.100.1.2 100.64.0.0 100.64.77.7 172.20.0.5 172.20.1.2 192.168.1.20 192.168.77.1
   192.168.77.20
 )
-# An address in 10/8, 172.16/12, 192.168/16 or 100.64/10, with the character before and after it.
-PRIVATE_V4='(^|[^0-9.])(10\.[0-9]{1,3}|192\.168|172\.(1[6-9]|2[0-9]|3[01])|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7]))\.[0-9]{1,3}\.[0-9]{1,3}([^0-9]|$)'
+# Runs of digits and dots: every IPv4 address is one, and a match never takes the character beside it, so two
+# addresses with one character between them are two matches.
+DOTTED='[0-9]+(\.[0-9]+)+'
+# awk: whether a run is an address in 10/8, 172.16/12, 192.168/16 or 100.64/10.
+IS_PRIVATE='function is_private(run,    part, i) {
+  if (split(run, part, ".") != 4) return 0
+  for (i = 1; i <= 4; i++) if (length(part[i]) > 3 || part[i] + 0 > 255) return 0
+  return part[1] == 10 || (part[1] == 192 && part[2] == 168) || (part[1] == 172 && part[2] + 0 >= 16 && part[2] + 0 <= 31) ||
+    (part[1] == 100 && part[2] + 0 >= 64 && part[2] + 0 <= 127)
+}'
 
 fail() { echo "export: $*" >&2; exit 1; }
 
@@ -159,19 +167,18 @@ private_words() {
   esac
 }
 
-# The /24 networks (as `192.168.0`) of the addresses on stdin, one match per line.
-networks_of() {
-  awk '{ if (match($0, /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/)) { a = substr($0, RSTART, RLENGTH); sub(/\.[0-9]+$/, "", a); print a } }' |
-    sort -u
+# The /24 networks (as `192.168.0`) of the private addresses among the runs on stdin, one per line.
+private_networks() {
+  awk "$IS_PRIVATE"' is_private($0) { sub(/\.[0-9]+$/, ""); print }' | sort -u
 }
 
 # Networks whose addresses never go out: the ones the rest of the repository names, and this computer's own.
 refused_networks() {
-  search -rhoaE "$PRIVATE_V4" --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target --exclude-dir=client \
-    --exclude-dir=data --exclude-dir=dist "$repo" | networks_of
+  search -rhoaE "$DOTTED" --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target --exclude-dir=client \
+    --exclude-dir=data --exclude-dir=dist "$repo" | private_networks
   local interfaces
   if command -v ifconfig >/dev/null; then interfaces=$(ifconfig); else interfaces=$(ip -4 addr show); fi
-  printf '%s\n' "$interfaces" | search -oaE "$PRIVATE_V4" | networks_of
+  printf '%s\n' "$interfaces" | search -oaE "$DOTTED" | private_networks
 }
 
 # Prints `file:line: what` for each finding, never the private text itself.
@@ -184,17 +191,17 @@ scan_text() {
 # Private addresses: only listed examples, and none in a refused network.
 scan_addresses() {
   refused_networks | sort -u >"$work/networks"
-  (cd "$dest" && search -rnoaE "$PRIVATE_V4" .) |
-    awk -v examples="${EXAMPLE_ADDRESSES[*]}" -v networks="$work/networks" '
+  (cd "$dest" && search -rnoaE "$DOTTED" .) |
+    awk -v examples="${EXAMPLE_ADDRESSES[*]}" -v networks="$work/networks" "$IS_PRIVATE"'
       BEGIN {
         n = split(examples, listed, " "); for (i = 1; i <= n; i++) example[listed[i]] = 1
         while ((getline line < networks) > 0) refused[line] = 1
       }
       {
         if (match($0, /:[0-9]+:/) == 0) next
-        place = substr($0, 1, RSTART + RLENGTH - 2); rest = substr($0, RSTART + RLENGTH)
-        if (match(rest, /[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/) == 0) next
-        address = substr(rest, RSTART, RLENGTH); network = address; sub(/\.[0-9]+$/, "", network)
+        place = substr($0, 1, RSTART + RLENGTH - 2); address = substr($0, RSTART + RLENGTH)
+        if (!is_private(address)) next
+        network = address; sub(/\.[0-9]+$/, "", network)
         if (!(address in example)) print place ": private address that is not a listed example"
         else if (network in refused) print place ": address in this computer'"'"'s network or the home network"
       }' | sort -u | sed 's|^\./||' >>"$findings"

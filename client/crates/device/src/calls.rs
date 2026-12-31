@@ -19,7 +19,8 @@ use crate::overlay::{ConfirmReply, Overlay, Question};
 use crate::person::Guard;
 use crate::person::PersonMonitor;
 use crate::plan::{
-    Checkpoint, Context, Pauses, Plan, Step, act_question, agent_confirmed, key_risks, press_risk,
+    Checkpoint, Context, Pauses, Plan, Step, act_question, agent_confirmed, click_risk, key_risks,
+    press_risk,
 };
 use crate::platform::{Foreground, OsInput, Permission, Platform};
 use crate::prompts::{self, AGENT_NAME_MAX_CHARS, TASK_MAX_CHARS, one_line};
@@ -282,10 +283,18 @@ impl Calls {
             Err(error) => return cannot_see(error),
         };
         match checkpoint {
-            Checkpoint::Press { at, signals } => match self.platform.element_at(*at) {
+            Checkpoint::Press {
+                at,
+                button,
+                signals,
+            } => match self.platform.element_at(*at) {
                 Ok(element) => {
                     let target = element.as_ref().map(|e| (e.role, e.label.as_str()));
-                    press_risk(target, &focus, *signals).into_iter().collect()
+                    let press = press_risk(target, &focus, *signals);
+                    press
+                        .into_iter()
+                        .chain(click_risk(*button, &focus))
+                        .collect()
                 }
                 Err(error) => cannot_see(error),
             },

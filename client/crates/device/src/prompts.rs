@@ -109,6 +109,14 @@ pub fn cannot_see(reason: &str) -> String {
     )
 }
 
+/// A paste into a terminal: the pasted text may end in a line break, which runs it.
+pub fn paste_in_terminal(app: Option<&str>) -> String {
+    format!(
+        "Paste into a terminal{}, which runs the pasted text if it holds a line break",
+        in_app(app)
+    )
+}
+
 pub fn run_in_terminal(typed: &str, app: Option<&str>) -> String {
     let typed = one_line(typed, COMMAND_MAX_CHARS);
     if typed.is_empty() {

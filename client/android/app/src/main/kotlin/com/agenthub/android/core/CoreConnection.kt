@@ -1,12 +1,14 @@
 package com.agenthub.android.core
 
 import android.content.Context
+import android.content.Intent
 import com.agenthub.android.Settings
 import com.agenthub.android.device.DeviceConnectionService
 import com.agenthub.android.device.Notifications
 import com.agenthub.android.device.PhoneHostImpl
 import com.agenthub.kit.CoreApi
 import com.agenthub.kit.CoreEvent
+import com.agenthub.kit.HostingBlock
 import com.agenthub.kit.NotificationVersions
 import com.agenthub.kit.ServerAddress
 import com.agenthub.kit.control.HostingIndicator
@@ -52,6 +54,34 @@ class CoreConnection(private val context: Context, private val settings: Setting
 
     val host = PhoneHostImpl(context, settings)
 
+    private val keyguard = context.getSystemService(android.app.KeyguardManager::class.java)
+    private val hostingBlock = HostingBlock(locked = keyguard.isKeyguardLocked)
+
+    init {
+        // Screen off and the user switches are only sent to receivers registered at run time.
+        val filter = android.content.IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+            addAction(Intent.ACTION_USER_BACKGROUND)
+            addAction(Intent.ACTION_USER_FOREGROUND)
+        }
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                when (intent.action) {
+                    Intent.ACTION_SCREEN_OFF -> hostingBlock.locked()
+                    // Without a screen lock no USER_PRESENT may follow on some phones: the keyguard says it directly.
+                    Intent.ACTION_SCREEN_ON -> if (!keyguard.isKeyguardLocked) hostingBlock.unlocked()
+                    Intent.ACTION_USER_PRESENT -> hostingBlock.unlocked()
+                    Intent.ACTION_USER_BACKGROUND -> hostingBlock.otherUserInFront()
+                    Intent.ACTION_USER_FOREGROUND -> hostingBlock.ownUserInFront()
+                }
+                _core.value?.setHostingBlocked(hostingBlock.reason)
+            }
+        }
+        androidx.core.content.ContextCompat.registerReceiver(context, receiver, filter, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
+    }
+
     /** Starts the core for `server`, restoring a saved login. Returns the running core. */
     fun start(server: ServerAddress): CoreApi {
         _core.value?.let { return it }
@@ -64,6 +94,7 @@ class CoreConnection(private val context: Context, private val settings: Setting
             onEvent = ::onEvent,
         )
         core.setPowerSaving(context.getSystemService(android.os.PowerManager::class.java).isPowerSaveMode)
+        core.setHostingBlocked(hostingBlock.reason)
         _core.value = core
         _signedIn.value = core.isSignedIn()
         if (settings.keepConnected) DeviceConnectionService.start(context)

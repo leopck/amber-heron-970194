@@ -14,6 +14,12 @@ object Prompts {
             "it recognises that an agent is about to send, buy, pay, publish or delete something, but it cannot recognise " +
             "everything. Touch the screen to take over and stop the agent."
 
+    /**
+     * Under the Allow control and Allow agents switches while off, as on the desktops
+     * (client/crates/desktop/src/devices/page.rs, WHO_CAN_USE), with "phone" for "computer".
+     */
+    const val WHO_CAN_USE = "Whoever controls your AgentHub server, or your login, can use this phone while this is on."
+
     const val ACT_TITLE = "An agent needs your permission"
     /** Above what an agent shows on the screen with `show`, as on the desktops. */
     const val AGENT_SHOWS_HEADING = "The agent shows (not checked)"

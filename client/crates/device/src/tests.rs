@@ -1,7 +1,8 @@
 //! The call flow of [`DesktopHost`] against a fake platform and a fake overlay: what runs, in which order, and
 //! what stops it.
+use std::mem;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -72,6 +73,10 @@ struct FakeState {
     person: Option<Arc<dyn Fn(PersonInput) + Send + Sync>>,
     /// Called with each injected event, to play the screen or the person reacting to it.
     on_inject: Option<InputReaction>,
+    /// Makes the next start of a capture wait until something is sent, as macOS's permission dialog would.
+    start_gate: Option<mpsc::Receiver<()>>,
+    /// Makes the next start of a capture fail.
+    fail_next_start: bool,
 }
 
 struct FakePlatform {
@@ -268,8 +273,15 @@ impl Platform for Shared {
         _: &Display,
         frames: Arc<dyn FrameReceiver>,
     ) -> Result<Box<dyn CaptureStream>> {
+        let gate = self.0.lock().start_gate.take();
+        if let Some(gate) = gate {
+            gate.recv().ok();
+        }
         {
             let mut state = self.0.lock();
+            if mem::take(&mut state.fail_next_start) {
+                return Err(DeviceError::os("SCStream.startCapture", "refused"));
+            }
             state.receiver = Some(Arc::clone(&frames));
             state.did.push(Did::StartCapture);
         }
@@ -1557,12 +1569,18 @@ fn escape_twice_refuses_a_first_approval_question_without_any_session() {
     wait_until("the person is asked", || {
         !setup.overlay.questions().is_empty()
     });
-    assert!(setup.platform.is_watching(), "Esc twice is listened for while the question is open");
+    assert!(
+        setup.platform.is_watching(),
+        "Esc twice is listened for while the question is open"
+    );
     setup.platform.person(PersonInput::KeyDown(KeyKind::Escape));
     setup.platform.person(PersonInput::KeyDown(KeyKind::Escape));
     assert_eq!(call.join().unwrap().unwrap(), CallAnswer::Approval(false));
     assert_eq!(setup.overlay.stopped(), vec![StopReason::EscapeTwice]);
-    assert!(!setup.platform.is_watching(), "nothing is watched once no call runs");
+    assert!(
+        !setup.platform.is_watching(),
+        "nothing is watched once no call runs"
+    );
 }
 
 // ---------------------------------------------------------------- permissions, show, capture
@@ -2064,4 +2082,90 @@ fn a_stream_that_stalls_after_every_picture_gets_ever_fewer_pictures() {
         setup.platform.small_pictures()
     );
     assert_eq!(setup.platform.pictures(), 0);
+}
+
+// ---------------------------------------------------------------- a capture that is slow to start
+
+impl FakePlatform {
+    /// Makes the next capture start wait until the returned sender sends.
+    fn hold_next_start(&self) -> mpsc::Sender<()> {
+        let (release, gate) = mpsc::channel();
+        self.lock().start_gate = Some(gate);
+        release
+    }
+
+    fn is_capturing(&self) -> bool {
+        self.lock().receiver.is_some()
+    }
+}
+
+/// Waits until a thread is inside the held capture start.
+fn wait_until_starting(platform: &FakePlatform) {
+    wait_until("the capture is starting", || {
+        platform.lock().start_gate.is_none()
+    });
+}
+
+#[test]
+fn a_viewer_who_leaves_while_the_capture_starts_leaves_nothing_running() {
+    let setup = setup(Answer::Allow);
+    let release = setup.platform.hold_next_start();
+    let host = Arc::clone(&setup.host);
+    let starting = thread::spawn(move || host.start_capture(picture_sink().0));
+    wait_until_starting(&setup.platform);
+    let host = Arc::clone(&setup.host);
+    let stopping = thread::spawn(move || host.stop_capture());
+    thread::sleep(Duration::from_millis(50));
+    release.send(()).unwrap();
+    starting.join().unwrap().unwrap();
+    stopping.join().unwrap();
+    assert!(!setup.platform.is_capturing(), "the capture stopped");
+    // A call's capture afterwards must not be glanced at for the viewer who left. A picture taken in the moment the
+    // viewer was there may still finish first.
+    thread::sleep(Duration::from_millis(150));
+    let while_watched = setup.platform.small_pictures();
+    setup.look();
+    setup.platform.stall();
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(setup.platform.small_pictures(), while_watched);
+    wait_until("the call's capture stopped", || {
+        !setup.platform.is_capturing()
+    });
+}
+
+#[test]
+fn a_call_cancelled_while_the_capture_starts_leaves_nothing_running() {
+    let setup = setup(Answer::Allow);
+    let release = setup.platform.hold_next_start();
+    let (cancel, call) = setup.call_in_background(Call::Look { edge: 32 });
+    wait_until_starting(&setup.platform);
+    cancel.cancel();
+    release.send(()).unwrap();
+    assert!(call.join().unwrap().is_err(), "the cancelled call fails");
+    wait_until("the capture stopped", || !setup.platform.is_capturing());
+}
+
+#[test]
+fn a_second_call_waiting_while_the_first_starts_the_capture_leaves_nothing_running() {
+    let setup = setup(Answer::Allow);
+    let release = setup.platform.hold_next_start();
+    let (cancel_first, first) = setup.call_in_background(Call::Look { edge: 32 });
+    wait_until_starting(&setup.platform);
+    let (_, second) = setup.call_in_background(Call::Look { edge: 32 });
+    cancel_first.cancel();
+    release.send(()).unwrap();
+    assert!(first.join().unwrap().is_err(), "the cancelled call fails");
+    assert!(second.join().unwrap().is_ok(), "the second call answers");
+    wait_until("the capture stopped", || !setup.platform.is_capturing());
+}
+
+#[test]
+fn a_viewer_whose_capture_failed_to_start_keeps_no_later_capture_running() {
+    let setup = setup(Answer::Allow);
+    setup.platform.lock().fail_next_start = true;
+    assert!(setup.host.start_capture(picture_sink().0).is_err());
+    setup.look();
+    wait_until("the call's capture stopped", || {
+        !setup.platform.is_capturing()
+    });
 }

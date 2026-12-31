@@ -78,6 +78,21 @@ public enum ServerAddress {
         return isLoopback || (bytes[0] & 0xfe) == 0xfc || (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80)
     }
 
+    /// Whether a page may be loaded: https anywhere, plain http only on a private network (a login page over plain
+    /// http on the internet could be read or changed on the way).
+    public static func mayLoad(_ url: URL) -> Bool {
+        switch url.scheme?.lowercased() {
+        case "https": true
+        case "http": url.host().map { isPrivate(host: $0) } ?? false
+        default: false
+        }
+    }
+
+    /// The password and login travel unencrypted to this address.
+    public static func isUnencrypted(_ url: URL) -> Bool {
+        url.scheme?.lowercased() == "http"
+    }
+
     /// Where a link in a chat answer may lead: http(s) only, relative links resolved against the server.
     public static func linkTarget(_ link: URL, server: URL) -> URL? {
         let resolved = URL(string: link.relativeString, relativeTo: server)?.absoluteURL

@@ -33,7 +33,11 @@ pub(crate) enum Step {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Checkpoint {
     /// A mouse button is about to be pressed here.
-    Press { at: OsPoint, signals: Signals },
+    Press {
+        at: OsPoint,
+        button: MouseButton,
+        signals: Signals,
+    },
     /// Enter or Space is about to be pressed; `typed` is the text typed since the last Enter.
     Key {
         key: SubmitKey,
@@ -42,38 +46,89 @@ pub(crate) enum Checkpoint {
     },
 }
 
-/// Keys that press buttons or run commands.
+/// Keys that press buttons, run commands or put text into a terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SubmitKey {
     Enter,
     Space,
+    /// A key that runs the typed line in a terminal's shell but does something harmless elsewhere ("open", "cut").
+    RunLine,
+    /// A key that pastes. In a terminal the pasted text may hold a line break, which runs it.
+    Paste,
+}
+
+const CONTROL: [KeyCode; 2] = [KeyCode::ControlLeft, KeyCode::ControlRight];
+const META: [KeyCode; 2] = [KeyCode::MetaLeft, KeyCode::MetaRight];
+const SHIFT: [KeyCode; 2] = [KeyCode::ShiftLeft, KeyCode::ShiftRight];
+
+/// Whether the held modifiers are exactly Ctrl (left or right), as a shell sees a control character.
+fn only_control(modifiers: &[KeyCode]) -> bool {
+    matches!(modifiers, [KeyCode::ControlLeft | KeyCode::ControlRight])
+}
+
+/// Whether either key of `pair` (left or right) is among the held modifiers.
+fn holds(modifiers: &[KeyCode], pair: [KeyCode; 2]) -> bool {
+    modifiers.iter().any(|m| pair.contains(m))
 }
 
 impl SubmitKey {
-    /// Enter, also with modifiers (Cmd+Enter submits in many apps), and Space without any.
+    /// What `combo` may do, judged by the default bindings of the shells people use (bash and other readline
+    /// programs, zsh, fish, PowerShell's PSReadLine in its Windows and Emacs modes, cmd) and of terminals:
+    /// - Enter with any modifiers (Cmd+Enter submits in many apps; Shift+Enter and Alt+Enter are Enter to a shell
+    ///   that does not bind them), and Ctrl+M and Ctrl+J, the control characters Enter sends.
+    /// - Ctrl+O: readline's operate-and-get-next, zsh's accept-line-and-down-history, PSReadLine's
+    ///   AcceptAndGetNext (Emacs mode). Ctrl+X: the start of readline's Ctrl+X Ctrl+E, which runs the line after
+    ///   editing it in an editor. Both run the line only in a terminal.
+    /// - Paste: Ctrl+V, Ctrl+Shift+V, Cmd+V (Win+V, the clipboard history, on Windows), Shift+Insert.
+    ///
+    /// Not covered, because no single key does it: vi mode's `v` (edit and run) after Esc, and a shell configured
+    /// to bind other keys.
     fn of(combo: &KeyCombo) -> Option<Self> {
+        let modifiers = combo.modifiers.as_slice();
         match combo.key {
             KeyCode::Enter | KeyCode::NumpadEnter => Some(SubmitKey::Enter),
-            // Terminals and many text fields take Ctrl+M and Ctrl+J as Enter.
-            KeyCode::KeyM | KeyCode::KeyJ
-                if matches!(
-                    combo.modifiers.as_slice(),
-                    [KeyCode::ControlLeft | KeyCode::ControlRight]
-                ) =>
-            {
-                Some(SubmitKey::Enter)
+            KeyCode::KeyM | KeyCode::KeyJ if only_control(modifiers) => Some(SubmitKey::Enter),
+            KeyCode::KeyO | KeyCode::KeyX if only_control(modifiers) => Some(SubmitKey::RunLine),
+            KeyCode::KeyV if holds(modifiers, CONTROL) || holds(modifiers, META) => {
+                Some(SubmitKey::Paste)
             }
-            KeyCode::Space if combo.modifiers.is_empty() => Some(SubmitKey::Space),
+            KeyCode::Insert if holds(modifiers, SHIFT) => Some(SubmitKey::Paste),
+            KeyCode::Space if modifiers.is_empty() => Some(SubmitKey::Space),
             _ => None,
         }
     }
 
+    /// The key's name in a question about the button it presses; only Enter and Space press buttons.
     fn name(self) -> &'static str {
         match self {
             SubmitKey::Enter => "Enter",
             SubmitKey::Space => "Space",
+            SubmitKey::RunLine | SubmitKey::Paste => "the key",
         }
     }
+
+    /// Whether the key ends the line, so the text typed so far is what runs.
+    fn ends_line(self) -> bool {
+        matches!(self, SubmitKey::Enter | SubmitKey::RunLine)
+    }
+
+    /// Whether the key presses a focused or default button.
+    fn presses_buttons(self) -> bool {
+        matches!(self, SubmitKey::Enter | SubmitKey::Space)
+    }
+}
+
+/// Whether a click with `button` pastes in a terminal: the right button in the Windows console and Windows Terminal,
+/// the middle one in many others.
+fn pastes_in_terminal(button: MouseButton) -> bool {
+    matches!(button, MouseButton::Right | MouseButton::Middle)
+}
+
+/// What a click with `button` would paste in the focused app, if it is a terminal.
+pub(crate) fn click_risk(button: MouseButton, focus: &Focus) -> Option<String> {
+    let app = focus.app.as_deref();
+    (pastes_in_terminal(button) && is_terminal(app, focus.executable.as_deref()))
+        .then(|| prompts::paste_in_terminal(app))
 }
 
 /// Whether the agent announced a consequential step with `confirm`.
@@ -137,6 +192,7 @@ pub(crate) fn key_risks(
                 .then(|| prompts::press_unlabelled(app))
         }
     };
+    let terminal = is_terminal(app, focus.executable.as_deref());
     let mut risks = Vec::new();
     if key == SubmitKey::Enter {
         risks.extend(
@@ -145,16 +201,21 @@ pub(crate) fn key_risks(
                 .as_deref()
                 .and_then(|l| pressed_button(l, prompts::enter_with_default_button)),
         );
-        if is_terminal(app, focus.executable.as_deref()) {
-            risks.push(prompts::run_in_terminal(typed, app));
-        }
     }
-    risks.extend(
-        focus
-            .focused_button
-            .as_deref()
-            .and_then(|l| pressed_button(l, prompts::key_on_focused_button)),
-    );
+    if terminal && key.ends_line() {
+        risks.push(prompts::run_in_terminal(typed, app));
+    }
+    if terminal && key == SubmitKey::Paste {
+        risks.push(prompts::paste_in_terminal(app));
+    }
+    if key.presses_buttons() {
+        risks.extend(
+            focus
+                .focused_button
+                .as_deref()
+                .and_then(|l| pressed_button(l, prompts::key_on_focused_button)),
+        );
+    }
     risks.dedup();
     risks
 }
@@ -264,10 +325,7 @@ impl Planner<'_> {
                 });
                 Ok(())
             }
-            Action::Type { text } => {
-                self.text(text);
-                Ok(())
-            }
+            Action::Type { text } => self.text(text),
             Action::Key { keys } => {
                 let combo = KeyCombo::parse(keys)?;
                 self.note_key(&combo);
@@ -287,7 +345,7 @@ impl Planner<'_> {
 
     fn click(&mut self, target: Target, button: MouseButton, count: u8) -> Result<()> {
         let point = self.point(target)?;
-        let at = self.press_check(point);
+        let at = self.press_check(point, button);
         for clicks in 1..=count.max(1) {
             self.inject(OsInput::Button {
                 at,
@@ -309,7 +367,7 @@ impl Planner<'_> {
     /// A drag that ends where it starts is a click, so it is checked like one.
     fn drag(&mut self, from: Target, to: PxPoint) -> Result<()> {
         let from = self.point(from)?;
-        let start = self.press_check(from);
+        let start = self.press_check(from, MouseButton::Left);
         self.inject(OsInput::Button {
             at: start,
             button: MouseButton::Left,
@@ -335,7 +393,15 @@ impl Planner<'_> {
         Ok(())
     }
 
-    fn text(&mut self, text: &str) {
+    /// Types `text`. Control characters other than line breaks and tabs are refused before anything runs: typed into
+    /// a terminal they act as keys (Ctrl+C, Esc sequences, Ctrl+O), which the checks before keys would not see.
+    fn text(&mut self, text: &str) -> Result<()> {
+        if let Some(c) = text
+            .chars()
+            .find(|&c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        {
+            return Err(DeviceError::ControlCharacter(c));
+        }
         for piece in text_pieces(text) {
             match piece {
                 TextPiece::Chars(chars) => {
@@ -353,6 +419,7 @@ impl Planner<'_> {
                 }
             }
         }
+        Ok(())
     }
 
     fn signals(&self) -> Signals {
@@ -365,7 +432,7 @@ impl Planner<'_> {
     /// Moves to `point`, noting what a press there would do as far as the last answer's elements tell, and puts a
     /// checkpoint before the press. The checkpoint also judges points without a known element, which the last answer
     /// cannot (its list is limited).
-    fn press_check(&mut self, point: PxPoint) -> OsPoint {
+    fn press_check(&mut self, point: PxPoint, button: MouseButton) -> OsPoint {
         let context = self.context;
         let known = context
             .elements
@@ -376,12 +443,17 @@ impl Planner<'_> {
         {
             self.recognise(risk);
         }
+        if let Some(risk) = click_risk(button, context.focus) {
+            self.recognise(risk);
+        }
         let at = self.os_point(point);
         self.inject(OsInput::Move(at));
         let signals = self.signals();
-        self.plan
-            .steps
-            .push(Step::Check(Checkpoint::Press { at, signals }));
+        self.plan.steps.push(Step::Check(Checkpoint::Press {
+            at,
+            button,
+            signals,
+        }));
         at
     }
 
@@ -390,7 +462,7 @@ impl Planner<'_> {
         let Some(key) = SubmitKey::of(combo) else {
             return;
         };
-        let typed = if key == SubmitKey::Enter {
+        let typed = if key.ends_line() {
             std::mem::take(&mut self.typed)
         } else {
             self.typed.clone()
@@ -627,6 +699,7 @@ mod tests {
                 Step::Inject(OsInput::Move(at)),
                 Step::Check(Checkpoint::Press {
                     at,
+                    button: MouseButton::Left,
                     signals: Signals::default()
                 }),
                 button(true, 1),
@@ -780,6 +853,140 @@ mod tests {
             .unwrap()
             .recognised
             .is_empty()
+        );
+    }
+
+    fn terminal() -> Focus {
+        Focus {
+            app: Some("Windows Terminal".into()),
+            executable: Some("WindowsTerminal.exe".into()),
+            ..Focus::default()
+        }
+    }
+
+    fn recognised_after_typing(focus: &Focus, keys: &str) -> Vec<String> {
+        let actions = [
+            Action::Type {
+                text: "rm -rf build".into(),
+            },
+            Action::Key { keys: keys.into() },
+        ];
+        plan_in(focus, &actions).unwrap().recognised
+    }
+
+    #[test]
+    fn every_key_a_shell_runs_the_line_with_asks_in_a_terminal_but_not_elsewhere() {
+        let run = "Run a command in a terminal in Windows Terminal: rm -rf build (together with anything typed there before)";
+        let paste = "Paste into a terminal in Windows Terminal, which runs the pasted text if it holds a line break";
+        let table: [(&str, &str); 14] = [
+            ("enter", run),
+            ("shift+enter", run),
+            ("alt+enter", run),
+            ("ctrl+enter", run),
+            ("ctrl+m", run),
+            ("ctrl+j", run),
+            ("ctrl+o", run),
+            ("ctrl+x", run),
+            ("ctrl+v", paste),
+            ("ctrl+shift+v", paste),
+            ("win+v", paste),
+            ("shift+insert", paste),
+            ("numpadenter", run),
+            ("cmd+v", paste),
+        ];
+        for (keys, expected) in table {
+            assert_eq!(
+                recognised_after_typing(&terminal(), keys),
+                vec![expected.to_owned()],
+                "{keys} in a terminal"
+            );
+            assert!(
+                recognised_after_typing(&mail(), keys).is_empty(),
+                "{keys} in Mail"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_keys_in_a_terminal_ask_nothing() {
+        for keys in [
+            "ctrl+c",
+            "ctrl+shift+o",
+            "alt+o",
+            "tab",
+            "up",
+            "ctrl+r",
+            "shift+v",
+            "insert",
+            "ctrl+insert",
+        ] {
+            assert!(
+                recognised_after_typing(&terminal(), keys).is_empty(),
+                "{keys}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_right_or_middle_click_pastes_in_a_terminal_and_a_left_one_does_not() {
+        let paste = "Paste into a terminal in Windows Terminal, which runs the pasted text if it holds a line break";
+        let at = Target::Point { x: 1500, y: 900 };
+        let clicked = |focus: &Focus, button| {
+            plan_in(
+                focus,
+                &[Action::Click {
+                    at,
+                    button,
+                    count: 1,
+                }],
+            )
+            .unwrap()
+            .recognised
+        };
+        assert_eq!(
+            clicked(&terminal(), MouseButton::Right),
+            vec![paste.to_owned()]
+        );
+        assert_eq!(
+            clicked(&terminal(), MouseButton::Middle),
+            vec![paste.to_owned()]
+        );
+        assert!(clicked(&terminal(), MouseButton::Left).is_empty());
+        assert!(clicked(&mail(), MouseButton::Right).is_empty());
+        assert_eq!(
+            click_risk(MouseButton::Right, &terminal()).as_deref(),
+            Some(paste)
+        );
+    }
+
+    #[test]
+    fn control_characters_cannot_be_typed_but_line_breaks_and_tabs_can() {
+        for c in ['\u{3}', '\u{f}', '\u{1b}', '\u{7f}', '\u{0}', '\u{85}'] {
+            let typed = plan(&[Action::Type {
+                text: format!("ls{c}"),
+            }]);
+            assert!(
+                matches!(typed, Err(DeviceError::ControlCharacter(found)) if found == c),
+                "{c:?}: {typed:?}"
+            );
+        }
+        assert!(
+            plan(&[Action::Type {
+                text: "a\tb\r\nc\n".into()
+            }])
+            .is_ok()
+        );
+        let nothing_ran = plan(&[
+            Action::Key {
+                keys: "enter".into(),
+            },
+            Action::Type {
+                text: "\u{1b}[A".into(),
+            },
+        ]);
+        assert!(
+            nothing_ran.is_err(),
+            "the whole act is refused, including its earlier steps"
         );
     }
 

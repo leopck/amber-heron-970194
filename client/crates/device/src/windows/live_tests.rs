@@ -1090,6 +1090,58 @@ fn latency_from_a_screen_change_and_from_input_to_the_captured_frame() {
     );
 }
 
+/// Sets the primary display to `width` × `height` for this session only, as a person would in Display settings.
+fn set_resolution(width: u32, height: u32) {
+    use windows::Win32::Graphics::Gdi::{
+        CDS_TYPE, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS,
+        EnumDisplaySettingsW,
+    };
+    let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    // SAFETY: `mode` is a properly sized DEVMODEW, read and then passed back to Windows.
+    unsafe {
+        EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut mode).ok().expect("the current mode can be read");
+        mode.dmPelsWidth = width;
+        mode.dmPelsHeight = height;
+        mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+        let changed = ChangeDisplaySettingsExW(PCWSTR::null(), Some(&mode), None, CDS_TYPE(0), None);
+        assert_eq!(changed, DISP_CHANGE_SUCCESSFUL, "the display driver refused {width}x{height}");
+    }
+}
+
+/// Puts the display back to 1920 × 1080 however the test ends, so later tests see the size they expect.
+struct RestoreResolution;
+
+impl Drop for RestoreResolution {
+    fn drop(&mut self) {
+        set_resolution(1920, 1080);
+    }
+}
+
+#[test]
+#[ignore = "needs a Windows desktop; see the module documentation"]
+fn after_a_resolution_change_the_display_and_the_captured_frames_follow() {
+    let _limit = TimeLimit::new("after_a_resolution_change_the_display_and_the_captured_frames_follow", TEST_LIMIT);
+    require_disposable_machine();
+    let _pixels = PhysicalPixels::enter();
+    let recorder = FrameRecorder::start();
+    let before = primary_monitor().expect("a primary display").bounds;
+    let _restore = RestoreResolution;
+    step("changing the resolution to 1280x720");
+    set_resolution(1280, 720);
+    let after = primary_monitor().expect("a primary display").bounds;
+    println!("primary display {}x{} → {}x{}", before.width(), before.height(), after.width(), after.height());
+    assert_eq!((after.width(), after.height()), (1280, 720));
+    let platform = super::WindowsPlatform::new().expect("the platform starts");
+    let display = crate::platform::Platform::display(&platform).expect("the display is read");
+    assert_eq!((display.size.width, display.size.height, display.scale), (1280, 720, 1.0));
+    step("waiting for a whole frame of the new size");
+    let whole_new_frame = || {
+        let frames = recorder.frames.lock().unwrap_or_else(PoisonError::into_inner);
+        frames.iter().any(|f| (f.width, f.height) == (1280, 720) && f.changed == [PixelRect { left: 0, top: 0, right: 1280, bottom: 720 }])
+    };
+    assert!(eventually(whole_new_frame), "no whole 1280x720 frame after the change; capture method {}", recorder.capture.method());
+}
+
 #[test]
 #[ignore = "needs a Windows desktop; see the module documentation"]
 fn the_start_menu_lists_notepad() {

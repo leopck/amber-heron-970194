@@ -69,6 +69,14 @@ impl PersonMonitor {
         Ok(Guard { monitor: self })
     }
 
+    /// Stops the running call and tells the overlay, as Esc twice does; for a stop the person made elsewhere.
+    pub fn stop_everything(&self, reason: StopReason) {
+        if let Some(call) = &self.lock().call {
+            call.stop(reason);
+        }
+        self.overlay.agents_stopped(reason);
+    }
+
     pub fn set_sessions_active(&self, active: bool) {
         let mut state = self.lock();
         state.sessions_active = active;
