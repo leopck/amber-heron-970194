@@ -100,10 +100,16 @@ final class ChatListController: UIViewController, UICollectionViewDelegate, UITe
                                 viewportHeight: collectionView.bounds.height, bottomInset: collectionView.adjustedContentInset.bottom)
     }
 
+    /// Rows near the end are measured only once they are laid out, so the first jump lands on estimated heights; the
+    /// second one, after those rows took their real size, reaches the end.
     private func scrollToEnd() {
-        collectionView.layoutIfNeeded()
-        let bottom = collectionView.contentSize.height - collectionView.bounds.height + collectionView.adjustedContentInset.bottom
-        collectionView.setContentOffset(CGPoint(x: 0, y: max(-collectionView.adjustedContentInset.top, bottom)), animated: false)
+        let count = collectionView.numberOfItems(inSection: 0)
+        guard count > 0 else { return }
+        let last = IndexPath(item: count - 1, section: 0)
+        for _ in 0..<2 {
+            collectionView.layoutIfNeeded()
+            collectionView.scrollToItem(at: last, at: .bottom, animated: false)
+        }
     }
 
     private struct Anchor {

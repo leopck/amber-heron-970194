@@ -215,7 +215,8 @@ class EndToEndTest {
      */
     private fun startControlService() {
         // Through UiDevice, whose accessibility connection keeps the services on (instrumentation.uiAutomation would
-        // reconnect without that flag).
+        // reconnect without that flag). Cleared first: writing the value it already has would not start the service.
+        device.executeShellCommand("settings delete secure enabled_accessibility_services")
         device.executeShellCommand("settings put secure enabled_accessibility_services $packageName/$packageName.device.ControlService")
         device.executeShellCommand("settings put secure accessibility_enabled 1")
         val accessibility = instrumentation.targetContext.getSystemService(AccessibilityManager::class.java)

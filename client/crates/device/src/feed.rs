@@ -17,6 +17,7 @@ use agenthub_core::host::FrameSink;
 use agenthub_core::screen::Frame;
 
 use crate::clock::{Clock, SystemClock};
+use crate::compare::changed_tiles;
 use crate::error::{DeviceError, Result, StopReason};
 use crate::geometry::Display;
 use crate::interrupt::Interrupt;
@@ -109,8 +110,8 @@ impl Frames {
         self.arrived.notify_all();
     }
 
-    /// Delivers `picture` as a change of the whole screen when it differs from `compared`, as long as that is still
-    /// the newest frame: a frame that arrived meanwhile is newer than the picture.
+    /// Delivers `picture` as a change of the tiles in which it differs from `compared`, as long as that is still the
+    /// newest frame: a frame that arrived meanwhile is newer than the picture.
     fn replace_if_changed(
         &self,
         compared: &Arc<dyn CapturedFrame>,
@@ -122,27 +123,21 @@ impl Frames {
             .frame
             .as_ref()
             .is_some_and(|frame| Arc::ptr_eq(frame, compared));
-        if !still_newest || same_pixels(&compared.frame(), &picture.frame()) {
+        if !still_newest {
+            return;
+        }
+        let changed = changed_tiles(&compared.frame(), &picture.frame());
+        if changed.is_empty() {
             return;
         }
         if let Some(sink) = &*viewer {
             sink.push(&Frame {
-                dirty: None,
+                dirty: Some(&changed),
                 ..picture.frame()
             });
         }
         self.make_newest(&mut newest, picture);
     }
-}
-
-fn same_pixels(a: &Frame<'_>, b: &Frame<'_>) -> bool {
-    let row_bytes = a.width as usize * 4;
-    (a.width, a.height) == (b.width, b.height)
-        && a.bgra
-            .chunks(a.stride)
-            .zip(b.bgra.chunks(b.stride))
-            .take(a.height as usize)
-            .all(|(row_a, row_b)| row_a[..row_bytes] == row_b[..row_bytes])
 }
 
 impl ScreenFeed {
@@ -232,8 +227,8 @@ impl ScreenFeed {
         }
     }
 
-    /// The screen now, for an agent's answer: the newest frame, or a picture taken now when that differs from it.
-    /// Waits up to `timeout` for the first frame after the capture started.
+    /// The screen now, for an agent's answer: a picture taken now where the platform takes them, else the newest
+    /// frame. Waits up to `timeout` for the first frame after the capture started.
     pub fn current_frame(
         &self,
         timeout: Duration,
@@ -242,8 +237,10 @@ impl ScreenFeed {
         self.first_frame(timeout, interrupt)?;
         let _checking = self.checking.lock().unwrap_or_else(PoisonError::into_inner);
         self.take_pending_input();
-        self.compare_with_picture()?;
-        self.newest_frame().ok_or(DeviceError::NoPicture(timeout))
+        match self.compare_with_picture()? {
+            Some(picture) => Ok(picture),
+            None => self.newest_frame().ok_or(DeviceError::NoPicture(timeout)),
+        }
     }
 
     /// Waits up to `timeout` for the first frame after the capture started.
@@ -353,18 +350,20 @@ impl ScreenFeed {
     }
 
     /// Compares the newest frame with a picture taken now, and makes the picture the newest frame when they differ.
-    fn compare_with_picture(&self) -> Result<()> {
+    /// Returns the picture, when the platform takes them.
+    fn compare_with_picture(&self) -> Result<Option<Arc<dyn CapturedFrame>>> {
         let Some(compared) = self.newest_frame() else {
-            return Ok(());
+            return Ok(None);
         };
         let picture = match &self.lock().stream {
             Some((stream, _)) => stream.picture_now()?,
             None => None,
         };
-        if let Some(picture) = picture {
-            self.frames.replace_if_changed(&compared, picture);
+        if let Some(picture) = &picture {
+            self.frames
+                .replace_if_changed(&compared, Arc::clone(picture));
         }
-        Ok(())
+        Ok(picture)
     }
 
     /// Glances at the screen while the viewer of `generation` watches; see the module documentation.
@@ -502,7 +501,7 @@ impl Glances {
             && self
                 .last
                 .as_ref()
-                .is_some_and(|last| !same_pixels(&last.frame(), &small.frame()))
+                .is_some_and(|last| !changed_tiles(&last.frame(), &small.frame()).is_empty())
     }
 
     fn taken(&mut self, small: Option<Arc<dyn CapturedFrame>>, arrivals: u64) {

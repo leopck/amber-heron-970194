@@ -63,13 +63,22 @@ class ConversationStateTest {
 
     @Test
     fun `earlier pages go in front and the newest page from the server replaces the local one`() {
-        val local = ConversationState.empty("c").withNewest(TurnPage(listOf(turn("3", 3), turn("4", 4)), hasMore = true))
+        val local = ConversationState.empty("c").withStored(TurnPage(listOf(turn("3", 3), turn("4", 4)), hasMore = true))
         val withEarlier = local.withEarlier(TurnPage(listOf(turn("1", 1), turn("2", 2), turn("3", 3)), hasMore = false))
         assertEquals(listOf("1", "2", "3", "4"), withEarlier.turns.map { it.id })
         assertFalse(withEarlier.hasEarlier)
         val fromServer = withEarlier.withNewest(TurnPage(listOf(turn("4", 4), turn("5", 5)), hasMore = true))
         assertEquals(listOf("1", "2", "3", "4", "5"), fromServer.turns.map { it.id })
         assertFalse(fromServer.hasEarlier, "older turns are already here")
+    }
+
+    /** Seen on the emulator: a conversation opened for the first time stayed empty, the store's empty page last. */
+    @Test
+    fun `the store's page arriving after the server's or a live turn changes nothing`() {
+        val server = ConversationState.empty("c").withNewest(TurnPage(listOf(turn("1", 1), turn("2", 2)), hasMore = false))
+        assertSame(server, server.withStored(TurnPage(emptyList(), hasMore = false)))
+        val live = ConversationState.empty("c").withTurn(turn("3", 3, Status.Running))
+        assertSame(live, live.withStored(TurnPage(listOf(turn("1", 1)), hasMore = false)))
     }
 
     @Test
