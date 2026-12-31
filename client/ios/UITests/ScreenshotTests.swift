@@ -100,6 +100,7 @@ final class ScreenshotTests: XCTestCase {
         guard ProcessInfo.processInfo.environment["AGENTHUB_APPEARANCE"] ?? "light" == "light" else {
             throw XCTSkip("Runs once per device, in light appearance")
         }
+        executionTimeAllowance = 600 // fifteen launches; ci/simulator-tests.sh allows other tests five minutes
         var lost: [Int] = []
         for attempt in 1...Self.signInTapAttempts {
             if attempt > 1 {

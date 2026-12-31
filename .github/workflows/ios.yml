@@ -63,6 +63,8 @@ jobs:
           for _ in $(seq 50); do curl -sf http://127.0.0.1:8787/api/health >/dev/null && exit 0; sleep 0.2; done
           cat "$RUNNER_TEMP/standin.log"; exit 1
       - name: Build once, test on an iPhone and an iPad simulator
+        # Leaves the job time to upload the results when something still hangs.
+        timeout-minutes: 60
         run: client/ios/ci/simulator-tests.sh "$RUNNER_TEMP/ios-results"
       - if: always()
         run: cp "$RUNNER_TEMP/standin.log" "$RUNNER_TEMP/ios-results/" 2>/dev/null || true
@@ -75,6 +77,5 @@ jobs:
           name: ios-test-results
           path: |
             ${{ runner.temp }}/ios-results/*.xcresult
-            ${{ runner.temp }}/ios-results/build.log
-            ${{ runner.temp }}/ios-results/standin.log
+            ${{ runner.temp }}/ios-results/*.log
           retention-days: 3
