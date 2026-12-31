@@ -108,6 +108,7 @@ fn keys(press: KeyPress) -> Vec<InputEvent> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "repository-tests"), ignore = "needs the AgentHub repository around client/ (feature repository-tests)")]
 fn a_viewer_sees_the_screen_in_tiles_controls_it_and_closes_it() {
     let p = pair();
     let screen: Arc<dyn ScreenSource> = Arc::new(block_on(p.viewer.open_device(SHOWN, true)).unwrap());
@@ -160,6 +161,7 @@ fn a_viewer_sees_the_screen_in_tiles_controls_it_and_closes_it() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "repository-tests"), ignore = "needs the AgentHub repository around client/ (feature repository-tests)")]
 fn refusals_ends_and_a_lost_device_say_why() {
     let p = pair();
     p.shown.set_device(false, false);
@@ -192,6 +194,7 @@ fn refusals_ends_and_a_lost_device_say_why() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "repository-tests"), ignore = "needs the AgentHub repository around client/ (feature repository-tests)")]
 fn a_lost_server_connection_closes_the_screen_and_says_why() {
     let mut p = pair();
     let screen = block_on(p.viewer.open_device(SHOWN, true)).unwrap();
@@ -205,6 +208,7 @@ fn a_lost_server_connection_closes_the_screen_and_says_why() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "repository-tests"), ignore = "needs the AgentHub repository around client/ (feature repository-tests)")]
 fn an_unanswered_approval_is_withdrawn_and_refuses_the_run() {
     let p = pair();
     let project = block_on(p.shown.create_project("Agents")).unwrap();
@@ -256,6 +260,7 @@ fn said_words(session: &Session) -> Vec<String> {
 }
 
 #[test]
+#[cfg_attr(not(feature = "repository-tests"), ignore = "needs the AgentHub repository around client/ (feature repository-tests)")]
 fn the_assistant_starts_takes_a_correction_while_it_works_and_stops() {
     let p = pair();
     let mut session = Session::default();
