@@ -1644,6 +1644,11 @@ impl HubClient {
         self.client.set_host(host.map(|h| Arc::new(ForeignHost(h)) as Arc<dyn DeviceHost>));
     }
 
+    /// Some(reason) while the device cannot be shown or used safely (e.g. locked); nil lifts it.
+    pub fn set_hosting_blocked(&self, reason: Option<String>) {
+        self.client.set_hosting_blocked(reason);
+    }
+
     pub fn hosted_sessions(&self) -> Vec<HubSessionInfo> {
         self.client.hosted_sessions().into_iter().map(Into::into).collect()
     }

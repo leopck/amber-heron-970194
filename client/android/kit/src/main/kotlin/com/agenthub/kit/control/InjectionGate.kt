@@ -19,23 +19,35 @@ enum class WindowKind {
 /** A window on the screen and whose it is. */
 data class ScreenWindow(val bounds: PixelRect, val kind: WindowKind)
 
-object WindowKinds {
-    private val PERMISSION_PACKAGES = setOf(
-        "com.android.permissioncontroller", "com.google.android.permissioncontroller",
-        // Up to Android 9 the package installer shows the permission dialogs; it also asks before installing apps.
-        "com.android.packageinstaller", "com.google.android.packageinstaller",
-    )
-    private const val SETTINGS_PACKAGE = "com.android.settings"
-
+/** Whose a window is; `settingsPackage` is the system settings app as Android names it on this phone. */
+class WindowKinds(private val ownPackage: String, private val settingsPackage: String) {
     /**
      * `namesAgentHub` is asked only for a system settings window: whether its text names this app, as its pages in
-     * App info, Accessibility and Special app access do.
+     * App info, Accessibility and Special app access do. `hasDialogButton` is asked only for a System UI window:
+     * whether it has a standard dialog's positive button (`android:id/button1`).
      */
-    fun of(packageName: String?, isAccessibilityOverlay: Boolean, ownPackage: String, namesAgentHub: () -> Boolean): WindowKind = when {
+    fun of(
+        packageName: String?,
+        isAccessibilityOverlay: Boolean,
+        namesAgentHub: () -> Boolean,
+        hasDialogButton: () -> Boolean,
+    ): WindowKind = when {
         isAccessibilityOverlay || packageName == ownPackage -> WindowKind.AgentHub
         packageName in PERMISSION_PACKAGES -> WindowKind.Guarded
-        packageName == SETTINGS_PACKAGE && namesAgentHub() -> WindowKind.Guarded
+        packageName == settingsPackage && namesAgentHub() -> WindowKind.Guarded
+        // System UI's questions (another app's screen recording, USB debugging) are standard dialogs; its
+        // notification shade and status bar are not.
+        packageName == SYSTEM_UI && hasDialogButton() -> WindowKind.Guarded
         else -> WindowKind.Ordinary
+    }
+
+    private companion object {
+        val PERMISSION_PACKAGES = setOf(
+            "com.android.permissioncontroller", "com.google.android.permissioncontroller",
+            // Up to Android 9 the package installer shows the permission dialogs; it also asks before installing apps.
+            "com.android.packageinstaller", "com.google.android.packageinstaller",
+        )
+        const val SYSTEM_UI = "com.android.systemui"
     }
 }
 
@@ -78,6 +90,14 @@ class InjectionGate {
 
     fun sharingEnded() {
         sharing = false
+    }
+
+    /**
+     * Throws while a question is open: an agent's `show` text beside it ("Tap Allow to continue") could pass for the
+     * phone's own words. Whoever opens a question also removes what is shown.
+     */
+    fun checkShow() {
+        if (isAsking) throw InjectionRefusedException("Nothing is shown while the phone asks the person something")
     }
 
     /** Throws unless the screen is shared, so a viewer's input may run. */

@@ -154,14 +154,14 @@ class ControlTest {
     }
 
     @Test
-    fun `a touch reaches the smallest element under it`() {
+    fun `the elements under a touch come smallest first`() {
         val elements = listOf(
             ScreenElement(1, 0, "button", "Compose and send", null, false, PixelRect(0, 0, 1000, 1000)),
             ScreenElement(2, 1, "button", "Attach", null, false, PixelRect(100, 100, 200, 200)),
         )
-        assertEquals(2, ElementFilter.elementAt(elements, DisplayPoint(150f, 150f))?.id)
-        assertEquals(1, ElementFilter.elementAt(elements, DisplayPoint(900f, 900f))?.id)
-        assertNull(ElementFilter.elementAt(elements, DisplayPoint(1500f, 1500f)))
+        assertEquals(listOf(2, 1), ElementFilter.elementsAt(elements, DisplayPoint(150f, 150f)).map { it.id })
+        assertEquals(listOf(1), ElementFilter.elementsAt(elements, DisplayPoint(900f, 900f)).map { it.id })
+        assertEquals(emptyList(), ElementFilter.elementsAt(elements, DisplayPoint(1500f, 1500f)))
     }
 
     @Test
@@ -209,7 +209,7 @@ class ControlTest {
 
     @Test
     fun `an unanswered, dismissed or late approval is a refusal`() {
-        assertEquals(PersonAnswer.Outcome.Refused, PersonAnswer(0).also { it.tick(PersonAnswer.TIMEOUT_MS) }.outcome)
+        assertEquals(PersonAnswer.Outcome.Refused, PersonAnswer(0).also { it.tick(PersonAnswer.TIMEOUT_MS, isScreenLocked = false) }.outcome)
         assertEquals(PersonAnswer.Outcome.Refused, PersonAnswer(0).also { it.dismissed() }.outcome)
         assertEquals(PersonAnswer.Outcome.Refused, PersonAnswer(0).also { it.screenLocked() }.outcome)
         assertEquals(PersonAnswer.Outcome.Refused, PersonAnswer(0).also { it.allow(PersonAnswer.TIMEOUT_MS + 1) }.outcome)
@@ -217,6 +217,16 @@ class ControlTest {
         assertEquals(PersonAnswer.Outcome.Allowed, allowed.outcome)
         allowed.refuse()
         assertEquals(PersonAnswer.Outcome.Allowed, allowed.outcome, "the first answer stands")
+    }
+
+    /** Review round 6, finding 3: the screen locks while a question waits; a later Allow (by anyone) changes nothing. */
+    @Test
+    fun `a question waiting when the screen locks is refused`() {
+        val answer = PersonAnswer(0)
+        assertEquals(PersonAnswer.Outcome.Pending, answer.tick(1_000, isScreenLocked = false))
+        assertEquals(PersonAnswer.Outcome.Refused, answer.tick(2_000, isScreenLocked = true))
+        answer.allow(3_000)
+        assertEquals(PersonAnswer.Outcome.Refused, answer.outcome)
     }
 
     @Test

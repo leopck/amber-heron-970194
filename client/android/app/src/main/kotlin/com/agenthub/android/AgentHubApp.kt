@@ -19,7 +19,7 @@ class AgentHubApp : Application() {
     override fun onCreate() {
         super.onCreate()
         settings = Settings(this)
-        WebLogin.clearLeftOver(settings)
+        WebLogin.clearLeftOver(this, settings)
         Notifications.createChannels(this)
         connection = CoreConnection(this, settings)
         settings.server?.let(connection::start)

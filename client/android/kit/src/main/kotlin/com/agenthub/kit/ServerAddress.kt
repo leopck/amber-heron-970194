@@ -40,6 +40,17 @@ data class ServerAddress(val secure: Boolean, val host: String, val port: Int?) 
     override fun toString(): String = origin
 
     companion object {
+        /** The desktop's words (client/crates/desktop/src/shell/signin.rs) for a plain-http address. */
+        const val PLAIN_HTTP_WARNING =
+            "This address uses plain http: your password crosses this network unencrypted. Use it only on a network you trust."
+
+        /** The warning to show while `typed` is a plain-http address, or null (https, or not an address yet). */
+        fun plainHttpWarning(typed: String): String? = try {
+            PLAIN_HTTP_WARNING.takeUnless { parse(typed).secure }
+        } catch (_: ServerAddressException) {
+            null
+        }
+
         fun parse(input: String): ServerAddress {
             val trimmed = input.trim()
             if (trimmed.isEmpty()) throw ServerAddressException(ServerAddressException.Reason.Empty)

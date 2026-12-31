@@ -6,6 +6,7 @@
 //! events to [`on_event`] on the UI thread.
 pub mod assistant;
 pub mod bench;
+pub mod console;
 #[cfg(test)]
 mod e2e;
 pub mod hosting;
@@ -50,6 +51,8 @@ pub type Persist = Rc<dyn Fn(&DeviceSettings, &mut App)>;
 struct OverlayWindows {
     state: Entity<OverlayState>,
     numbers: WindowNumbers,
+    /// Opens the windows once a display appears, when there was none at start.
+    _display_watch: Option<gpui::Subscription>,
 }
 
 impl Global for OverlayWindows {}
@@ -78,7 +81,10 @@ pub fn init(client: Client, settings: DeviceSettings, persist: Persist, cx: &mut
         }
     };
     let state = cx.new(|cx| DevicesState::new(client, settings, persist, host, overlay, cx));
-    state.update(cx, |state, cx| state.watch_permissions(cx));
+    state.update(cx, |state, cx| {
+        state.watch_permissions(cx);
+        state.watch_console(cx);
+    });
     reserve_assistant_shortcut(cx);
     hosting::forward_requests(requests, state.downgrade(), cx);
     cx.set_global(Devices { state });
@@ -142,8 +148,20 @@ fn end_current(cx: &mut App) {
     old.update(cx, |state, cx| {
         state.client.set_host(None);
         state.close_windows(cx);
+        // Its overlay requests are no longer read: a question left open could not be answered.
+        state.overlay.update(cx, |overlay, cx| overlay.clear(cx));
     });
     cx.remove_global::<Devices>();
+}
+
+/// Opens the overlay's windows at the first display change that brings a display.
+fn open_when_a_display_appears(state: Entity<OverlayState>, numbers: WindowNumbers, cx: &mut App) -> gpui::Subscription {
+    let opened = Rc::new(std::cell::Cell::new(false));
+    cx.observe_displays(move |_, cx| {
+        if !opened.get() && hosting::windows::open(&state, &numbers, Arc::new(stop_everything), cx).is_ok() {
+            opened.set(true);
+        }
+    })
 }
 
 /// The overlay's state and window numbers, opening its windows the first time.
@@ -151,8 +169,14 @@ fn overlay_windows(cx: &mut App) -> (Entity<OverlayState>, WindowNumbers) {
     if !cx.has_global::<OverlayWindows>() {
         let state = cx.new(|_| OverlayState::default());
         let numbers: WindowNumbers = Arc::default();
-        hosting::windows::open(&state, &numbers, Arc::new(stop_everything), cx);
-        cx.set_global(OverlayWindows { state, numbers });
+        let display_watch = match hosting::windows::open(&state, &numbers, Arc::new(stop_everything), cx) {
+            Ok(()) => None,
+            Err(e) => {
+                log::error!("{e}: nothing may watch or use this computer until one appears");
+                Some(open_when_a_display_appears(state.clone(), numbers.clone(), cx))
+            }
+        };
+        cx.set_global(OverlayWindows { state, numbers, _display_watch: display_watch });
     }
     let windows = cx.global::<OverlayWindows>();
     (windows.state.clone(), windows.numbers.clone())

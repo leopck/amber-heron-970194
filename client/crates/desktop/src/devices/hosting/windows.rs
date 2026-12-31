@@ -69,12 +69,17 @@ impl OverlayPlaces {
     }
 }
 
-/// Opens the three overlay windows on the primary display.
-pub fn open(state: &Entity<OverlayState>, numbers: &WindowNumbers, stop: Arc<dyn Fn(&mut App)>, cx: &mut App) {
-    let Some(display) = cx.primary_display() else {
-        log::error!("no display to show the overlay on");
-        return;
-    };
+/// How many windows the overlay has: the frames of `show`, the indicator and the question.
+pub const OVERLAY_WINDOWS: usize = 3;
+
+/// There is no display to open the overlay on.
+#[derive(Debug, thiserror::Error)]
+#[error("no display to show the overlay on")]
+pub struct NoDisplay;
+
+/// Opens the three overlay windows on the primary display. Each counts in `state` once it is open and in place.
+pub fn open(state: &Entity<OverlayState>, numbers: &WindowNumbers, stop: Arc<dyn Fn(&mut App)>, cx: &mut App) -> Result<(), NoDisplay> {
+    let display = cx.primary_display().ok_or(NoDisplay)?;
     let places = OverlayPlaces::on(display.bounds());
     let marks = Overlay { place: |places| places.marks, clicks: Clicks::PassThrough, shown_when: MarksView::has_content };
     marks.open(&places, state, numbers, cx, {
@@ -91,6 +96,7 @@ pub fn open(state: &Entity<OverlayState>, numbers: &WindowNumbers, stop: Arc<dyn
         let state = state.clone();
         move |cx| QuestionView::new(state, cx)
     });
+    Ok(())
 }
 
 /// Which of the [`OverlayPlaces`] a window takes.
@@ -125,6 +131,7 @@ impl Overlay {
             ..Default::default()
         };
         let (numbers, state, clicks, shown_when, place) = (numbers.clone(), state.clone(), self.clicks, self.shown_when, self.place);
+        let state_for_count = state.clone();
         let opening = cx.open_window(options, move |window, cx| {
             native::make_overlay(window, clicks);
             if let Some(number) = native::window_number(window) {
@@ -138,7 +145,13 @@ impl Overlay {
             cx.new(|cx| OverlayWindow::new(view, &state, shown_when, place, window, cx))
         });
         // gpui does not place a hidden window on Windows, and macOS moved a titled one below the menu bar.
-        cx.spawn(async move |cx| place_now(opening.await?.into(), place, cx)).detach_and_log_err(cx);
+        let counted = state_for_count;
+        cx.spawn(async move |cx| {
+            place_now(opening.await?.into(), place, cx)?;
+            counted.update(cx, |state, cx| state.window_opened(cx));
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 }
 

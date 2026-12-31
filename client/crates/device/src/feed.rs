@@ -4,11 +4,14 @@
 //! ScreenCaptureKit at times delivers no frame for a change on a still screen until something else changes; viewer
 //! and agent would go on seeing a picture that is no longer there. So the newest frame is compared with a picture
 //! taken apart from the capture (`CaptureStream::picture_now`) once after injected input, when the screen was still
-//! for [`RECHECK_AFTER`], and before every agent answer. While a viewer watches a still screen, small pictures
-//! (`CaptureStream::small_picture`) are taken at [`FIRST_GLANCES`] after the newest frame and then every
-//! [`GLANCE_EVERY`]; when one differs from the one before and no frame explains it, the full comparison runs.
+//! for [`RECHECK_AFTER`], and before every agent answer. While a viewer watches, small pictures
+//! (`CaptureStream::small_picture`) are taken at the pace of `glance::GlancePace`; when one differs from the one before
+//! and no frame explains it, the full comparison runs. Taking a picture also makes ScreenCaptureKit's stream deliver
+//! what it missed. A change the stream missed thus reaches a viewer who only watches within `glance::MAX_GAP` (3 s),
+//! usually soon after the stream stalls; after injected input within about [`RECHECK_AFTER`] of a still screen; and
+//! an agent's answer always shows the screen as it is.
 use std::mem;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,6 +23,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::compare::changed_tiles;
 use crate::error::{DeviceError, Result, StopReason};
 use crate::geometry::Display;
+use crate::glance::GlancePace;
 use crate::interrupt::Interrupt;
 use crate::platform::{CaptureMethod, CaptureStream, CapturedFrame, FrameReceiver, Platform};
 
@@ -28,14 +32,10 @@ use crate::platform::{CaptureMethod, CaptureStream, CapturedFrame, FrameReceiver
 const LINGER: Duration = Duration::from_secs(10);
 /// How long the screen must have been still after injected input before its picture is checked.
 const RECHECK_AFTER: Duration = Duration::from_millis(100);
-/// While a viewer watches, the small pictures taken this long after the newest frame …
-const FIRST_GLANCES: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(300)];
-/// … and then at this interval, as long as no frame arrives.
-const GLANCE_EVERY: Duration = Duration::from_secs(1);
 /// Taking a picture apart from the stream makes it deliver a frame of what it missed, within this time.
 const BROUGHT_WITHIN: Duration = Duration::from_millis(100);
-/// The longest the glancing thread sleeps before it looks whether the viewer is still there.
-const VIEWER_CHECK: Duration = Duration::from_millis(100);
+/// How often the glancing thread looks whether a picture is due or the viewer left.
+const GLANCE_CHECK: Duration = Duration::from_millis(25);
 
 pub(crate) struct ScreenFeed {
     platform: Arc<dyn Platform>,
@@ -47,6 +47,8 @@ pub(crate) struct ScreenFeed {
     checking: Mutex<()>,
     /// Counts the viewers started and stopped; a glancing thread ends when it changed since its own viewer started.
     viewer_generation: AtomicU64,
+    /// Set by injected input, for the glancing thread.
+    input_since_glance: AtomicBool,
 }
 
 #[derive(Default)]
@@ -79,6 +81,11 @@ struct Frames {
     arrived: Condvar,
     viewer: Mutex<Option<FrameSink>>,
     clock: Arc<dyn Clock>,
+    /// Whether the stream reported a stall since the last small picture.
+    stalled: AtomicBool,
+    /// Every frame received, for the live tests to check that nothing arrives once the capture should have stopped.
+    #[cfg(test)]
+    received: AtomicU64,
 }
 
 #[derive(Default)]
@@ -93,12 +100,18 @@ struct Newest {
 
 impl FrameReceiver for Frames {
     fn receive(&self, frame: Arc<dyn CapturedFrame>) {
+        #[cfg(test)]
+        self.received.fetch_add(1, Ordering::Relaxed);
         let viewer = self.viewer.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(sink) = &*viewer {
             sink.push(&frame.frame());
         }
         let mut newest = self.newest.lock().unwrap_or_else(PoisonError::into_inner);
         self.make_newest(&mut newest, frame);
+    }
+
+    fn stalled(&self) {
+        self.stalled.store(true, Ordering::Relaxed);
     }
 }
 
@@ -154,6 +167,9 @@ impl ScreenFeed {
             arrived: Condvar::new(),
             viewer: Mutex::default(),
             clock,
+            stalled: AtomicBool::new(false),
+            #[cfg(test)]
+            received: AtomicU64::new(0),
         };
         Arc::new(Self {
             platform,
@@ -163,6 +179,7 @@ impl ScreenFeed {
             recheck: Mutex::default(),
             checking: Mutex::new(()),
             viewer_generation: AtomicU64::new(0),
+            input_since_glance: AtomicBool::new(false),
         })
     }
 
@@ -221,6 +238,7 @@ impl ScreenFeed {
     /// Notes that input is being injected: once the screen was still for [`RECHECK_AFTER`] after it, its picture is
     /// checked once.
     pub fn input_injected(self: &Arc<Self>) {
+        self.input_since_glance.store(true, Ordering::Relaxed);
         let mut recheck = self.recheck.lock().unwrap_or_else(PoisonError::into_inner);
         recheck.input_at = Some(Instant::now());
         if !mem::replace(&mut recheck.scheduled, true) {
@@ -309,6 +327,8 @@ impl ScreenFeed {
     }
 
     fn recheck_when_still(&self) {
+        #[cfg(test)]
+        let _running = crate::background::Running::start();
         while let Some(due) = self.recheck_due() {
             let wait = due.saturating_duration_since(Instant::now());
             if !wait.is_zero() {
@@ -370,48 +390,75 @@ impl ScreenFeed {
 
     /// Glances at the screen while the viewer of `generation` watches; see the module documentation.
     fn glance_while_watched(&self, generation: u64) {
-        let mut glances = Glances::default();
+        #[cfg(test)]
+        let _running = crate::background::Running::start();
+        let (mut pace, mut last) = (GlancePace::default(), LastGlance::default());
         while self.viewer_generation.load(Ordering::SeqCst) == generation {
-            let (arrived_at, arrivals) = self.newest_arrival();
-            let wait = glances
-                .next_at(arrived_at, arrivals)
-                .saturating_duration_since(Instant::now());
-            if wait.is_zero() {
-                self.glance(&mut glances, arrivals);
-            } else {
-                thread::sleep(wait.min(VIEWER_CHECK));
+            if self.input_since_glance.swap(false, Ordering::Relaxed) {
+                pace.input_injected();
             }
+            let now = Instant::now();
+            if !pace.is_due(now, self.frames.stalled.load(Ordering::Relaxed)) {
+                thread::sleep(GLANCE_CHECK);
+                continue;
+            }
+            self.frames.stalled.store(false, Ordering::Relaxed);
+            pace.started(now);
+            pace.finished(self.glance(&mut last));
         }
     }
 
-    /// Takes a small picture, and runs the full comparison when it differs from the last one while no frame
-    /// arrived in between: a change the stream did not report.
-    fn glance(&self, glances: &mut Glances, arrivals: u64) {
+    /// Takes a small picture; runs the full comparison when it differs from the last one while no frame arrived in
+    /// between. Returns whether the screen turned out to have changed: through that comparison, or in the frame
+    /// the picture made the stream deliver.
+    fn glance(&self, last: &mut LastGlance) -> bool {
         let started = Instant::now();
+        let arrivals = self.arrivals();
+        let before = self.newest_frame();
         let small = match &self.lock().stream {
             Some((stream, _)) => stream.small_picture(),
-            None => return,
+            None => return false,
         };
-        // A glance that fails is like none: the stream's own frames remain.
+        // A picture that fails is like none: the stream's own frames remain.
         let Ok(Some(small)) = small else {
-            glances.taken(None, arrivals, started);
-            return;
+            return false;
         };
-        if glances.is_unexplained(&small, arrivals) {
+        if last.is_unexplained(&small, arrivals) {
             let _checking = self.checking.lock().unwrap_or_else(PoisonError::into_inner);
             self.compare_with_picture().ok();
         }
-        glances.taken(Some(small), arrivals, started);
+        *last = LastGlance {
+            small: Some(small),
+            arrivals,
+        };
+        thread::sleep((started + BROUGHT_WITHIN).saturating_duration_since(Instant::now()));
+        self.newest_changed_since(before.as_ref())
     }
 
-    /// When the newest frame arrived, and how many frames did so far.
-    fn newest_arrival(&self) -> (Option<Instant>, u64) {
-        let newest = self
-            .frames
+    /// Whether the newest frame differs from `before` by more than rounding.
+    fn newest_changed_since(&self, before: Option<&Arc<dyn CapturedFrame>>) -> bool {
+        match (before, self.newest_frame()) {
+            (Some(before), Some(now)) => {
+                !Arc::ptr_eq(before, &now)
+                    && !changed_tiles(&before.frame(), &now.frame()).is_empty()
+            }
+            _ => false,
+        }
+    }
+
+    /// How many frames arrived so far.
+    fn arrivals(&self) -> u64 {
+        self.frames
             .newest
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        (newest.arrived_at, newest.arrivals)
+            .unwrap_or_else(PoisonError::into_inner)
+            .arrivals
+    }
+
+    /// Every frame received, for the Mac's live tests.
+    #[cfg(all(test, target_os = "macos"))]
+    pub fn frames_received(&self) -> u64 {
+        self.frames.received.load(Ordering::Relaxed)
     }
 
     fn newest_frame(&self) -> Option<Arc<dyn CapturedFrame>> {
@@ -455,15 +502,18 @@ impl ScreenFeed {
             if capture.in_use(self.linger) {
                 return;
             }
+            capture.stream.take()
+        };
+        // Stopping waits for the platform's frame thread, which may be inside `Frames::receive`; a frame that
+        // arrived meanwhile is forgotten with the others, unless a new capture started.
+        drop(stream);
+        if self.lock().stream.is_none() {
             *self
                 .frames
                 .newest
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = Newest::default();
-            capture.stream.take()
-        };
-        // Stopping waits for the platform's frame thread, which may be inside `Frames::receive`.
-        drop(stream);
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Capture> {
@@ -471,66 +521,21 @@ impl ScreenFeed {
     }
 }
 
-/// The small pictures taken while a viewer watches.
+/// The last small picture while a viewer watches, with the frames that had arrived when it was taken.
 #[derive(Default)]
-struct Glances {
-    last: Option<Arc<dyn CapturedFrame>>,
-    /// The frames that had arrived when the last picture was taken.
-    arrivals_at_last: u64,
-    last_started: Option<Instant>,
-    /// The frames the schedule has seen, and when the newest of them that restarted it arrived.
-    frames_seen: u64,
-    frame_at: Option<Instant>,
-    /// Pictures taken since that frame.
-    since_frame: usize,
+struct LastGlance {
+    small: Option<Arc<dyn CapturedFrame>>,
+    arrivals: u64,
 }
 
-impl Glances {
-    /// When the next picture is due, given the newest frame's arrival and the frames so far. A frame that the last
-    /// picture made the stream deliver does not restart the schedule: on a still screen that would repeat for ever.
-    fn next_at(&mut self, arrived_at: Option<Instant>, arrivals: u64) -> Instant {
-        if arrivals != self.frames_seen {
-            self.frames_seen = arrivals;
-            if !self.brought_by_last(arrived_at) {
-                self.frame_at = arrived_at;
-                self.since_frame = 0;
-            }
-        }
-        let first = self
-            .frame_at
-            .zip(FIRST_GLANCES.get(self.since_frame))
-            .map(|(arrived, after)| arrived + *after);
-        match (first, self.last_started) {
-            (Some(due), _) => due,
-            (None, Some(last)) => last + GLANCE_EVERY,
-            (None, None) => Instant::now(),
-        }
-    }
-
-    fn brought_by_last(&self, arrived_at: Option<Instant>) -> bool {
-        match (self.last_started, arrived_at) {
-            (Some(started), Some(arrived)) => {
-                arrived >= started && arrived < started + BROUGHT_WITHIN
-            }
-            _ => false,
-        }
-    }
-
+impl LastGlance {
     /// Whether `small` shows a change that no frame since the last picture accounts for.
     fn is_unexplained(&self, small: &Arc<dyn CapturedFrame>, arrivals: u64) -> bool {
-        arrivals == self.arrivals_at_last
+        arrivals == self.arrivals
             && self
-                .last
+                .small
                 .as_ref()
                 .is_some_and(|last| !changed_tiles(&last.frame(), &small.frame()).is_empty())
-    }
-
-    /// Notes a picture started at `started`, when `arrivals` frames had arrived.
-    fn taken(&mut self, small: Option<Arc<dyn CapturedFrame>>, arrivals: u64, started: Instant) {
-        self.last = small;
-        self.arrivals_at_last = arrivals;
-        self.last_started = Some(started);
-        self.since_frame += 1;
     }
 }
 

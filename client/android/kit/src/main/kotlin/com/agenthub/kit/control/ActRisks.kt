@@ -31,11 +31,16 @@ class ActRisks(private val actions: List<AgentAction>, confirm: String?) {
     private fun typedBefore(index: Int): Boolean = actions.subList(0, index).any { it is AgentAction.Type && it.text.isNotEmpty() }
 
     private fun press(point: DisplayPoint, elements: List<ScreenElement>, app: String?, typedBefore: Boolean): String? {
-        val target = ElementFilter.elementAt(elements, point) ?: return Prompts.touchNoControl(app)
+        val under = ElementFilter.elementsAt(elements, point)
+        // Which control is on top cannot be read reliably (a small link may lie under a wide "Buy now" drawn over
+        // it), so any consequential control under the touch counts.
+        under.firstOrNull { it.isPressable && it.label?.let(Labels::isConsequential) == true }?.let { risky ->
+            return Prompts.pressButton(risky.label.orEmpty(), app)
+        }
+        val target = under.firstOrNull() ?: return Prompts.touchNoControl(app)
         val label = target.label
         return when {
             !target.isPressable -> null
-            label != null && Labels.isConsequential(label) -> Prompts.pressButton(label, app)
             // Asking about every unlabelled button would teach people to stop reading the questions.
             label == null && (agentConfirmed || typedBefore) -> Prompts.pressUnlabelled(app)
             else -> null

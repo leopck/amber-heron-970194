@@ -15,6 +15,8 @@ object Prompts {
             "everything. Touch the screen to take over and stop the agent."
 
     const val ACT_TITLE = "An agent needs your permission"
+    /** Above what an agent shows on the screen with `show`, as on the desktops. */
+    const val AGENT_SHOWS_HEADING = "The agent shows (not checked)"
     /** Above what the phone itself recognised in the planned actions. */
     const val DEVICE_SEES_HEADING = "This device sees"
     /** Above the agent's own description, which the phone cannot check. */
@@ -127,8 +129,12 @@ class PersonAnswer(private val askedAtMs: Long, private val timeoutMs: Long = TI
     fun dismissed() = settle(null, Outcome.Refused)
     fun screenLocked() = settle(null, Outcome.Refused)
 
-    /** Called by a timer; refuses once the time is up. */
-    fun tick(nowMs: Long): Outcome {
+    /**
+     * Called by a timer; refuses once the time is up, and as soon as the screen is locked: whoever picks up a locked
+     * phone must not be able to allow what its owner was asked.
+     */
+    fun tick(nowMs: Long, isScreenLocked: Boolean): Outcome {
+        if (isScreenLocked) screenLocked()
         if (outcome == Outcome.Pending && nowMs - askedAtMs >= timeoutMs) outcome = Outcome.Refused
         return outcome
     }

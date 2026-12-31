@@ -11,6 +11,7 @@ mod live_tests;
 mod open;
 mod own_windows;
 mod permissions;
+mod stall;
 mod watch;
 
 use std::sync::{Arc, Mutex, PoisonError};
