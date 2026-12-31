@@ -67,7 +67,7 @@ struct SignInView: View {
             .hubListStyle()
             .frame(maxWidth: 560) // a readable form on iPad and in wide windows
             .frame(maxWidth: .infinity)
-            .background(.hubBackground)
+            .hubPageBackground()
             .navigationTitle("AgentHub")
             .onAppear { server = hub.server?.absoluteString ?? server }
         }
@@ -88,6 +88,8 @@ struct SignInView: View {
                 password = ""
                 appKey = ""
                 problem = nil
+            } catch CoreError.CloudflareChallenge {
+                problem = nil // the app key section says what to do
             } catch {
                 problem = error.userMessage
             }

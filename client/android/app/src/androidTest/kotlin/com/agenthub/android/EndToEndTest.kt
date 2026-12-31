@@ -74,8 +74,8 @@ class EndToEndTest {
     fun a_signsInAndShowsProjects() {
         launch()
         // The first screen (sign-in or projects) shows once the core has loaded; until then neither does.
-        find(By.res(java.util.regex.Pattern.compile("sign-in|projects")), timeoutMs = 20_000)
-        if (device.hasObject(By.res("sign-in"))) signIn(server)
+        find(SIGN_IN_OR_PROJECTS, timeoutMs = 20_000)
+        if (device.hasObject(By.res("sign-in-form"))) signIn(server)
         find(By.res("projects"), timeoutMs = 20_000)
         screenshot("01-projects")
     }
@@ -362,10 +362,10 @@ class EndToEndTest {
             find(By.textContains("asks for a browser check, which an app cannot pass"))
             screenshot("21-app-key-asked")
             find(By.res("app-key")).text = "not-the-key"
-            find(By.res("sign-in").enabled(true)).click()
+            pressSignIn()
             find(By.textContains("although the app key was sent"), timeoutMs = 20_000)
             find(By.res("app-key")).text = appKey
-            find(By.res("sign-in").enabled(true)).click()
+            pressSignIn()
             find(By.res("projects"), timeoutMs = 20_000)
             screenshot("22-signed-in-with-app-key")
             find(By.desc("Settings")).click()
@@ -430,19 +430,25 @@ class EndToEndTest {
         find(By.res("username")).text = arguments.getString("username") ?: "person"
         // Text set this way opens no keyboard, so nothing covers the button (and Back would leave the app).
         find(By.res("password")).text = arguments.getString("password") ?: "standin-password"
-        find(By.res("sign-in")).click()
+        pressSignIn()
+    }
+
+    /** Sign in, scrolled to on a small screen, once it takes a press. */
+    private fun pressSignIn() {
+        val button = By.res("sign-in").enabled(true)
+        if (!device.hasObject(button)) find(By.res("sign-in-form")).scrollUntil(Direction.DOWN, Until.findObject(By.res("sign-in")))
+        find(button, timeoutMs = 20_000).click()
     }
 
     /** From wherever the app is to its sign-in screen, through Settings' Sign out when signed in. */
     private fun signOut() {
         launch()
-        val first = By.res(java.util.regex.Pattern.compile("sign-in|projects"))
-        while (!device.wait(Until.hasObject(first), 5_000) && device.hasObject(By.desc("Back"))) device.pressBack()
-        find(first, timeoutMs = 20_000)
-        if (device.hasObject(By.res("sign-in"))) return
+        while (!device.wait(Until.hasObject(SIGN_IN_OR_PROJECTS), 5_000) && device.hasObject(By.desc("Back"))) device.pressBack()
+        find(SIGN_IN_OR_PROJECTS, timeoutMs = 20_000)
+        if (device.hasObject(By.res("sign-in-form"))) return
         find(By.desc("Settings")).click()
         scrollSettingsTo(By.res("sign-out")).click()
-        find(By.res("sign-in"), timeoutMs = 20_000)
+        find(By.res("sign-in-form"), timeoutMs = 20_000)
     }
 
     /** Scrolls Settings down until `selector` shows. */
@@ -461,21 +467,19 @@ class EndToEndTest {
     }
 
     /**
-     * The Stop action of AgentHub's connection notification in the open shade, scrolled to and expanded when needed
-     * (picture 18-notification-stop). When it is not there, what the shade shows goes to `shade.txt` beside the
-     * pictures.
+     * The Stop action of AgentHub's connection notification in the open shade, expanded when needed (picture
+     * 18-notification-stop). When it is not there, the shade's picture, its window content (`shade.xml`) and Android's
+     * notification records (`notifications.txt`) go beside the pictures.
      */
     private fun tapNotificationStop() {
-        val systemUi = By.pkg("com.android.systemui")
         val title = By.pkg("com.android.systemui").textContains("can see this screen")
         val stop = By.pkg("com.android.systemui").text(java.util.regex.Pattern.compile("(?i)stop"))
-        val notification = device.wait(Until.findObject(title), 5_000)
-            ?: device.findObject(By.res("com.android.systemui:id/notification_stack_scroller"))?.scrollUntil(Direction.DOWN, Until.findObject(title))
-            ?: run {
-                screenshot("failed-shade")
-                record("shade.txt", device.findObjects(systemUi).joinToString("\n") { "${it.className} id=${it.resourceName} text=${it.text} desc=${it.contentDescription}" })
-                throw AssertionError("AgentHub's notification is not in the shade")
-            }
+        val notification = device.wait(Until.findObject(title), 10_000) ?: run {
+            screenshot("failed-shade")
+            record("shade.xml", java.io.ByteArrayOutputStream().also { device.dumpWindowHierarchy(it) }.toString())
+            record("notifications.txt", device.executeShellCommand("dumpsys notification --noredact"))
+            throw AssertionError("AgentHub's notification is not in the shade")
+        }
         if (!device.hasObject(stop)) notification.swipe(Direction.DOWN, 1f)
         val action = find(stop)
         screenshot("18-notification-stop")
@@ -555,19 +559,24 @@ class EndToEndTest {
      * it the service); on a phone the person does it in Settings.
      */
     private fun startControlService() {
-        // Through UiDevice, whose accessibility connection keeps the services on (instrumentation.uiAutomation would
-        // reconnect without that flag). Cleared first: writing the value it already has would not start the service.
-        device.executeShellCommand("settings delete secure enabled_accessibility_services")
-        device.executeShellCommand("settings put secure enabled_accessibility_services $packageName/$packageName.device.ControlService")
-        device.executeShellCommand("settings put secure accessibility_enabled 1")
         val accessibility = instrumentation.targetContext.getSystemService(AccessibilityManager::class.java)
-        val deadline = SystemClock.uptimeMillis() + 10_000
-        while (accessibility.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
-                .none { it.resolveInfo.serviceInfo.packageName == packageName }
-        ) {
-            check(SystemClock.uptimeMillis() < deadline) { "AgentHub's control service did not start" }
-            SystemClock.sleep(200)
+        fun running() = accessibility.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+            .any { it.resolveInfo.serviceInfo.packageName == packageName }
+        // Android sometimes misses a setting that changes twice at once; then it is written again.
+        repeat(SERVICE_START_ATTEMPTS) {
+            // Through UiDevice, whose accessibility connection keeps the services on (instrumentation.uiAutomation
+            // would reconnect without that flag). Cleared first: writing the value it already has would not start it.
+            device.executeShellCommand("settings delete secure enabled_accessibility_services")
+            SystemClock.sleep(1_000)
+            device.executeShellCommand("settings put secure enabled_accessibility_services $packageName/$packageName.device.ControlService")
+            device.executeShellCommand("settings put secure accessibility_enabled 1")
+            val deadline = SystemClock.uptimeMillis() + 10_000
+            while (SystemClock.uptimeMillis() < deadline) {
+                if (running()) return
+                SystemClock.sleep(200)
+            }
         }
+        error("AgentHub's control service did not start")
     }
 
     /** Whether a picture of the screen holds `color` (give or take a little) within `timeoutMs`. */
@@ -593,6 +602,8 @@ class EndToEndTest {
         val AGENT_SHOWS_ORANGE = Color.rgb(255, 170, 0)
         /** How long an agent's look may take, the stand-in's way to and from the phone included. */
         const val LOOK_LIMIT_MS = 5_000L
+        const val SERVICE_START_ATTEMPTS = 3
+        val SIGN_IN_OR_PROJECTS: BySelector = By.res(java.util.regex.Pattern.compile("sign-in-form|projects"))
     }
 
     private fun desktopInputs(): Int = JSONObject(get("/standin/state")).getJSONArray("desktopInputs").length()

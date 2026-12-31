@@ -217,7 +217,7 @@ class ControlOverlay(private val service: AccessibilityService, private val onOu
     private class MarksView(context: Context, private val text: String, private val rects: List<PixelRect>) : View(context) {
         private val metrics = context.resources.displayMetrics
         private val frame = Paint().apply { style = Paint.Style.STROKE; strokeWidth = px(TypedValue.COMPLEX_UNIT_DIP, 3f); color = ORANGE }
-        private val bubble = Paint().apply { color = Color.argb(230, 30, 30, 30) }
+        private val bubble = Paint().apply { color = Color.argb(245, 30, 30, 30) }
         private val words = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = px(TypedValue.COMPLEX_UNIT_SP, 16f) }
         private val heading = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = ORANGE; textSize = px(TypedValue.COMPLEX_UNIT_SP, 13f) }
         private val padding = px(TypedValue.COMPLEX_UNIT_DIP, 16f)
