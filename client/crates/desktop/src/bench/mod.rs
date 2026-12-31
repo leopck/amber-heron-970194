@@ -345,6 +345,7 @@ fn tool(i: usize) -> Part {
         output: "running 12 tests\ntest result: ok. 12 passed".into(),
         status: Status::Done,
         truncated: false,
+        output_length: 41,
     })
 }
 

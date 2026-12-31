@@ -20,10 +20,8 @@ impl Mode {
 /// The CSS custom properties of the website (`--bg`, `--panel`, …) as gpui colours.
 #[derive(Clone, Debug)]
 pub struct Theme {
-    pub mode: Mode,
     pub bg: Hsla,
     pub bg_2: Hsla,
-    pub panel: Hsla,
     pub panel_2: Hsla,
     pub panel_3: Hsla,
     pub border: Hsla,
@@ -67,10 +65,8 @@ impl Theme {
 
     fn dark() -> Self {
         Self {
-            mode: Mode::Dark,
             bg: c(0x0b0c10),
             bg_2: c(0x0f1116),
-            panel: c(0x14161d),
             panel_2: c(0x191c24),
             panel_3: c(0x1f232d),
             border: c(0x252933),
@@ -96,10 +92,8 @@ impl Theme {
 
     fn light() -> Self {
         Self {
-            mode: Mode::Light,
             bg: c(0xf6f7fb),
             bg_2: c(0xeef0f6),
-            panel: c(0xffffff),
             panel_2: c(0xf7f8fb),
             panel_3: c(0xeef0f5),
             border: c(0xe3e6ee),

@@ -42,8 +42,8 @@ pub fn bind_keys(cx: &mut App) {
 #[derive(Clone, Debug)]
 pub enum ChatEvent {
     ToggleFold { turn: SharedString, group: SharedString },
+    #[expect(dead_code, reason = "read by the app window, which sends the answer; not written yet")]
     Answer { turn: SharedString, response: SharedString, text: SharedString },
-    OpenLink(SharedString),
     /// Turns `first..=last` are visible: load what is near them, drop what is far.
     Viewport { first: usize, last: usize },
 }
@@ -142,17 +142,6 @@ impl ChatView {
         cx.notify();
     }
 
-    /// Older turns before the first, not loaded yet. What the reader sees stays where it is.
-    pub fn prepend_turns(&mut self, turns: Vec<(SharedString, f32)>, cx: &mut Context<Self>) {
-        if turns.is_empty() {
-            return;
-        }
-        let splice = self.items.prepend(turns);
-        self.apply(splice);
-        self.reported = None;
-        cx.notify();
-    }
-
     /// A new turn at the end, not loaded yet.
     pub fn push_turn(&mut self, id: SharedString, estimate: f32, cx: &mut Context<Self>) -> usize {
         let (turn, splice) = self.items.push(id, estimate);
@@ -173,7 +162,7 @@ impl ChatView {
         let was_loaded = self.items.turn(turn).is_some_and(|t| t.loaded);
         let new_rows = rows.clone();
         let splice = self.items.load(turn, rows);
-        let splice = if was_loaded { narrow(&old, &new_rows, splice) } else { splice };
+        let splice = if was_loaded { narrow(&old, &new_rows, splice) } else { Some(splice) };
         let Some(splice) = splice else { return };
         self.apply(splice.clone());
         self.keep_anchor(anchor, &splice, &new_rows, before.start);
@@ -293,7 +282,7 @@ impl ChatView {
         let Some(TextPoint { row, offset }) = self.hits.point_at(event.position) else { return };
         let link = self.items.row(row).and_then(|r| r.selectable_text()).and_then(|t| t.link_at(offset)).cloned();
         if let Some(url) = link {
-            cx.emit(ChatEvent::OpenLink(url));
+            cx.open_url(&url);
         }
     }
 

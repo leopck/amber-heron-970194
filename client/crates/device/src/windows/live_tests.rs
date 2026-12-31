@@ -15,7 +15,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BS_AUTOCHECKBOX, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD, GetMessageW, GetWindowRect, GetWindowTextW, MSG,
+    BS_AUTOCHECKBOX, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, HC_ACTION, LLMHF_INJECTED, MSLLHOOKSTRUCT,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, DispatchMessageW, ES_AUTOHSCROLL, ES_PASSWORD, GetMessageW, GetWindowRect, GetWindowTextW, MSG,
     PostThreadMessageW, RegisterClassW, SW_SHOW, SetForegroundWindow, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_QUIT, WNDCLASSW, WS_BORDER, WS_CHILD, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
@@ -26,6 +27,7 @@ use super::display::{PhysicalPixels, pixel_rect, primary_monitor, virtual_deskto
 use super::geometry::PixelRect;
 use super::hooks::HookWatch;
 use super::input::inject;
+use super::takeover::INJECTED_MARK;
 use super::uia::Automation;
 use crate::elements::Role;
 use crate::geometry::{OsPoint, OsRect};
@@ -259,6 +261,61 @@ fn focus_names_the_focused_button_and_this_executable() {
     assert!(eventually(|| automation.focus().is_ok_and(|focus| focus.focused_button.is_none())));
 }
 
+/// A low-level mouse event as a hook saw it: message, flags and `dwExtraInfo`.
+type SeenMouseEvent = (u32, u32, usize);
+
+thread_local! {
+    static OBSERVED: std::cell::RefCell<Vec<SeenMouseEvent>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+unsafe extern "system" fn observing_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        // SAFETY: for HC_ACTION, Windows passes a valid MSLLHOOKSTRUCT in lparam.
+        let event = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        OBSERVED.with_borrow_mut(|seen| seen.push((wparam.0 as u32, event.flags, event.dwExtraInfo)));
+    }
+    // SAFETY: passing the event on unchanged.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// Every low-level mouse event while `during` runs and shortly after, exactly as Windows hands it to hooks.
+fn observe_mouse(during: impl FnOnce()) -> Vec<SeenMouseEvent> {
+    let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let observer = std::thread::spawn(move || {
+        // SAFETY: a low-level hook of this thread, pumped by this thread's message loop until WM_QUIT, then removed.
+        unsafe {
+            let module = GetModuleHandleW(PCWSTR::null()).expect("module handle");
+            let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(observing_hook), Some(module.into()), 0).expect("the hook goes in");
+            ready_tx.send(GetCurrentThreadId()).expect("the test waits");
+            let mut message = MSG::default();
+            while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+                DispatchMessageW(&message);
+            }
+            let _ = UnhookWindowsHookEx(hook);
+        }
+        OBSERVED.take()
+    });
+    let thread_id = ready_rx.recv().expect("the observer starts");
+    during();
+    std::thread::sleep(Duration::from_millis(500));
+    // SAFETY: posting to the observer thread started above.
+    unsafe { PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) }.expect("the observer is told to stop");
+    observer.join().expect("the observer ends")
+}
+
+#[test]
+#[ignore = "needs a Windows desktop; see the module documentation"]
+fn injected_mouse_events_reach_hooks_flagged_and_marked() {
+    let window = TestWindow::open();
+    let _pixels = PhysicalPixels::enter();
+    let at = window.centre(window.password);
+    let seen = observe_mouse(|| inject(&[OsInput::Move(at), OsInput::Wheel { at, dx: 0, dy: 100 }]).expect("input is injected"));
+    println!("low-level mouse events (message, flags, dwExtraInfo): {seen:x?}");
+    assert!(!seen.is_empty(), "the hook saw nothing");
+    let unmarked: Vec<_> = seen.iter().filter(|(_, flags, extra)| flags & LLMHF_INJECTED == 0 || *extra != INJECTED_MARK).collect();
+    assert!(unmarked.is_empty(), "events without the injected flag or this crate's mark: {unmarked:x?} of {seen:x?}");
+}
+
 #[test]
 #[ignore = "needs a Windows desktop; see the module documentation"]
 fn the_watch_ignores_our_own_input_and_reports_anyone_elses() {
@@ -270,7 +327,8 @@ fn the_watch_ignores_our_own_input_and_reports_anyone_elses() {
     let at = window.centre(window.password);
     inject(&[OsInput::Move(at), OsInput::Wheel { at, dx: 0, dy: 100 }]).expect("input is injected");
     std::thread::sleep(Duration::from_millis(500));
-    assert!(seen.lock().unwrap_or_else(PoisonError::into_inner).is_empty(), "our own input was reported");
+    let reported = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert!(reported.is_empty(), "our own input was reported as the person's: {reported:?}");
     // A relative move without this crate's mark, as another program (or a person) would cause.
     let foreign = INPUT {
         r#type: INPUT_MOUSE,
@@ -293,7 +351,7 @@ struct RecordedFrame {
 /// A running capture that keeps a record of every frame, for tests to look through.
 struct FrameRecorder {
     frames: Arc<Mutex<Vec<RecordedFrame>>>,
-    _capture: Capture,
+    capture: Capture,
 }
 
 impl FrameRecorder {
@@ -304,8 +362,9 @@ impl FrameRecorder {
             let recorded = RecordedFrame { arrived: Instant::now(), width: frame.width, height: frame.height, changed: frame.changed.to_vec() };
             sink.lock().unwrap_or_else(PoisonError::into_inner).push(recorded);
         })
-        .expect("desktop duplication opens");
-        let recorder = Self { frames, _capture: capture };
+        .expect("screen capture opens");
+        println!("capture method: {}", capture.method());
+        let recorder = Self { frames, capture };
         assert!(eventually(|| recorder.count() > 0), "no first frame");
         recorder
     }
@@ -395,8 +454,10 @@ fn latency_from_a_screen_change_and_from_input_to_the_captured_frame() {
         toggled.push(recorder.latency(check, || inject(&space).expect("Space is injected")));
         std::thread::sleep(SAMPLE_PAUSE);
     }
-    publish("screen change → captured frame (label redrawn by its app)", drawn);
-    publish("input → visible change in a captured frame (Space toggles a check box)", toggled);
+    // Figures from the fallback say nothing about desktop duplication, which a normal PC uses: label every row.
+    let method = recorder.capture.method();
+    publish(&format!("screen change → captured frame (label redrawn by its app), {method}"), drawn);
+    publish(&format!("input → visible change in a captured frame (Space toggles a check box), {method}"), toggled);
 }
 
 #[test]

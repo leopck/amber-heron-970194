@@ -49,7 +49,7 @@ impl ConversationModel {
         cx.subscribe(&view, |this, _, event, cx| match event {
             ChatEvent::Viewport { first, last } => this.viewport(*first, *last, cx),
             ChatEvent::ToggleFold { turn, group } => this.toggle(turn, group.clone(), cx),
-            ChatEvent::Answer { .. } | ChatEvent::OpenLink(_) => {}
+            ChatEvent::Answer { .. } => {}
         })
         .detach();
         Self {
@@ -61,10 +61,6 @@ impl ConversationModel {
             visible: (usize::MAX, usize::MAX),
             generation: 0,
         }
-    }
-
-    pub fn view(&self) -> &Entity<ChatView> {
-        &self.view
     }
 
     /// Turns whose rows are in memory.
@@ -99,41 +95,6 @@ impl ConversationModel {
             .ok();
         })
         .detach();
-    }
-
-    /// The conversation's index grew (older history or new turns arrived): adds the turns the view does not know.
-    pub fn refresh_index(&mut self, cx: &mut Context<Self>) {
-        let index = self.source.index();
-        let generation = self.generation;
-        cx.spawn(async move |this, cx| {
-            let Ok(index) = index.await.inspect_err(|e| log::error!("refreshing the conversation's turns: {e}")) else {
-                return;
-            };
-            this.update(cx, |this, cx| {
-                if this.generation == generation {
-                    this.merge_index(index, cx);
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn merge_index(&mut self, index: Vec<super::source::TurnSummary>, cx: &mut Context<Self>) {
-        let first_known = self.view.read(cx).turn_id(0);
-        let older = match first_known {
-            Some(first) => index.iter().position(|s| s.id == first).unwrap_or(0),
-            None => index.len(),
-        };
-        let entry = |s: &super::source::TurnSummary| (s.id.clone(), estimate_weight(s.weight));
-        let before: Vec<_> = index[..older].iter().map(entry).collect();
-        let newer: Vec<_> = index[older..].iter().filter(|s| self.view.read(cx).turn_by_id(&s.id).is_none()).map(entry).collect();
-        self.view.update(cx, |view, cx| {
-            view.prepend_turns(before, cx);
-            for (id, estimate) in newer {
-                view.push_turn(id, estimate, cx);
-            }
-        });
     }
 
     fn viewport(&mut self, first: usize, last: usize, cx: &mut Context<Self>) {

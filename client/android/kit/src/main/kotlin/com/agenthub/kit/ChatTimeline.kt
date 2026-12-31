@@ -86,13 +86,3 @@ object ChatTimeline {
         response.footerVersion?.let { rows.add(ChatRow(ChatRowId.Footer(turn.id, response.id), it)) }
     }
 }
-
-/**
- * Whether the list should keep following new text. It follows while the person is at the bottom and stops as soon
- * as they scroll up to read.
- */
-object ScrollFollow {
-    const val SLACK_PX = 48
-
-    fun isAtBottom(remainingBelowPx: Int): Boolean = remainingBelowPx <= SLACK_PX
-}

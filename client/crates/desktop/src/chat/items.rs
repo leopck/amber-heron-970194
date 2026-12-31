@@ -194,21 +194,6 @@ impl Items {
         Splice { range, new_len }
     }
 
-    /// Older turns before the first one, as placeholders. Rare (history arriving from the server), so the trees are
-    /// rebuilt.
-    pub fn prepend(&mut self, turns: Vec<(SharedString, f32)>) -> Splice {
-        let added = turns.len();
-        let counts: Vec<i64> = std::iter::repeat_n(1, added)
-            .chain((0..self.turns.len()).map(|t| self.items_of(t).len() as i64))
-            .collect();
-        let entries: Vec<TurnEntry> = turns.into_iter().map(|(id, estimate)| TurnEntry { id, estimate, loaded: false }).collect();
-        self.turns.splice(0..0, entries);
-        self.counts = Fenwick::from_values(counts);
-        self.heights = Fenwick::from_values(self.turns.iter().map(|t| t.estimate as f64));
-        self.items.splice(0..0, std::iter::repeat_n(Item::Placeholder, added));
-        Splice { range: 0..0, new_len: added }
-    }
-
     /// A turn after the last one, as a placeholder until it is loaded.
     pub fn push(&mut self, id: SharedString, estimate: f32) -> (usize, Splice) {
         let turn = self.turns.len();
@@ -303,17 +288,6 @@ mod tests {
         assert_eq!(items.turn_at(99.), 0);
         assert_eq!(items.turn_at(399.), 1);
         assert_eq!(items.turn_at(10_000.), 3);
-    }
-
-    #[test]
-    fn older_turns_go_before_the_first_and_keep_loaded_rows() {
-        let mut items = items(2);
-        items.load(1, rows(3));
-        let splice = items.prepend(vec![("old".into(), 40.)]);
-        assert_eq!(splice, Splice { range: 0..0, new_len: 1 });
-        assert_eq!(items.turn_by_id("old"), Some(0));
-        assert_eq!(items.items_of(2), 2..5);
-        assert_eq!(items.estimated_top(1), 40.);
     }
 
     #[test]

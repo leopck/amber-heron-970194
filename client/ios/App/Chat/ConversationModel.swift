@@ -21,7 +21,8 @@ final class ConversationModel {
 
     var draft = ""
     private(set) var tray = AttachmentTray()
-    var accountID: String?
+    /// The agent the next message goes to, with its model and effort; nil: the server's default.
+    var choice: HubAccountChoice?
     private(set) var sending = false
 
     private let client: HubClient
@@ -153,7 +154,7 @@ final class ConversationModel {
         case .footer(let turnID, let responseID):
             return turns[turnID]?.response(responseID)?.footer.map(RowContent.footer)
         case .files(let turnID):
-            return turns[turnID].map { .files(paths: $0.files) }
+            return turns[turnID].map { .files($0.files) }
         }
     }
 
@@ -196,7 +197,7 @@ final class ConversationModel {
         do {
             let turn = try await client.send(
                 conversation: conversationID, prompt: prompt,
-                accounts: accountID.map { [$0] } ?? [], attachments: tray.attachmentIDs)
+                accounts: choice.map { [$0] } ?? [], attachments: tray.attachmentIDs)
             draft = ""
             tray.clearSent()
             apply(turn, change: .replaced)
@@ -209,6 +210,19 @@ final class ConversationModel {
     func answer(_ option: String) async {
         draft = option
         await send()
+    }
+
+    func isInterrupted(turn turnID: String, response responseID: String) -> Bool {
+        turns[turnID]?.response(responseID)?.status == .interrupted
+    }
+
+    /// Continues a turn the server's restart interrupted, with the same agents.
+    func continueTurn(_ turnID: String) async {
+        do {
+            apply(try await client.continueTurn(turn: turnID, accounts: []), change: .replaced)
+        } catch {
+            report(error)
+        }
     }
 
     func stop() async {

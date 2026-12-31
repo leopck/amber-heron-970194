@@ -18,16 +18,20 @@ use std::time::{Duration, Instant};
 
 use agenthub_core::host::CancelToken;
 use agenthub_core::screen::{DEFAULT_QUALITY, Rect, ScreenEncoder};
+use objc2_core_foundation::{CFBoolean, CFDictionary};
 use objc2_core_graphics::{
+    CGBeginDisplayConfiguration, CGCompleteDisplayConfiguration, CGConfigureDisplayWithDisplayMode,
+    CGConfigureOption, CGDisplayConfigRef, CGDisplayCopyAllDisplayModes, CGDisplayMode, CGError,
     CGEvent, CGEventField, CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGEventType,
-    CGMouseButton, CGPreflightListenEventAccess,
+    CGMainDisplayID, CGMouseButton, CGPreflightListenEventAccess,
+    CGRestorePermanentDisplayConfiguration, kCGDisplayShowDuplicateLowResolutionModes,
 };
 use serde_json::Value;
 
 use super::MacPlatform;
 use super::capture::MacCapture;
 use super::display::main_display;
-use super::elements::{focus, foreground};
+use super::elements::{focus, foreground, system_wide_focus};
 use super::input::Injector;
 use super::permissions;
 use super::watch::EventTapWatch;
@@ -217,6 +221,8 @@ struct Arrival {
     dirty: Option<Vec<Rect>>,
     width: u32,
     height: u32,
+    /// The BGRA pixel at the recorder's probe, when one is set.
+    probe: Option<[u8; 4]>,
 }
 
 #[derive(Default)]
@@ -224,16 +230,32 @@ struct Recorder {
     arrivals: Mutex<Vec<Arrival>>,
     arrived: Condvar,
     newest: Mutex<Option<Arc<dyn CapturedFrame>>>,
+    /// A pixel (x, y) whose colour every arrival records.
+    probe: Mutex<Option<(u32, u32)>>,
 }
 
 impl FrameReceiver for Recorder {
     fn receive(&self, frame: Arc<dyn CapturedFrame>) {
         let view = frame.frame();
+        let probe = self
+            .probe
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map(|(x, y)| {
+                let at = y as usize * view.stride + x as usize * 4;
+                [
+                    view.bgra[at],
+                    view.bgra[at + 1],
+                    view.bgra[at + 2],
+                    view.bgra[at + 3],
+                ]
+            });
         let arrival = Arrival {
             at: Instant::now(),
             dirty: view.dirty.map(<[Rect]>::to_vec),
             width: view.width,
             height: view.height,
+            probe,
         };
         *self.newest.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&frame));
         self.arrivals
@@ -272,6 +294,36 @@ impl Recorder {
         }
     }
 
+    fn dirty_since(&self, skip: usize) -> Vec<Option<Vec<Rect>>> {
+        let arrivals = self.arrivals.lock().unwrap_or_else(PoisonError::into_inner);
+        arrivals
+            .iter()
+            .skip(skip)
+            .map(|a| a.dirty.clone())
+            .collect()
+    }
+
+    fn without_rectangles(&self) -> usize {
+        let arrivals = self.arrivals.lock().unwrap_or_else(PoisonError::into_inner);
+        arrivals
+            .iter()
+            .skip(1)
+            .filter(|a| a.dirty.is_none())
+            .count()
+    }
+
+    fn last_probe(&self) -> Option<[u8; 4]> {
+        self.arrivals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last()?
+            .probe
+    }
+
+    fn set_probe(&self, x: u32, y: u32) {
+        *self.probe.lock().unwrap_or_else(PoisonError::into_inner) = Some((x, y));
+    }
+
     fn newest(&self) -> Arc<dyn CapturedFrame> {
         self.newest
             .lock()
@@ -290,13 +342,17 @@ fn overlaps(rect: &Rect, area: PxRect) -> bool {
 }
 
 /// The bounding box of the changed rectangles that touch `area`.
+/// A frame without changed rectangles counts as changed everywhere.
 fn changed_around(arrival: &Arrival, area: PxRect) -> Option<Rect> {
-    let touching: Vec<&Rect> = arrival
-        .dirty
-        .as_ref()?
-        .iter()
-        .filter(|r| overlaps(r, area))
-        .collect();
+    let Some(dirty) = &arrival.dirty else {
+        return Some(Rect {
+            x: 0,
+            y: 0,
+            w: arrival.width,
+            h: arrival.height,
+        });
+    };
+    let touching: Vec<&Rect> = dirty.iter().filter(|r| overlaps(r, area)).collect();
     let first = touching.first()?;
     let (mut left, mut top, mut right, mut bottom) =
         (first.x, first.y, first.x + first.w, first.y + first.h);
@@ -326,7 +382,7 @@ fn covers(outer: Rect, inner: PxRect) -> bool {
 
 fn start_capture(display: &Display) -> (MacCapture, Arc<Recorder>) {
     let recorder = Arc::new(Recorder::default());
-    let capture = MacCapture::start(display, Arc::clone(&recorder) as _)
+    let capture = MacCapture::start(display, &[], Arc::clone(&recorder) as _)
         .expect("ScreenCaptureKit starts (is Screen Recording granted?)");
     let first = recorder.wait_for(0, |_| true).expect("a first frame");
     assert_eq!(
@@ -348,58 +404,8 @@ fn start_capture(display: &Display) -> (MacCapture, Arc<Recorder>) {
 fn changed_rectangles_are_frame_pixels_around_the_change_and_capture_stops_when_dropped() {
     require_disposable_mac();
     let display = main_display().expect("the main display");
-    report(format!(
-        "main display: {}x{} pixels at {} pixels per point",
-        display.size.width, display.size.height, display.scale
-    ));
     let mut window = TestWindow::open();
-    let (capture, recorder) = start_capture(&display);
-    thread::sleep(Duration::from_millis(500));
-    let strip = display
-        .rect_to_px(window.frame("strip"))
-        .expect("the strip is on the main display");
-    let mut encoder = ScreenEncoder::new(DEFAULT_QUALITY);
-    encoder
-        .encode(&recorder.newest().frame())
-        .expect("the whole screen encodes");
-    let (mut to_frame, mut to_encoded) = (Vec::new(), Vec::new());
-    for round in 0..ROUNDS {
-        thread::sleep(Duration::from_millis(150));
-        let before = recorder.count();
-        let flashed_at = Instant::now();
-        window.command("flash");
-        let arrival = recorder
-            .wait_for(before, |a| changed_around(a, strip).is_some())
-            .expect("a frame with the strip changed");
-        let around = changed_around(&arrival, strip).expect("rectangles touch the strip");
-        assert!(
-            covers(around, strip),
-            "round {round}: the changed rectangles {around:?} do not cover the strip {strip:?}"
-        );
-        if round == 0 {
-            let strip_area = f64::from(strip.w * strip.h);
-            report(format!(
-                "strip {strip:?} (pixels); changed rectangles around it {around:?}, {:.2}x its area; all rectangles of that frame: {:?}",
-                f64::from(around.w * around.h) / strip_area,
-                arrival.dirty
-            ));
-        }
-        to_frame.push(arrival.at - flashed_at);
-        let encoding = Instant::now();
-        encoder
-            .encode(&recorder.newest().frame())
-            .expect("the change encodes");
-        to_encoded.push(arrival.at - flashed_at + encoding.elapsed());
-    }
-    report(format!(
-        "change on screen to captured frame: {}",
-        milliseconds(&mut to_frame)
-    ));
-    report(format!(
-        "change on screen to encoded rectangles: {}",
-        milliseconds(&mut to_encoded)
-    ));
-
+    let (capture, recorder) = check_strip_changes(&display, &mut window);
     let stopping = Instant::now();
     drop(capture);
     report(format!(
@@ -419,10 +425,180 @@ fn changed_rectangles_are_frame_pixels_around_the_change_and_capture_stops_when_
 
 #[test]
 #[ignore = "needs a disposable Mac desktop; see the module documentation"]
+fn changed_rectangles_are_frame_pixels_at_double_scale() {
+    require_disposable_mac();
+    let Some(_scaled) = DoubleScale::switch() else {
+        report("no mode with two pixels per point on this display: Retina scaling could not be tested here".into());
+        return;
+    };
+    let display = main_display().expect("the main display");
+    assert_eq!(
+        display.scale, 2.0,
+        "the display now has two pixels per point"
+    );
+    let mut window = TestWindow::open();
+    check_strip_changes(&display, &mut window);
+}
+
+/// Flashes the strip several times and checks that the changed rectangles cover exactly it, in frame pixels.
+fn check_strip_changes(display: &Display, window: &mut TestWindow) -> (MacCapture, Arc<Recorder>) {
+    report(format!(
+        "main display: {}x{} pixels at {} pixels per point",
+        display.size.width, display.size.height, display.scale
+    ));
+    let (capture, recorder) = start_capture(display);
+    thread::sleep(Duration::from_millis(500));
+    let strip = display
+        .rect_to_px(window.frame("strip"))
+        .expect("the strip is on the main display");
+    let mut encoder = ScreenEncoder::new(DEFAULT_QUALITY);
+    encoder
+        .encode(&recorder.newest().frame())
+        .expect("the whole screen encodes");
+    let (mut to_frame, mut to_encoded) = (Vec::new(), Vec::new());
+    for round in 0..ROUNDS {
+        thread::sleep(Duration::from_millis(150));
+        let before = recorder.count();
+        let flashed_at = Instant::now();
+        window.command("flash");
+        let arrival = recorder.wait_for(before, |a| {
+            a.dirty
+                .as_ref()
+                .is_some_and(|_| changed_around(a, strip).is_some())
+        });
+        let arrival = arrival.unwrap_or_else(|| {
+            panic!(
+                "no frame with changed rectangles at the strip; frames since: {:?}",
+                recorder.dirty_since(before)
+            )
+        });
+        let around = changed_around(&arrival, strip).expect("rectangles touch the strip");
+        assert!(
+            covers(around, strip),
+            "round {round}: the changed rectangles {around:?} do not cover the strip {strip:?}"
+        );
+        if round == 0 {
+            report(format!(
+                "strip {strip:?} (pixels); changed rectangles around it {around:?}, {:.2}x its area; all rectangles of that frame: {:?}",
+                f64::from(around.w * around.h) / f64::from(strip.w * strip.h),
+                arrival.dirty
+            ));
+        }
+        to_frame.push(arrival.at - flashed_at);
+        let encoding = Instant::now();
+        encoder
+            .encode(&recorder.newest().frame())
+            .expect("the change encodes");
+        to_encoded.push(arrival.at - flashed_at + encoding.elapsed());
+    }
+    report(format!(
+        "change on screen to captured frame: {}",
+        milliseconds(&mut to_frame)
+    ));
+    report(format!(
+        "change on screen to encoded rectangles: {}",
+        milliseconds(&mut to_encoded)
+    ));
+    report(format!(
+        "frames without changed rectangles after the first: {}",
+        recorder.without_rectangles()
+    ));
+    (capture, recorder)
+}
+
+/// The main display in a mode with two pixels per point, for this process only; macOS restores the mode when the
+/// process ends, and dropping this restores it at once.
+struct DoubleScale;
+
+impl DoubleScale {
+    fn switch() -> Option<Self> {
+        let display = CGMainDisplayID();
+        // SAFETY: the options dictionary holds a CFString key and a CFBoolean, as the call expects.
+        let modes = unsafe {
+            let options = CFDictionary::from_slices(
+                &[kCGDisplayShowDuplicateLowResolutionModes],
+                &[CFBoolean::new(true)],
+            );
+            CGDisplayCopyAllDisplayModes(display, Some(options.as_opaque()))?
+        };
+        let mode = (0..modes.count())
+            .filter_map(|i| {
+                // SAFETY: the array holds CGDisplayModes.
+                let mode = unsafe { modes.value_at_index(i).cast::<CGDisplayMode>().as_ref() }?;
+                (CGDisplayMode::pixel_width(Some(mode)) == 2 * CGDisplayMode::width(Some(mode)))
+                    .then_some(mode)
+            })
+            .max_by_key(|mode| CGDisplayMode::pixel_width(Some(mode)))?;
+        report(format!(
+            "switching to {}x{} points at {}x{} pixels for this process",
+            CGDisplayMode::width(Some(mode)),
+            CGDisplayMode::height(Some(mode)),
+            CGDisplayMode::pixel_width(Some(mode)),
+            CGDisplayMode::pixel_height(Some(mode))
+        ));
+        let mut config: CGDisplayConfigRef = std::ptr::null_mut();
+        // SAFETY: a configuration begun, changed and completed here, for this process only.
+        unsafe {
+            assert_eq!(CGBeginDisplayConfiguration(&mut config), CGError::Success);
+            assert_eq!(
+                CGConfigureDisplayWithDisplayMode(config, display, Some(mode), None),
+                CGError::Success
+            );
+            assert_eq!(
+                CGCompleteDisplayConfiguration(config, CGConfigureOption::ForAppOnly),
+                CGError::Success
+            );
+        }
+        thread::sleep(Duration::from_secs(2));
+        Some(Self)
+    }
+}
+
+impl Drop for DoubleScale {
+    fn drop(&mut self) {
+        CGRestorePermanentDisplayConfiguration();
+    }
+}
+
+#[test]
+#[ignore = "needs a disposable Mac desktop; see the module documentation"]
+fn excluded_windows_stay_out_of_the_capture() {
+    require_disposable_mac();
+    let display = main_display().expect("the main display");
+    let mut window = TestWindow::open();
+    let id = u32::try_from(window.ready["window"].as_u64().expect("a window number"))
+        .expect("a CGWindowID");
+    let recorder = Arc::new(Recorder::default());
+    let strip = display
+        .rect_to_px(window.frame("strip"))
+        .expect("the strip is on the main display");
+    recorder.set_probe(strip.x as u32 + 5, strip.y as u32 + 5);
+    let _capture =
+        MacCapture::start(&display, &[id], Arc::clone(&recorder) as _).expect("the capture starts");
+    let first = recorder.wait_for(0, |_| true).expect("a first frame");
+    for _ in 0..3 {
+        let before = recorder.count();
+        window.command("flash");
+        window.next("flashed");
+        thread::sleep(Duration::from_millis(400));
+        let changed =
+            recorder.wait_for(before, |a| a.probe.is_some_and(|p| Some(p) != first.probe));
+        assert!(
+            changed.is_none(),
+            "the excluded window's strip showed up in the capture"
+        );
+    }
+    report(format!(
+        "window {id} left out of the capture: its strip never changed the captured pixels"
+    ));
+}
+
+#[test]
+#[ignore = "needs a disposable Mac desktop; see the module documentation"]
 fn the_capture_ends_after_the_idle_time_following_a_call() {
     require_disposable_mac();
     let mut window = TestWindow::open();
-    let platform: Arc<dyn Platform> = Arc::new(MacPlatform::new());
+    let platform: Arc<dyn Platform> = Arc::new(MacPlatform::new(Box::new(Vec::new)));
     let feed = ScreenFeed::with_linger(platform, Duration::from_secs(1));
     let interrupt = Interrupt::new(CancelToken::new());
     {
@@ -621,20 +797,31 @@ fn time_from_injected_click_to_changed_frame() {
     let pad_px = display
         .rect_to_px(pad)
         .expect("the pad is on the main display");
+    // A pixel of the pad away from the pointer, which the click turns from blue to red or back.
+    recorder.set_probe(pad_px.x as u32 + 10, pad_px.y as u32 + 10);
     let mut injector = Injector::default();
+    injector
+        .inject(&OsInput::Move(centre(pad)))
+        .expect("the pointer moves");
+    thread::sleep(Duration::from_millis(300));
     let mut latencies = Vec::new();
-    for _ in 0..ROUNDS {
+    for round in 0..ROUNDS {
         thread::sleep(Duration::from_millis(600));
+        let colour = recorder
+            .last_probe()
+            .expect("a frame with the probe arrived");
         let before = recorder.count();
         let clicked_at = Instant::now();
         click(&mut injector, centre(pad), MouseButton::Left, 1);
-        let arrival = recorder.wait_for(before, |a| {
-            changed_around(a, pad_px).is_some_and(|r| r.w * r.h > pad_px.w * pad_px.h / 2)
+        window.next("down");
+        let arrival = recorder.wait_for(before, |a| a.probe.is_some_and(|p| p != colour));
+        let arrival = arrival.unwrap_or_else(|| {
+            panic!("round {round}: the pad's colour {colour:?} never changed in a frame")
         });
-        latencies.push(arrival.expect("the pad's change was captured").at - clicked_at);
+        latencies.push(arrival.at - clicked_at);
     }
     report(format!(
-        "injected click to captured frame with the change: {}",
+        "injected click to captured frame showing its effect: {}",
         milliseconds(&mut latencies)
     ));
 }
@@ -704,6 +891,10 @@ fn elements_include_the_fields_without_the_password_and_the_default_button() {
         1,
     );
     window.next("down");
+    report(format!(
+        "system-wide AXFocusedApplication: {:?} (Err: the AXError code)",
+        system_wide_focus()
+    ));
     let found = foreground(&display, crate::elements::MAX_ELEMENTS).expect("the elements are read");
     report(format!(
         "foreground app {:?}, window {:?}, {} elements",

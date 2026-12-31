@@ -2,9 +2,11 @@
 
 use crate::platform::{KeyKind, PersonInput};
 
-/// `dwExtraInfo` of every event `input.rs` injects. An injected event with another value (an on-screen keyboard, a
-/// remote-support tool) still counts as the person's: someone is using the computer by other means.
-pub const INJECTED_MARK: usize = 0x4147_4855_4221;
+/// `dwExtraInfo` of every event `input.rs` injects ("AHUB" in ASCII). An injected event with another value (an
+/// on-screen keyboard, a remote-support tool) still counts as the person's: someone is using the computer by other
+/// means. It fits in 32 bits, which is all a 32-bit hook sees, and stays clear of the pen and touch signature Windows
+/// keeps in the same field (0xFF5157xx).
+pub const INJECTED_MARK: usize = 0x4148_5542;
 
 // Message numbers from WinUser.h, as plain numbers so the rules below are testable on any OS.
 const WM_KEYDOWN: u32 = 0x0100;

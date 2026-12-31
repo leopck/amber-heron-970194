@@ -108,12 +108,7 @@ dependencies {
     // The UniFFI bindings call the core through JNA.
     implementation(libs.jna) { artifact { type = "aar" } }
 
-    testImplementation(libs.kotlin.test)
-    testImplementation(libs.kotlinx.coroutines.test)
-
-    androidTestImplementation(platform(libs.compose.bom))
     androidTestImplementation(libs.androidx.test.ext.junit)
     androidTestImplementation(libs.androidx.test.runner)
-    androidTestImplementation(libs.androidx.test.rules)
     androidTestImplementation(libs.uiautomator)
 }

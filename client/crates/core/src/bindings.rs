@@ -257,18 +257,62 @@ impl From<api::User> for HubUser {
 }
 
 #[derive(uniffi::Record)]
+pub struct HubEffort {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(uniffi::Record)]
+pub struct HubModel {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub is_default: bool,
+    pub efforts: Vec<HubEffort>,
+}
+
+#[derive(uniffi::Record)]
 pub struct HubAccount {
     pub id: String,
     pub provider: String,
     pub label: String,
     pub model: Option<String>,
-    pub models: Vec<String>,
+    pub models: Vec<HubModel>,
 }
 
 impl From<api::Account> for HubAccount {
     fn from(a: api::Account) -> Self {
-        HubAccount { id: a.id, provider: a.provider, label: a.label, model: a.model, models: a.models }
+        let models = a
+            .models
+            .into_iter()
+            .map(|m| HubModel {
+                id: m.id,
+                name: m.name,
+                description: m.description,
+                is_default: m.is_default,
+                efforts: m.efforts.into_iter().map(|e| HubEffort { id: e.id, name: e.name }).collect(),
+            })
+            .collect();
+        HubAccount { id: a.id, provider: a.provider, label: a.label, model: a.model, models }
     }
+}
+
+/// An account to answer, with its model and effort (`None`: the account's default).
+#[derive(uniffi::Record)]
+pub struct HubAccountChoice {
+    pub account: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+fn choices(accounts: Vec<HubAccountChoice>) -> Vec<api::AccountChoice> {
+    accounts.into_iter().map(|a| api::AccountChoice { account: a.account, model: a.model, effort: a.effort }).collect()
+}
+
+#[derive(uniffi::Record)]
+pub struct HubGeneratedFile {
+    pub path: String,
+    pub size: Option<u64>,
 }
 
 #[derive(uniffi::Record)]
@@ -402,6 +446,8 @@ pub struct HubPart {
     pub tool_status: Option<HubStatus>,
     /// The tool output is a preview: `HubClient.full_part` has all of it.
     pub truncated: bool,
+    /// Characters (UTF-16 units) of the full tool output.
+    pub output_length: u64,
     /// Rows of a Markdown part.
     pub block_count: u32,
 }
@@ -416,6 +462,7 @@ impl From<&api::Part> for HubPart {
             tool_input: String::new(),
             tool_status: None,
             truncated: false,
+            output_length: 0,
             block_count: 0,
         };
         match part {
@@ -427,6 +474,7 @@ impl From<&api::Part> for HubPart {
                 tool_input: tool.input.clone(),
                 tool_status: Some(tool.status.clone().into()),
                 truncated: tool.truncated,
+                output_length: tool.output_length,
                 ..base(HubPartKind::Tool, &tool.output)
             },
         }
@@ -456,7 +504,7 @@ pub struct HubTurn {
     pub status: HubStatus,
     pub created_at: i64,
     pub attachments: Vec<HubAttachment>,
-    pub files: Vec<String>,
+    pub files: Vec<HubGeneratedFile>,
     pub responses: Vec<HubResponse>,
 }
 
@@ -469,7 +517,7 @@ impl From<&Turn> for HubTurn {
             status: t.status.clone().into(),
             created_at: t.created_at,
             attachments: t.attachments.iter().cloned().map(Into::into).collect(),
-            files: t.files.clone(),
+            files: t.files.iter().map(|f| HubGeneratedFile { path: f.path.clone(), size: f.size }).collect(),
             responses: t
                 .responses
                 .iter()
@@ -1379,10 +1427,34 @@ impl HubClient {
         Ok(self.cache.page(page).turns)
     }
 
-    pub async fn send(&self, conversation: String, prompt: String, accounts: Vec<String>, attachments: Vec<String>) -> FfiResult<HubTurn> {
-        let turn = self.client.send(&conversation, &prompt, &accounts, &attachments).await?;
+    pub async fn send(&self, conversation: String, prompt: String, accounts: Vec<HubAccountChoice>, attachments: Vec<String>) -> FfiResult<HubTurn> {
+        let turn = self.client.send(&conversation, &prompt, &choices(accounts), &attachments).await?;
         lock(&self.cache.turns).insert(turn.id.clone(), turn.clone());
         Ok(HubTurn::from(&*turn))
+    }
+
+    /// Finishes an interrupted turn in a new one.
+    pub async fn continue_turn(&self, turn: String, accounts: Vec<HubAccountChoice>) -> FfiResult<HubTurn> {
+        let turn = self.client.continue_turn(&turn, &choices(accounts)).await?;
+        lock(&self.cache.turns).insert(turn.id.clone(), turn.clone());
+        Ok(HubTurn::from(&*turn))
+    }
+
+    pub async fn rename_conversation(&self, id: String, title: String) -> FfiResult<HubConversation> {
+        Ok(self.client.rename_conversation(&id, &title).await?.into())
+    }
+
+    pub async fn delete_conversation(&self, id: String) -> FfiResult<()> {
+        Ok(self.client.delete_conversation(&id).await?)
+    }
+
+    /// Files uploaded for the next message and not sent yet.
+    pub async fn draft_attachments(&self, conversation: String) -> FfiResult<Vec<HubAttachment>> {
+        Ok(self.client.draft_attachments(&conversation).await?.into_iter().map(Into::into).collect())
+    }
+
+    pub async fn delete_attachment(&self, id: String) -> FfiResult<()> {
+        Ok(self.client.delete_attachment(&id).await?)
     }
 
     pub async fn cancel(&self, turn: String) -> FfiResult<()> {
@@ -1473,6 +1545,14 @@ impl HubClient {
 
     pub fn set_device(&self, allow_control: bool, allow_agents: bool) {
         self.client.set_device(allow_control, allow_agents);
+    }
+
+    pub fn set_device_name(&self, name: String) {
+        self.client.set_device_name(&name);
+    }
+
+    pub fn stop_agent_calls(&self) {
+        self.client.stop_agent_calls();
     }
 
     pub fn set_push(&self, push: HubPush) {

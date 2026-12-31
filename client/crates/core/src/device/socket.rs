@@ -130,6 +130,10 @@ impl DeviceSocket {
         self.shared.hosting.sessions()
     }
 
+    pub(crate) fn stop_agent_calls(&self) {
+        self.shared.hosting.stop_agent_calls();
+    }
+
     /// Ends a session on this device (the indicator's "Stop").
     pub(crate) fn end_session(&self, session: u32) -> Result<()> {
         self.shared.hosting.end_session(session)

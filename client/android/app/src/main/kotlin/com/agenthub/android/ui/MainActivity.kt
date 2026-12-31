@@ -10,18 +10,27 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.agenthub.android.app
 import com.agenthub.android.device.DeviceConnectionService
 import com.agenthub.android.device.Notifications
+import com.agenthub.android.ui.chat.ChatScreen
+import com.agenthub.android.ui.remote.RemoteDeviceScreen
 import com.agenthub.kit.AppRoute
+import com.agenthub.kit.model.ConnectionState
 
 class MainActivity : ComponentActivity() {
     private val navigation: Navigation by viewModels()
     private val askNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
+    @OptIn(ExperimentalComposeUiApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -29,7 +38,12 @@ class MainActivity : ComponentActivity() {
             askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
         if (savedInstanceState == null) openFrom(intent)
-        setContent { AgentHubTheme { App(navigation) } }
+        setContent {
+            AgentHubTheme {
+                // Test tags double as resource ids, so the end-to-end tests and the benchmark find the same elements.
+                Box(Modifier.semantics { testTagsAsResourceId = true }) { App(navigation) }
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -58,10 +72,16 @@ class MainActivity : ComponentActivity() {
 private fun App(navigation: Navigation) {
     val connection = androidx.compose.ui.platform.LocalContext.current.app.connection
     val core by connection.core.collectAsStateWithLifecycle()
-    val signedOut by connection.signedOut.collectAsStateWithLifecycle()
+    val signedIn by connection.signedIn.collectAsStateWithLifecycle()
     val screen by navigation.current.collectAsStateWithLifecycle()
+    val state by connection.state.collectAsStateWithLifecycle()
     val api = core
-    if (api == null || signedOut) {
+    val access = state as? ConnectionState.NeedsAccessLogin
+    if (api != null && access != null) {
+        AccessLoginScreen(api, access.url)
+        return
+    }
+    if (api == null || !signedIn) {
         SignInScreen(onSignedIn = navigation::home)
         return
     }

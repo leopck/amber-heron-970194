@@ -24,6 +24,11 @@ pub trait Overlay: Send + Sync {
 
     /// Who is watching or controlling this device now, for the visible indicator. Empty: nobody.
     fn sessions_changed(&self, sessions: &[SessionInfo]);
+
+    /// The overlay's own windows (CGWindowIDs), which macOS captures leave out; asked for whenever a capture starts.
+    /// ScreenCaptureKit ignores a window's sharing type since macOS 15. Windows does not ask: there the overlay keeps
+    /// itself out with `WDA_EXCLUDEFROMCAPTURE`.
+    fn excluded_windows(&self) -> Vec<u32>;
 }
 
 /// Something only the person at the device may decide. Headings and titles are in [`crate::prompts`].

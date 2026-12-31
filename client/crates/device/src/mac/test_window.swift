@@ -120,7 +120,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 
     func ready() {
         emit([
-            "ev": "ready", "key": window.isKeyWindow, "active": NSApp.isActive, "scale": Double(window.backingScaleFactor),
+            "ev": "ready", "window": window.windowNumber, "key": window.isKeyWindow, "active": NSApp.isActive, "scale": Double(window.backingScaleFactor),
             "pad": globalFrame(of: pad), "strip": globalFrame(of: strip), "field": globalFrame(of: field),
             "password": globalFrame(of: password), "send": globalFrame(of: send),
         ])

@@ -39,7 +39,33 @@ pub struct Account {
     pub provider: String,
     pub label: String,
     pub model: Option<String>,
-    pub models: Vec<String>,
+    pub models: Vec<Model>,
+}
+
+/// A model an account offers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Model {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// The account's default: [`AccountChoice::model`] can stay `None` for it.
+    pub is_default: bool,
+    pub efforts: Vec<Effort>,
+}
+
+/// A reasoning effort a model offers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Effort {
+    pub id: String,
+    pub name: String,
+}
+
+/// An account to answer a message, with the model and effort picked for it (`None`: the account's default).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountChoice {
+    pub account: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,9 +117,17 @@ pub struct Turn {
     pub status: Status,
     pub created_at: i64,
     pub attachments: Vec<Attachment>,
-    /// Workspace paths the turn created or changed.
-    pub files: Vec<String>,
+    /// Workspace files the turn created or changed.
+    pub files: Vec<GeneratedFile>,
     pub responses: Vec<Response>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GeneratedFile {
+    /// Relative to the project's workspace.
+    pub path: String,
+    /// Bytes, when the server said.
+    pub size: Option<u64>,
 }
 
 /// State of a turn or a response.
@@ -159,6 +193,8 @@ pub struct ToolPart {
     pub status: Status,
     /// The full output is longer than `output`: [`crate::Client::full_part`] fetches it.
     pub truncated: bool,
+    /// Characters (UTF-16 units, as the server counts) of the full output.
+    pub output_length: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

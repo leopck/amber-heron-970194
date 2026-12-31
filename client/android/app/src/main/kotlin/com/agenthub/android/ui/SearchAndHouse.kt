@@ -1,0 +1,134 @@
+package com.agenthub.android.ui
+
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.net.Uri
+import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.agenthub.android.app
+import com.agenthub.kit.CoreApi
+import com.agenthub.kit.CoreException
+import com.agenthub.kit.model.SearchHit
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+@Composable
+fun SearchScreen(core: CoreApi, navigation: Navigation) {
+    var query by rememberSaveable { mutableStateOf("") }
+    var hits by remember { mutableStateOf<List<SearchHit>>(emptyList()) }
+    var error by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(query) {
+        if (query.isBlank()) { hits = emptyList(); return@LaunchedEffect }
+        delay(SEARCH_DELAY_MS) // typing on: only the last query is asked
+        try {
+            hits = core.search(query.trim())
+            error = null
+        } catch (e: CoreException) {
+            error = e.message
+        }
+    }
+    Scaffold(topBar = { BackBar("Search", navigation) }) { padding ->
+        Column(Modifier.padding(padding)) {
+            OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().padding(12.dp).testTag("search"), placeholder = { Text("Conversations and messages") }, singleLine = true)
+            error?.let { Text(it, Modifier.padding(12.dp)) }
+            LazyColumn(Modifier.fillMaxSize()) {
+                items(hits, key = { it.conversationId }) { hit ->
+                    ListRow(hit.title, hit.projectName, parseColor(hit.color)) {
+                        navigation.open(Screen.Chat(hit.projectId, hit.conversationId, hit.title))
+                    }
+                }
+            }
+        }
+    }
+}
+
+private const val SEARCH_DELAY_MS = 300L
+
+/**
+ * The House: the server's own web page in a web view, with the login cookie. It stays on the server; any other
+ * address opens in the browser.
+ */
+@Composable
+fun HouseScreen(core: CoreApi, navigation: Navigation) {
+    Scaffold(topBar = { BackBar("The House", navigation) }) { padding ->
+        ServerWebView(core, core.houseUrl(), Modifier.padding(padding), onPageCookies = null)
+    }
+}
+
+/**
+ * Cloudflare Access in front of the server wants a login: it happens in a web view, and the Access cookie it sets is
+ * handed to the core.
+ */
+@Composable
+fun AccessLoginScreen(core: CoreApi, url: String) {
+    val scope = rememberCoroutineScope()
+    Scaffold { padding ->
+        ServerWebView(core, url, Modifier.padding(padding)) { cookies ->
+            val access = cookies.split(';').map(String::trim).firstOrNull { it.startsWith("CF_Authorization=") } ?: return@ServerWebView
+            scope.launch {
+                try {
+                    core.setAccessCookie(access.removePrefix("CF_Authorization="))
+                } catch (e: CoreException) {
+                    android.util.Log.i("AgentHub", "Access cookie refused: ${e.message}")
+                }
+            }
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled") // The House is the person's own server's web app.
+@Composable
+private fun ServerWebView(core: CoreApi, url: String, modifier: Modifier, onPageCookies: ((String) -> Unit)?) {
+    val app = androidx.compose.ui.platform.LocalContext.current.app
+    val server = app.settings.server
+    AndroidView(
+        modifier = modifier.fillMaxSize(),
+        factory = { context ->
+            val cookies = CookieManager.getInstance()
+            for (cookie in core.webCookies()) {
+                val origin = (if (cookie.secure) "https://" else "http://") + cookie.domain.trimStart('.')
+                cookies.setCookie(origin, "${cookie.name}=${cookie.value}; Path=${cookie.path}" + (if (cookie.secure) "; Secure" else "") + (if (cookie.httpOnly) "; HttpOnly" else ""))
+            }
+            WebView(context).apply {
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                        val target = request.url.toString()
+                        if (onPageCookies != null || server == null || server.isSameOrigin(target)) return false
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)))
+                        return true
+                    }
+
+                    override fun onPageFinished(view: WebView, finishedUrl: String) {
+                        onPageCookies?.invoke(CookieManager.getInstance().getCookie(finishedUrl).orEmpty())
+                    }
+                }
+                loadUrl(url)
+            }
+        },
+    )
+}
