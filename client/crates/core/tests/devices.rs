@@ -1,7 +1,7 @@
 #![cfg(unix)]
 //! The device socket against a real local AgentHub: one client shows its (synthetic) screen, another views and
 //! controls it, an agent looks at it, and the close codes of docs/DEVICES.md. No real screen or input is touched.
-mod common;
+use agenthub_testkit as common;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -95,6 +95,11 @@ fn wait_online(events: &common::Events) {
     events.wait_for("the device socket to be online", WAIT, |e| matches!(e, Event::Connection(ConnectionState::Online)).then_some(()));
 }
 
+fn wait_online_with_device_control(client: &agenthub_core::Client, events: &common::Events) {
+    wait_online(events);
+    assert!(client.server_allows_device_control(), "the test server runs with DEVICE_CONTROL=on");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_viewer_sees_and_controls_another_device() {
     let server = Server::start();
@@ -102,7 +107,7 @@ async fn a_viewer_sees_and_controls_another_device() {
     sign_in(&shown).await;
     let host = Arc::new(FakeHost::default());
     shown.set_host(Some(host.clone()));
-    wait_online(&shown_events);
+    wait_online_with_device_control(&shown, &shown_events);
     let (viewer, viewer_events, _) = client(&server, "viewer", device("core-test-viewer", "Viewer"));
     sign_in(&viewer).await;
     wait_online(&viewer_events);
@@ -184,38 +189,22 @@ async fn an_agent_run_asks_once_then_looks_at_the_screen() {
     let host = Arc::new(FakeHost::default());
     shown.set_host(Some(host.clone()));
     wait_online(&shown_events);
-    let project = shown.create_project("Agents").await.unwrap();
-    let conversation = shown.create_conversation(&project.id, None).await.unwrap();
-    // A turn that runs long enough for the agent's calls.
-    let turn = shown.send(&conversation.id, "chunks=400 delay=50", &[], &[]).await.unwrap();
-    let response = turn.responses[0].id.clone();
-    shown_events.wait_for("the run to start", WAIT, |e| match e {
-        Event::Turn { turn: t, .. } if t.id == turn.id && t.responses[0].status == agenthub_core::api::Status::Running => Some(()),
-        _ => None,
-    });
-
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let look = |token: String| {
-        let url = server.url().join("/api/automation/devices/core-test-shown/look").unwrap();
-        async move {
-            let response = reqwest::Client::new().post(url).header("x-agenthub-project-token", token).json(&serde_json::json!({})).send().await.unwrap();
-            (response.status().as_u16(), response.json::<serde_json::Value>().await.unwrap())
-        }
-    };
-    let (status, answer) = look(run_token(&project.id, &response)).await;
+    let run = start_long_run(&shown, &shown_events).await;
+    let (project, response, turn) = (run.project.clone(), run.response.clone(), run.turn.clone());
+    let look = |token: String| agent_look(&server, token);
+    let (status, answer) = look(run_token(&project, &response)).await;
     assert_eq!(status, 200, "{answer}");
     let text = answer["text"].as_str().unwrap_or_default();
     assert!(text.contains("Fake") && text.contains("button \"OK\""), "{answer}");
     assert!(answer["picture"].as_str().is_some_and(|p| !p.is_empty()), "the picture came with the answer");
-    let (status, _) = look(run_token(&project.id, &response)).await;
+    let (status, _) = look(run_token(&project, &response)).await;
     assert_eq!(status, 200);
     let calls = host.calls.lock().unwrap().clone();
     assert!(matches!(&calls[..], [Call::Approve { .. }, Call::Look { edge: 1280 }, Call::Look { .. }]), "{calls:?}");
 
     // "Esc twice": the act under way ends at once, and Allow agents stays on.
     let act_url = server.url().join("/api/automation/devices/core-test-shown/act").unwrap();
-    let token = run_token(&project.id, &response);
+    let token = run_token(&project, &response);
     let act = tokio::spawn(async move {
         let body = serde_json::json!({"actions": [{"type": "wait", "ms": 10}]});
         let response = reqwest::Client::new().post(act_url).header("x-agenthub-project-token", token).json(&body).send().await.unwrap();
@@ -236,11 +225,65 @@ async fn an_agent_run_asks_once_then_looks_at_the_screen() {
     assert!(shown.devices().await.unwrap().iter().any(|d| d.id == "core-test-shown" && d.allow_agents));
     // The stop lasts: the run's approval is withdrawn, so it is refused without asking again.
     let asked_before = host.calls.lock().unwrap().iter().filter(|c| matches!(c, Call::Approve { .. })).count();
-    let (status, answer) = look(run_token(&project.id, &response)).await;
+    let (status, answer) = look(run_token(&project, &response)).await;
     assert_eq!(status, 403, "{answer}");
     let asked_after = host.calls.lock().unwrap().iter().filter(|c| matches!(c, Call::Approve { .. })).count();
     assert_eq!(asked_after, asked_before, "a stopped run is not asked about again");
-    shown.cancel(&turn.id).await.unwrap();
+    shown.cancel(&turn).await.unwrap();
+}
+
+/// A chat turn of the person that runs long enough for an agent's calls, and its run token's parts.
+struct LongRun {
+    project: String,
+    response: String,
+    turn: String,
+}
+
+async fn start_long_run(client: &agenthub_core::Client, events: &common::Events) -> LongRun {
+    let project = client.create_project("Agents").await.unwrap();
+    let conversation = client.create_conversation(&project.id, None).await.unwrap();
+    let turn = client.send(&conversation.id, "chunks=400 delay=50", &[], &[]).await.unwrap();
+    events.wait_for("the run to start", WAIT, |e| match e {
+        Event::Turn { turn: t, .. } if t.id == turn.id && t.responses[0].status == agenthub_core::api::Status::Running => Some(()),
+        _ => None,
+    });
+    LongRun { project: project.id, response: turn.responses[0].id.clone(), turn: turn.id.clone() }
+}
+
+/// `agenthub device look` of an agent run, as the server's automation route answers it.
+async fn agent_look(server: &Server, token: String) -> (u16, serde_json::Value) {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let url = server.url().join("/api/automation/devices/core-test-shown/look").unwrap();
+    let response = reqwest::Client::new().post(url).header("x-agenthub-project-token", token).json(&serde_json::json!({})).send().await.unwrap();
+    (response.status().as_u16(), response.json().await.unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_pressed_offline_reaches_the_server_after_a_restart() {
+    let server = Server::start();
+    let (shown, events, data_dir) = client(&server, "shown", device("core-test-shown", "Shown"));
+    sign_in(&shown).await;
+    shown.set_host(Some(Arc::new(FakeHost::default())));
+    wait_online_with_device_control(&shown, &events);
+    let run = start_long_run(&shown, &events).await;
+    assert_eq!(agent_look(&server, run_token(&run.project, &run.response)).await.0, 200, "the run is approved");
+
+    shown.set_device_connection(false);
+    events.wait_for("the socket to close", WAIT, |e| matches!(e, Event::Connection(ConnectionState::Disabled)).then_some(()));
+    shown.stop_agents();
+    drop(shown);
+
+    // The app starts again: the stop it could not send goes out right after hello.
+    let (again, events) = client_in(&server, &data_dir, device("core-test-shown", "Shown"));
+    let host = Arc::new(FakeHost::default());
+    again.set_host(Some(host.clone()));
+    wait_online(&events);
+    let (status, answer) = agent_look(&server, run_token(&run.project, &run.response)).await;
+    assert_eq!(status, 403, "{answer}");
+    assert!(host.calls.lock().unwrap().is_empty(), "the stopped run never reached the device again");
+    assert!(!data_dir.join("secrets/agents-stop").exists(), "the stop is no longer pending once sent");
+    again.cancel(&run.turn).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

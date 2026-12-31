@@ -31,6 +31,10 @@ impl Outbox {
         self.send(Message::text(serde_json::to_string(frame)?))
     }
 
+    pub(crate) fn send_text(&self, frame: &str) -> Result<()> {
+        self.send(Message::text(frame))
+    }
+
     pub(crate) fn send_binary(&self, frame: Vec<u8>) -> Result<()> {
         self.send(Message::binary(frame))
     }

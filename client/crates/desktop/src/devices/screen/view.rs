@@ -12,8 +12,8 @@ use agenthub_core::{InputEvent, MouseButton, Platform, ScreenSize};
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Context, Corners, Entity, FocusHandle, Focusable, InputPreference, InteractiveElement,
     IntoElement, KeyDownEvent, KeyUpEvent, KeystrokeEvent, ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, ScrollWheelEvent, SharedString, Styled, Subscription, Window, canvas, div,
-    prelude::FluentBuilder, px,
+    ParentElement, Pixels, Point, Render, ScrollEvent, SharedString, Styled, Subscription, Window, canvas, div,
+    px,
 };
 
 use super::fit::{Placement, Scale, place};
@@ -236,7 +236,7 @@ impl RemoteScreenView {
         }
     }
 
-    fn wheel(&mut self, event: &ScrollWheelEvent) {
+    fn wheel(&mut self, event: &ScrollEvent) {
         let (Some((x, y)), Some(placement)) = (self.remote_point(event.position), self.paint.borrow().placement) else { return };
         let (dx, dy) = pointer::wheel(event.delta, placement.zoom);
         if dx != 0. || dy != 0. {
@@ -426,11 +426,10 @@ impl RemoteScreenView {
             .flex_1()
             .overflow_hidden()
             .bg(gpui::black())
-            .when(self.keyboard_captured, |d| d.cursor_none())
             .on_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, window, cx| this.mouse_down(e, window, cx)))
             .capture_any_mouse_up(cx.listener(|this, e: &MouseUpEvent, _, _| this.mouse_up(e)))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| this.mouse_move(e, cx)))
-            .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, _| this.wheel(e)))
+            .on_scroll(cx.listener(|this, e: &ScrollEvent, _, _| this.wheel(e)))
             .child(screen_canvas)
             .children(self.message(cx))
     }

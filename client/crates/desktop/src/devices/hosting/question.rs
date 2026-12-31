@@ -62,12 +62,12 @@ impl QuestionText {
 }
 
 /// Where the person's answer goes.
-pub trait Answer {
-    fn give(self, allowed: bool);
+pub trait Answer: Send {
+    fn give(self: Box<Self>, allowed: bool);
 }
 
 impl Answer for ConfirmReply {
-    fn give(self, allowed: bool) {
+    fn give(self: Box<Self>, allowed: bool) {
         if allowed { self.allow() } else { self.refuse() }
     }
 }
@@ -86,26 +86,21 @@ pub enum AnswerError {
     TooSoon(Duration),
 }
 
-struct Open<A> {
+struct Open {
     text: QuestionText,
-    reply: A,
+    reply: Box<dyn Answer>,
     shown_at: Instant,
 }
 
 /// At most one open question.
-pub struct Questions<A: Answer> {
-    open: Option<Open<A>>,
+#[derive(Default)]
+pub struct Questions {
+    open: Option<Open>,
 }
 
-impl<A: Answer> Default for Questions<A> {
-    fn default() -> Self {
-        Self { open: None }
-    }
-}
-
-impl<A: Answer> Questions<A> {
+impl Questions {
     /// Opens `question`; one still open is refused (the device asks one at a time, so that one was withdrawn).
-    pub fn ask(&mut self, question: &Question, reply: A, now: Instant) {
+    pub fn ask(&mut self, question: &Question, reply: Box<dyn Answer>, now: Instant) {
         self.refuse_open();
         self.open = Some(Open { text: QuestionText::of(question), reply, shown_at: now });
     }
@@ -138,7 +133,7 @@ impl<A: Answer> Questions<A> {
     }
 }
 
-impl<A: Answer> Drop for Questions<A> {
+impl Drop for Questions {
     fn drop(&mut self) {
         self.refuse_open();
     }
@@ -146,19 +141,8 @@ impl<A: Answer> Drop for Questions<A> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
     use super::*;
-
-    #[derive(Clone, Default)]
-    struct Recorded(Rc<RefCell<Vec<bool>>>);
-
-    impl Answer for Recorded {
-        fn give(self, allowed: bool) {
-            self.0.borrow_mut().push(allowed);
-        }
-    }
+    use crate::devices::e2e::Recorded;
 
     fn act() -> Question {
         Question::Act { device_sees: vec!["Press \u{201c}Send\u{201d} in Mail".into()], agent_says: Some("Sends the report".into()) }
@@ -188,12 +172,12 @@ mod tests {
         let answers = Recorded::default();
         let mut questions = Questions::default();
         let shown = Instant::now();
-        questions.ask(&act(), answers.clone(), shown);
+        questions.ask(&act(), Box::new(answers.clone()), shown);
         assert!(matches!(questions.answer(Choice::Allow, shown + Duration::from_millis(100)), Err(AnswerError::TooSoon(_))));
         assert!(questions.current().is_some());
-        assert!(answers.0.borrow().is_empty());
+        assert!(answers.given().is_empty());
         questions.answer(Choice::Allow, shown + ARM_DELAY).unwrap();
-        assert_eq!(*answers.0.borrow(), [true]);
+        assert_eq!(answers.given(), [true]);
         assert_eq!(questions.answer(Choice::Allow, shown + ARM_DELAY), Err(AnswerError::NoQuestion));
     }
 
@@ -202,11 +186,11 @@ mod tests {
         let answers = Recorded::default();
         let mut questions = Questions::default();
         let now = Instant::now();
-        questions.ask(&act(), answers.clone(), now);
+        questions.ask(&act(), Box::new(answers.clone()), now);
         questions.refuse_open();
-        questions.ask(&act(), answers.clone(), now);
-        questions.ask(&act(), answers.clone(), now);
+        questions.ask(&act(), Box::new(answers.clone()), now);
+        questions.ask(&act(), Box::new(answers.clone()), now);
         drop(questions);
-        assert_eq!(*answers.0.borrow(), [false, false, false]);
+        assert_eq!(answers.given(), [false, false, false]);
     }
 }

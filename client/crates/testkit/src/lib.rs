@@ -83,6 +83,7 @@ impl Server {
             .env("DEEPINFRA_ACCOUNTS", "")
             .env("GEMINI_ACCOUNTS", "")
             .env("AUTO_ROUTING", "off")
+            .env("DEVICE_CONTROL", "on")
             .env("ADMIN_USERNAME", ADMIN)
             .env("ADMIN_PASSWORD", TEMP_PASSWORD)
             .env_remove("ANTHROPIC_API_KEY")

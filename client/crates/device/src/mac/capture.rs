@@ -32,11 +32,18 @@ use crate::error::{DeviceError, Result};
 use crate::geometry::Display;
 use crate::platform::{CaptureMethod, CaptureStream, CapturedFrame, FrameReceiver};
 
-/// The fastest rate frames are delivered at with [`Pacing::Limited`].
-const MAX_FRAMES_PER_SECOND: i32 = 60;
 /// Frames ScreenCaptureKit may have out at once: the newest one kept by the shared part, one with core's encoder,
 /// and room to keep capturing meanwhile.
 const QUEUE_DEPTH: isize = 5;
+/// No minimum interval: a frame comes with every display refresh that changed something. A limit of 1/60 s made a
+/// change also wait for ScreenCaptureKit's own timer: 21.5 instead of 12.3 ms from change to frame (medians on a 60 Hz
+/// CI Mac).
+const NO_MINIMUM_INTERVAL: CMTime = CMTime {
+    value: 0,
+    timescale: 1,
+    flags: CMTimeFlags::Valid,
+    epoch: 0,
+};
 /// How long starting or stopping may take before it counts as failed.
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -55,16 +62,6 @@ impl CaptureStream for MacCapture {
     }
 }
 
-/// How often ScreenCaptureKit may deliver a frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Pacing {
-    /// At most [`MAX_FRAMES_PER_SECOND`].
-    Limited,
-    /// As often as the display refreshes; the live tests compare it with `Limited`.
-    #[cfg(test)]
-    DisplayRate,
-}
-
 impl MacCapture {
     /// Captures the main display without the windows `excluded` (CGWindowIDs, such as the overlay's: ScreenCaptureKit
     /// ignores a window's sharing type since macOS 15).
@@ -73,14 +70,31 @@ impl MacCapture {
         excluded: &[u32],
         frames: Arc<dyn FrameReceiver>,
     ) -> Result<Self> {
-        Self::start_paced(display, excluded, frames, Pacing::Limited)
+        Self::start_with_interval(display, excluded, frames, NO_MINIMUM_INTERVAL)
     }
 
-    pub fn start_paced(
+    /// As [`MacCapture::start`], but at most `per_second` frames: for the live tests' comparison.
+    #[cfg(test)]
+    pub fn start_limited(
         display: &Display,
         excluded: &[u32],
         frames: Arc<dyn FrameReceiver>,
-        pacing: Pacing,
+        per_second: i32,
+    ) -> Result<Self> {
+        let interval = CMTime {
+            value: 1,
+            timescale: per_second,
+            flags: CMTimeFlags::Valid,
+            epoch: 0,
+        };
+        Self::start_with_interval(display, excluded, frames, interval)
+    }
+
+    fn start_with_interval(
+        display: &Display,
+        excluded: &[u32],
+        frames: Arc<dyn FrameReceiver>,
+        minimum_interval: CMTime,
     ) -> Result<Self> {
         let Handed(content) = shareable_content(excluded)?;
         // SAFETY: plain ScreenCaptureKit object construction with valid arguments.
@@ -90,7 +104,7 @@ impl MacCapture {
                 &content.display,
                 &content.excluded,
             );
-            let config = configuration(display, pacing);
+            let config = configuration(display, minimum_interval);
             let stream = SCStream::initWithFilter_configuration_delegate(
                 SCStream::alloc(),
                 &filter,
@@ -121,6 +135,13 @@ impl MacCapture {
     }
 }
 
+#[cfg(test)]
+impl MacCapture {
+    pub fn counts(&self) -> &FrameCounts {
+        &self._output.ivars().counts
+    }
+}
+
 impl Drop for MacCapture {
     fn drop(&mut self) {
         // A stream that fails to stop has already stopped delivering; there is nothing more to undo.
@@ -132,24 +153,17 @@ impl Drop for MacCapture {
 }
 
 /// Frames in the display's own pixels, BGRA, with the cursor.
-unsafe fn configuration(display: &Display, pacing: Pacing) -> Retained<SCStreamConfiguration> {
+unsafe fn configuration(
+    display: &Display,
+    minimum_interval: CMTime,
+) -> Retained<SCStreamConfiguration> {
     // SAFETY: setters of a fresh configuration object.
     unsafe {
         let config = SCStreamConfiguration::new();
         config.setWidth(display.size.width as usize);
         config.setHeight(display.size.height as usize);
         config.setPixelFormat(kCVPixelFormatType_32BGRA);
-        let (value, timescale) = match pacing {
-            Pacing::Limited => (1, MAX_FRAMES_PER_SECOND),
-            #[cfg(test)]
-            Pacing::DisplayRate => (0, 1),
-        };
-        config.setMinimumFrameInterval(CMTime {
-            value,
-            timescale,
-            flags: CMTimeFlags::Valid,
-            epoch: 0,
-        });
+        config.setMinimumFrameInterval(minimum_interval);
         config.setShowsCursor(true);
         config.setQueueDepth(QUEUE_DEPTH);
         config
@@ -245,6 +259,19 @@ struct OutputState {
     frames: Arc<dyn FrameReceiver>,
     /// The first frame is the whole screen; only later ones are changes.
     had_first: AtomicBool,
+    /// What ScreenCaptureKit delivered, for the live tests to report.
+    #[cfg(test)]
+    counts: FrameCounts,
+}
+
+/// Sample buffers by SCFrameStatus (0 complete … 5 stopped), complete frames whose pixels could not be read, and
+/// complete frames that came with an empty list of changed rectangles.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(super) struct FrameCounts {
+    pub by_status: [std::sync::atomic::AtomicU32; 6],
+    pub unreadable: std::sync::atomic::AtomicU32,
+    pub no_rectangles: std::sync::atomic::AtomicU32,
 }
 
 define_class!(
@@ -276,6 +303,8 @@ impl FrameOutput {
         let this = Self::alloc().set_ivars(OutputState {
             frames,
             had_first: AtomicBool::new(false),
+            #[cfg(test)]
+            counts: FrameCounts::default(),
         });
         // SAFETY: NSObject's init on a freshly allocated object.
         unsafe { msg_send![super(this), init] }
@@ -286,6 +315,8 @@ impl FrameOutput {
         let Some(info) = (unsafe { frame_info(sample) }) else {
             return;
         };
+        #[cfg(test)]
+        self.count(&info);
         if info.status != SCFrameStatus::Complete.0 as i64 {
             return;
         }
@@ -299,8 +330,30 @@ impl FrameOutput {
             None
         };
         let displayed_at = info.display_time.map(super::instant_at_host_time);
-        if let Some(frame) = MacFrame::lock(buffer, dirty, displayed_at) {
-            state.frames.receive(Arc::new(frame));
+        match MacFrame::lock(buffer, dirty, displayed_at) {
+            Some(frame) => state.frames.receive(Arc::new(frame)),
+            #[cfg(test)]
+            None => {
+                state.counts.unreadable.fetch_add(1, Ordering::Relaxed);
+            }
+            #[cfg(not(test))]
+            None => {}
+        }
+    }
+
+    #[cfg(test)]
+    fn count(&self, info: &FrameInfo) {
+        let counts = &self.ivars().counts;
+        if let Some(slot) = usize::try_from(info.status)
+            .ok()
+            .and_then(|s| counts.by_status.get(s))
+        {
+            slot.fetch_add(1, Ordering::Relaxed);
+        }
+        if info.status == SCFrameStatus::Complete.0 as i64
+            && info.dirty.as_ref().is_some_and(Vec::is_empty)
+        {
+            counts.no_rectangles.fetch_add(1, Ordering::Relaxed);
         }
     }
 }

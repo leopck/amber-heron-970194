@@ -9,7 +9,9 @@ use gpui::{
 };
 
 use super::{
-    row::{Nesting, RichText, Row, RowBody, TextKind, ToolStep, TurnState},
+    links::{LinkBase, image_source},
+    prepare::{FEW_FILES, part_key},
+    row::{AttachedFile, GeneratedFile, Nesting, OutputLength, RichText, Row, RowBody, TextKind, ToolStep, TurnState},
     style::text_runs,
     selection::{HitMap, SelectableText},
     view::{ChatEvent, ChatView},
@@ -26,7 +28,8 @@ const SIDE_PADDING: f32 = 28.0;
 pub const IMAGE_HEIGHT: f32 = 270.0;
 pub const IMAGE_WIDTH: f32 = 480.0;
 const LIST_INDENT: f32 = 22.0;
-const TOOL_OUTPUT_LINES: usize = 3;
+/// Folders shown in the summary of a folded file list, as the website.
+const FOLDED_FILE_GROUPS: usize = 4;
 
 pub struct RowContext<'a> {
     pub ix: usize,
@@ -34,6 +37,12 @@ pub struct RowContext<'a> {
     pub continues_code: bool,
     pub selected: Option<Range<usize>>,
     pub whole_selected: bool,
+    /// This row is a question the person can answer now: it is in the last turn and nothing runs.
+    pub answerable: bool,
+    /// Where an answerable question's typed answer goes.
+    pub reply: Option<&'a gpui::Entity<gpui_component::input::InputState>>,
+    /// What picture addresses resolve against; `None` takes them as they are (the generated bench conversation).
+    pub links: Option<LinkBase<'a>>,
     pub hits: &'a HitMap,
     pub images: &'a gpui::Entity<crate::images::ImageStore>,
 }
@@ -46,18 +55,20 @@ pub fn continues_code(row: &Row, next: &Row) -> bool {
 pub fn row(rc: RowContext, window: &mut Window, cx: &mut Context<ChatView>) -> AnyElement {
     let t = theme(cx).clone();
     let body = match &rc.row.body {
-        RowBody::Prompt { text, attachments, state } => prompt(&rc, text, attachments, *state, &t),
+        RowBody::Prompt { text, attachments, state } => prompt(&rc, text, attachments, *state, &t, cx),
         RowBody::ResponseHead { label, model, provider, state } => response_head(label, model, t.provider(provider), *state, &t),
         RowBody::Text { text, kind, nesting } => text_block(&rc, text, *kind, nesting, &t),
         RowBody::Code { lang, text, first, nesting } => code(&rc, lang, text, *first, nesting, &t, cx),
         RowBody::Table { header, rows, .. } => table(header.as_deref(), rows, rc.whole_selected, &t),
-        RowBody::Image { url, alt } => image(rc.images, url, alt, &t, window, cx),
+        RowBody::Image { url, alt } => image(&rc, url, alt, &t, window, cx),
         RowBody::Rule => div().my(px(6.)).h(px(1.)).bg(t.border).into_any_element(),
-        RowBody::Tools { group, steps, open } => tools(&rc, group, steps, *open, &t, cx),
+        RowBody::ToolGroup { group, count, failed, open } => tool_group(&rc, group, *count, *failed, *open, &t, cx),
+        RowBody::ToolStep { step, open } => tool_step(&rc, step, *open, &t, cx),
+        RowBody::ToolOutput { label, text, last } => tool_output(&rc, label.as_ref(), text, *last, &t),
+        RowBody::ShowAll { part_id, length } => show_all(&rc, part_id, *length, &t, cx),
         RowBody::Thinking { part_id, text, open } => thinking(&rc, part_id, text, *open, &t, cx),
-        RowBody::Question { response_id, question, options, live } => {
-            question_card(&rc, response_id, question, options, *live, &t, cx)
-        }
+        RowBody::Question { question, options } => question_card(&rc, question, options, &t, cx),
+        RowBody::Files { group, files, open } => generated_files(&rc, group, files, *open, &t, cx),
         RowBody::Error(text) => div()
             .rounded(px(8.))
             .bg(t.err_soft)
@@ -128,7 +139,7 @@ fn state_label(state: TurnState) -> Option<&'static str> {
     }
 }
 
-fn prompt(rc: &RowContext, text: &RichText, attachments: &[SharedString], state: TurnState, t: &Theme) -> AnyElement {
+fn prompt(rc: &RowContext, text: &RichText, attachments: &[AttachedFile], state: TurnState, t: &Theme, cx: &mut Context<ChatView>) -> AnyElement {
     let bubble = div()
         .max_w(relative(0.85))
         .bg(t.panel_3)
@@ -152,18 +163,43 @@ fn prompt(rc: &RowContext, text: &RichText, attachments: &[SharedString], state:
         .gap(px(6.))
         .child(bubble)
         .when(!attachments.is_empty(), |d| {
+            d.child(div().flex().flex_wrap().gap(px(6.)).children(attachments.iter().enumerate().map(|(i, a)| {
+                let event = ChatEvent::Download { path: a.url.clone(), name: a.name.clone() };
+                chip(a.name.clone(), t)
+                    .id(("attachment", rc.ix * 64 + i))
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(t.border_2))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| this.emit_event(event.clone(), cx)))
+            })))
+        })
+        .when_some(prompt_action(state), |d, label| {
+            let event = ChatEvent::Cancel { turn: rc.row.turn_id.clone() };
             d.child(
                 div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(6.))
-                    .children(attachments.iter().map(|a| chip(a.clone(), t))),
+                    .id(("turn-action", rc.ix))
+                    .text_size(px(size::META))
+                    .text_color(t.muted)
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(t.text))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| this.emit_event(event.clone(), cx)))
+                    .child(label),
             )
         })
         .into_any_element()
 }
 
-fn chip(label: SharedString, t: &Theme) -> impl IntoElement {
+/// What the line under a person's message offers: stopping a running turn, removing a queued one.
+fn prompt_action(state: TurnState) -> Option<&'static str> {
+    match state {
+        TurnState::Running => Some("■ Stop"),
+        TurnState::Queued => Some("Queued — starts when the current turn finishes · ✕ Remove"),
+        _ => None,
+    }
+}
+
+fn chip(label: SharedString, t: &Theme) -> gpui::Div {
     div()
         .px(px(8.))
         .py(px(3.))
@@ -316,9 +352,16 @@ fn table(header: Option<&[RichText]>, rows: &[Vec<RichText>], selected: bool, t:
         .into_any_element()
 }
 
-fn image(images: &gpui::Entity<crate::images::ImageStore>, url: &SharedString, alt: &SharedString, t: &Theme, window: &mut Window, cx: &mut Context<ChatView>) -> AnyElement {
+fn image(rc: &RowContext, url: &SharedString, alt: &SharedString, t: &Theme, window: &mut Window, cx: &mut Context<ChatView>) -> AnyElement {
     let max_px = (IMAGE_WIDTH * window.scale_factor()).round() as u32;
-    let state = images.update(cx, |store, cx| store.fetch(url, max_px, cx));
+    let source = match rc.links {
+        Some(base) => image_source(url, base).map(SharedString::from),
+        None => Some(url.clone()),
+    };
+    let state = match source {
+        Some(source) => rc.images.update(cx, |store, cx| store.fetch(&source, max_px, cx)),
+        None => ImageState::Failed("not loaded from this address".into()),
+    };
     let frame = div()
         .w(px(IMAGE_WIDTH))
         .h(px(IMAGE_HEIGHT))
@@ -339,85 +382,117 @@ fn image(images: &gpui::Entity<crate::images::ImageStore>, url: &SharedString, a
     }
 }
 
+fn on_click_emit(event: ChatEvent, cx: &mut Context<ChatView>) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static {
+    cx.listener(move |this, _, _, cx| this.emit_event(event.clone(), cx))
+}
+
 fn toggle_fold(rc: &RowContext, group: &SharedString, cx: &mut Context<ChatView>) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static {
-    let turn = rc.row.turn_id.clone();
-    let group = group.clone();
-    cx.listener(move |this, _, _, cx| this.emit_event(ChatEvent::ToggleFold { turn: turn.clone(), group: group.clone() }, cx))
+    on_click_emit(ChatEvent::ToggleFold { turn: rc.row.turn_id.clone(), group: group.clone() }, cx)
 }
 
-fn tools(rc: &RowContext, group: &SharedString, steps: &[ToolStep], open: bool, t: &Theme, cx: &mut Context<ChatView>) -> AnyElement {
-    let failed = steps.iter().filter(|s| s.state == TurnState::Failed).count();
-    let summary = match failed {
-        0 => format!("{} Used {} tools", if open { "▾" } else { "▸" }, steps.len()),
-        n => format!("{} Used {} tools · {n} failed", if open { "▾" } else { "▸" }, steps.len()),
-    };
+/// A small clickable line of muted text.
+fn link_line(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, t: &Theme) -> gpui::Stateful<gpui::Div> {
     div()
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .child(
-            div()
-                .id(("tools", rc.ix))
-                .text_size(px(size::SMALL))
-                .text_color(t.muted)
-                .cursor_pointer()
-                .hover(|s| s.text_color(t.text))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(toggle_fold(rc, group, cx))
-                .child(summary),
-        )
-        .when(open, |d| d.children(steps.iter().map(|s| tool_step(s, t))))
-        .into_any_element()
+        .id(id)
+        .text_size(px(size::SMALL))
+        .text_color(t.muted)
+        .cursor_pointer()
+        .hover(|s| s.text_color(t.text))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(label.into())
 }
 
-fn tool_step(step: &ToolStep, t: &Theme) -> impl IntoElement {
+fn tool_group(rc: &RowContext, group: &SharedString, count: usize, failed: usize, open: bool, t: &Theme, cx: &mut Context<ChatView>) -> AnyElement {
+    let arrow = if open { "▾" } else { "▸" };
+    let summary = match failed {
+        0 => format!("{arrow} Used {count} tools"),
+        n => format!("{arrow} Used {count} tools · {n} failed"),
+    };
+    link_line(("tools", rc.ix), summary, t).on_click(toggle_fold(rc, group, cx)).into_any_element()
+}
+
+fn tool_step(rc: &RowContext, step: &ToolStep, open: bool, t: &Theme, cx: &mut Context<ChatView>) -> AnyElement {
     let (mark, color) = match step.state {
         TurnState::Running | TurnState::Queued => ("…", t.accent),
         TurnState::Failed => ("✕", t.err),
         _ => ("✓", t.ok),
     };
-    let preview: String = step.output.lines().take(TOOL_OUTPUT_LINES).collect::<Vec<_>>().join("\n");
+    let event = ChatEvent::ToggleStep { turn: rc.row.turn_id.clone(), part: step.part_id.clone() };
     div()
+        .id(("tool-step", rc.ix))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .px(px(10.))
+        .py(px(6.))
         .border_1()
         .border_color(t.border)
         .bg(t.panel_2)
         .rounded(px(8.))
-        .overflow_hidden()
         .text_size(px(12.5))
+        .cursor_pointer()
+        .hover(|s| s.border_color(t.border_2))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(on_click_emit(event, cx))
+        .child(div().text_color(color).child(mark))
+        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(step.name.clone()))
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .px(px(10.))
-                .py(px(6.))
-                .child(div().text_color(color).child(mark))
-                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(step.name.clone()))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(t.mono.clone())
-                        .text_size(px(size::META))
-                        .text_color(t.muted)
-                        .child(step.input.clone()),
-                ),
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_family(t.mono.clone())
+                .text_size(px(size::META))
+                .text_color(t.muted)
+                .child(step.input.clone()),
         )
-        .when(!preview.is_empty(), |d| {
-            d.child(
-                div()
-                    .border_t_1()
-                    .border_color(t.border)
-                    .bg(t.bg_2)
-                    .px(px(10.))
-                    .py(px(6.))
-                    .font_family(t.mono.clone())
-                    .text_size(px(size::META))
-                    .text_color(t.text_2)
-                    .child(preview),
-            )
-        })
+        .child(div().text_color(t.muted).child(if open { "▾" } else { "▸" }))
+        .into_any_element()
+}
+
+/// A piece of an opened tool call's input or output, set like the website's `.tool-body`.
+fn tool_output(rc: &RowContext, label: Option<&SharedString>, text: &RichText, last: bool, t: &Theme) -> AnyElement {
+    div()
+        .ml(px(12.))
+        .px(px(10.))
+        .when(label.is_some(), |d| d.pt(px(6.)))
+        .when(last, |d| d.pb(px(8.)))
+        .border_l(px(2.))
+        .border_color(t.border)
+        .font_family(t.mono.clone())
+        .text_size(px(size::META))
+        .line_height(relative(1.5))
+        .when_some(label, |d, label| d.child(div().text_color(t.muted).text_size(px(11.)).child(label.clone())))
+        .child(div().cursor_text().child(selectable(rc, text, t)))
+        .into_any_element()
+}
+
+fn show_all(rc: &RowContext, part_id: &SharedString, length: OutputLength, t: &Theme, cx: &mut Context<ChatView>) -> AnyElement {
+    let label = match length {
+        OutputLength::Shortened { total } => format!("Show all ({} chars)", group_thousands(total)),
+        OutputLength::Fetching => "Loading…".to_owned(),
+        OutputLength::Whole => "Show less".to_owned(),
+    };
+    let line = link_line(("show-all", rc.ix), label, t).ml(px(24.)).text_color(t.accent);
+    match length {
+        OutputLength::Fetching => line.into_any_element(),
+        _ => line
+            .on_click(on_click_emit(ChatEvent::ShowAll { turn: rc.row.turn_id.clone(), part: part_id.clone() }, cx))
+            .into_any_element(),
+    }
+}
+
+/// 12345 as "12,345", as the website's `toLocaleString()` shows it.
+fn group_thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn thinking(rc: &RowContext, part_id: &SharedString, text: &RichText, open: bool, t: &Theme, cx: &mut Context<ChatView>) -> AnyElement {
@@ -432,7 +507,7 @@ fn thinking(rc: &RowContext, part_id: &SharedString, text: &RichText, open: bool
                 .text_color(t.muted)
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(toggle_fold(rc, part_id, cx))
+                .on_click(toggle_fold(rc, &part_key(&rc.row.turn_id, part_id), cx))
                 .child(if open { "▾ Thinking" } else { "▸ Thinking" }),
         )
         .when(open, |d| {
@@ -449,17 +524,10 @@ fn thinking(rc: &RowContext, part_id: &SharedString, text: &RichText, open: bool
         .into_any_element()
 }
 
-fn question_card(
-    rc: &RowContext,
-    response: &SharedString,
-    question: &SharedString,
-    options: &[SharedString],
-    live: bool,
-    t: &Theme,
-    cx: &mut Context<ChatView>,
-) -> AnyElement {
+fn question_card(rc: &RowContext, question: &SharedString, options: &[SharedString], t: &Theme, cx: &mut Context<ChatView>) -> AnyElement {
+    let live = rc.answerable;
     let buttons = options.iter().enumerate().map(|(i, option)| {
-        let event = ChatEvent::Answer { turn: rc.row.turn_id.clone(), response: response.clone(), text: option.clone() };
+        let event = ChatEvent::Answer { text: option.clone() };
         div()
             .id(("question-option", rc.ix * 64 + i))
             .px(px(12.))
@@ -486,8 +554,113 @@ fn question_card(
         .flex()
         .flex_col()
         .gap(px(10.))
-        .child(div().text_size(px(11.)).text_color(t.accent).child(if live { "QUESTION" } else { "QUESTION (ANSWERED)" }))
+        .child(div().text_size(px(11.)).text_color(t.accent).child(if live { "THE AGENT IS ASKING YOU" } else { "QUESTION" }))
         .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(size::BODY)).child(question.clone()))
         .child(div().flex().flex_wrap().gap(px(8.)).children(buttons))
+        .when_some(rc.reply.filter(|_| live), |d, reply| {
+            d.child(
+                div()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(gpui_component::input::Input::new(reply)),
+            )
+        })
         .into_any_element()
+}
+
+/// "Files created or updated", after `GeneratedFiles` on the website: a few as chips, many folded into a summary
+/// of their folders until opened.
+fn generated_files(rc: &RowContext, group: &SharedString, files: &[GeneratedFile], open: bool, t: &Theme, cx: &mut Context<ChatView>) -> AnyElement {
+    let turn = rc.row.turn_id.clone();
+    let zip = ChatEvent::Download { path: format!("/api/turns/{turn}/files.zip").into(), name: "files.zip".into() };
+    let foldable = files.len() > FEW_FILES;
+    let head = div()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .child(
+            div()
+                .id(("files-toggle", rc.ix))
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .when(foldable, |d| d.cursor_pointer().on_click(toggle_fold(rc, group, cx)))
+                .child(match (foldable, open) {
+                    (false, _) => "Files created or updated".to_owned(),
+                    (true, true) => format!("▾ Files created or updated · {}", files.len()),
+                    (true, false) => format!("▸ Files created or updated · {}", files.len()),
+                }),
+        )
+        .child(link_line(("files-zip", rc.ix), "Download ZIP", t).on_click(on_click_emit(zip, cx)));
+    let body = if open {
+        div().flex().flex_wrap().gap(px(6.)).children(files.iter().enumerate().map(|(i, f)| {
+            let name: SharedString = f.path.clone();
+            let event = ChatEvent::DownloadProjectFile { path: f.path.clone() };
+            let label: SharedString = match f.size {
+                Some(size) => format!("{name} · {}", human_size(size)).into(),
+                None => name,
+            };
+            chip(label, t)
+                .id(("generated-file", rc.ix * 4096 + i))
+                .cursor_pointer()
+                .hover(|s| s.border_color(t.border_2))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(on_click_emit(event, cx))
+        }))
+    } else {
+        div().flex().flex_wrap().gap(px(6.)).children(folder_summary(files).into_iter().map(|label| chip(label, t)))
+    };
+    div()
+        .p(px(12.))
+        .rounded(px(10.))
+        .border_1()
+        .border_color(t.border)
+        .bg(t.bg_2)
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(head)
+        .child(body)
+        .into_any_element()
+}
+
+/// Folders of a folded file list with their file counts, smallest first, as the website groups them.
+fn folder_summary(files: &[GeneratedFile]) -> Vec<SharedString> {
+    let mut groups: Vec<(String, usize)> = Vec::new();
+    for file in files {
+        let parts: Vec<&str> = file.path.split('/').collect();
+        let dir = match parts.len() {
+            n if n >= 3 => parts[..2].join("/"),
+            2 => parts[0].to_owned(),
+            _ => String::new(),
+        };
+        match groups.iter_mut().find(|(d, _)| *d == dir) {
+            Some((_, n)) => *n += 1,
+            None => groups.push((dir, 1)),
+        }
+    }
+    groups.sort_by(|a, b| b.0.is_empty().cmp(&a.0.is_empty()).then(a.1.cmp(&b.1)).then(a.0.cmp(&b.0)));
+    let more = groups.len().saturating_sub(FOLDED_FILE_GROUPS);
+    let mut labels: Vec<SharedString> = groups
+        .into_iter()
+        .take(FOLDED_FILE_GROUPS)
+        .map(|(dir, n)| format!("{} {n}", if dir.is_empty() { "project folder" } else { &dir }).into())
+        .collect();
+    if more > 0 {
+        labels.push(format!("+{more} more folders").into());
+    }
+    labels
+}
+
+/// Bytes as the website's `fmtSize` shows them.
+pub fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if value < 10.0 { format!("{value:.1} {}", UNITS[unit]) } else { format!("{value:.0} {}", UNITS[unit]) }
 }

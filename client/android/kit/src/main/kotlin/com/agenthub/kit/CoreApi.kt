@@ -92,6 +92,8 @@ interface CoreApi {
      */
     fun stopAgents()
     fun hostedSessions(): List<SessionInfo>
+    /** The server allows viewing, agents' calls and the assistant (DEVICE_CONTROL); false until it said so. */
+    fun serverAllowsDeviceControl(): Boolean
     suspend fun openDevice(deviceId: String, control: Boolean): RemoteScreen
     suspend fun assistStart(deviceId: String, text: String): String
     fun assistSay(assistId: String, text: String)

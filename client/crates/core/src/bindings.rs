@@ -1552,6 +1552,11 @@ impl HubClient {
         Ok(self.client.devices().await?.into_iter().map(Into::into).collect())
     }
 
+    /// Whether the server allows sessions and agent calls at all (`DEVICE_CONTROL`); known once online.
+    pub fn server_allows_device_control(&self) -> bool {
+        self.client.server_allows_device_control()
+    }
+
     pub fn known_devices(&self) -> Vec<HubDevice> {
         self.client.known_devices().into_iter().map(Into::into).collect()
     }

@@ -61,6 +61,12 @@ impl Session {
         }
     }
 
+    /// Tells the signed-in client apart from earlier ones; `None` unless signed in.
+    pub fn client_id(cx: &App) -> Option<ClientId> {
+        let session = cx.try_global::<Session>()?;
+        matches!(session.phase, Phase::SignedIn { .. }).then_some(session.client_id)
+    }
+
     pub fn user(cx: &App) -> Option<User> {
         match &cx.try_global::<Session>()?.phase {
             Phase::SignedIn { user, .. } => user.clone(),

@@ -1,6 +1,6 @@
 //! Buttons, switches and labels shared by the device windows, in the website's colours.
 use gpui::{
-    App, ClickEvent, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString, Stateful,
+    App, ClickEvent, Div, ElementId, FontWeight, Hsla, InteractiveElement, ParentElement, SharedString, Stateful,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 

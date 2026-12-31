@@ -5,11 +5,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use agenthub_core::host::FrameSink;
 use agenthub_core::host::{
     Action, Call, CallAnswer, CancelToken, DeviceHost, Mark, MouseButton, ScreenAnswer,
     SessionInfo, SessionKind, Target,
 };
-use agenthub_core::screen::Frame;
+use agenthub_core::screen::{Frame, Rect};
 
 use crate::calls::Timing;
 use crate::clock::{Clock, SystemClock};
@@ -118,9 +119,14 @@ impl FakePlatform {
 
     /// A changed screen, as the OS would deliver it.
     fn change_screen(&self) {
+        self.change_screen_at(None);
+    }
+
+    /// A changed screen with the rectangles the OS says changed.
+    fn change_screen_at(&self, dirty: Option<Vec<Rect>>) {
         let receiver = self.lock().receiver.clone();
         if let Some(receiver) = receiver {
-            receiver.receive(Arc::new(FakeFrame::new()));
+            receiver.receive(Arc::new(FakeFrame::changed_at(dirty)));
         }
     }
 
@@ -267,12 +273,18 @@ impl Platform for Shared {
 
 struct FakeFrame {
     bgra: Vec<u8>,
+    dirty: Option<Vec<Rect>>,
 }
 
 impl FakeFrame {
     fn new() -> Self {
+        Self::changed_at(None)
+    }
+
+    fn changed_at(dirty: Option<Vec<Rect>>) -> Self {
         Self {
             bgra: vec![200; (DISPLAY.size.width * DISPLAY.size.height * 4) as usize],
+            dirty,
         }
     }
 }
@@ -285,7 +297,7 @@ impl CapturedFrame for FakeFrame {
             height,
             stride: width as usize * 4,
             bgra: &self.bgra,
-            dirty: None,
+            dirty: self.dirty.as_deref(),
         }
     }
 }
@@ -1121,6 +1133,60 @@ fn show_frames_elements_and_rectangles_in_os_units() {
             ]
         )]
     );
+}
+
+/// The changed rectangles of every frame a viewer got, in order.
+type SeenRectangles = Arc<Mutex<Vec<Option<Vec<Rect>>>>>;
+
+/// A viewer's sink that records the changed rectangles of every frame it gets.
+fn recording_sink() -> (FrameSink, SeenRectangles) {
+    let seen: SeenRectangles = Arc::default();
+    let record = Arc::clone(&seen);
+    let sink = FrameSink::from_fn(move |frame| {
+        record
+            .lock()
+            .unwrap()
+            .push(frame.dirty.map(<[Rect]>::to_vec))
+    });
+    (sink, seen)
+}
+
+#[test]
+fn every_frame_reaches_the_viewer_with_its_own_changed_rectangles() {
+    let setup = setup(Answer::Allow);
+    let (sink, seen) = recording_sink();
+    setup.host.start_capture(sink).unwrap();
+    let changes = [
+        vec![Rect::new(0, 0, 8, 8)],
+        vec![Rect::new(16, 8, 4, 4), Rect::new(40, 30, 2, 2)],
+        vec![],
+    ];
+    for dirty in &changes {
+        setup.platform.change_screen_at(Some(dirty.clone()));
+    }
+    let seen = seen.lock().unwrap().clone();
+    let last: Vec<Option<Vec<Rect>>> = seen[seen.len() - changes.len()..].to_vec();
+    assert_eq!(last, changes.iter().cloned().map(Some).collect::<Vec<_>>());
+    assert_eq!(
+        seen.first(),
+        Some(&None),
+        "the viewer starts with the whole screen"
+    );
+}
+
+#[test]
+fn a_viewer_joining_a_running_capture_gets_the_whole_screen_at_once() {
+    let setup = setup(Answer::Allow);
+    let (first, _) = recording_sink();
+    setup.host.start_capture(first).unwrap();
+    setup
+        .platform
+        .change_screen_at(Some(vec![Rect::new(0, 0, 8, 8)]));
+    setup.host.stop_capture();
+    let (second, seen) = recording_sink();
+    let _call = setup.look();
+    setup.host.start_capture(second).unwrap();
+    assert_eq!(seen.lock().unwrap().clone(), vec![None]);
 }
 
 #[test]

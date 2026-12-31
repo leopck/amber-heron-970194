@@ -25,7 +25,7 @@ mod imp {
     const SHARING_NONE: usize = 0;
 
     fn ns_window(window: &Window) -> Option<*mut AnyObject> {
-        let handle = window.window_handle().ok()?;
+        let handle = HasWindowHandle::window_handle(window).ok()?;
         let RawWindowHandle::AppKit(appkit) = handle.as_raw() else { return None };
         let view = appkit.ns_view.as_ptr().cast::<AnyObject>();
         // SAFETY: gpui's window handle holds a live NSView on the main thread, where this runs.
@@ -98,7 +98,7 @@ mod imp {
     }
 
     fn hwnd(window: &Window) -> Option<HWND> {
-        let handle = window.window_handle().ok()?;
+        let handle = HasWindowHandle::window_handle(window).ok()?;
         let RawWindowHandle::Win32(win32) = handle.as_raw() else { return None };
         Some(win32.hwnd.get() as HWND)
     }

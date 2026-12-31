@@ -67,6 +67,35 @@ pub fn resolve(href: &str, base: LinkBase) -> Result<LinkTarget, LinkRefused> {
     }
 }
 
+/// Where a picture in an answer is fetched from: a web address (http or https), or a path on the server (project
+/// files through the file endpoint's preview). `None` for anything else, which is not fetched.
+pub fn image_source(src: &str, base: LinkBase) -> Option<String> {
+    let src = src.trim();
+    match Url::parse(src) {
+        Ok(url) => matches!(url.scheme(), "http" | "https").then(|| url.to_string()),
+        Err(url::ParseError::RelativeUrlWithoutBase) if src.starts_with('/') => {
+            let path = src.split(['?', '#']).next().unwrap_or_default();
+            match workspace_path(path, base.project) {
+                Some(file) => project_preview(&file, base.project?),
+                None => Some(src.to_owned()),
+            }
+        }
+        Err(url::ParseError::RelativeUrlWithoutBase) => {
+            let file = percent_decode(src.split(['?', '#']).next().unwrap_or_default())?;
+            project_preview(file.trim_start_matches("./"), base.project?)
+        }
+        Err(_) => None,
+    }
+}
+
+fn project_preview(file: &str, project: &str) -> Option<String> {
+    if file.is_empty() {
+        return None;
+    }
+    let query: String = url::form_urlencoded::Serializer::new(String::new()).append_pair("preview", "1").append_pair("path", file).finish();
+    Some(format!("/api/projects/{project}/file?{query}"))
+}
+
 fn absolute(url: Url, base: LinkBase) -> Result<LinkTarget, LinkRefused> {
     match url.scheme() {
         "http" | "https" => {}
@@ -189,6 +218,17 @@ mod tests {
         assert_eq!(check("#section"), Err(LinkRefused::Fragment));
         assert_eq!(check("  "), Err(LinkRefused::Invalid));
         assert_eq!(check("bad%zzname"), Err(LinkRefused::Invalid));
+    }
+
+    #[test]
+    fn pictures_come_from_the_web_or_the_project_and_nowhere_else() {
+        let server = server();
+        let base = LinkBase { server: &server, project: Some("p1") };
+        assert_eq!(image_source("https://example.org/a.png", base).as_deref(), Some("https://example.org/a.png"));
+        assert_eq!(image_source("charts/a%20b.png", base).as_deref(), Some("/api/projects/p1/file?preview=1&path=charts%2Fa+b.png"));
+        assert_eq!(image_source("/api/attachments/x/preview", base).as_deref(), Some("/api/attachments/x/preview"));
+        assert_eq!(image_source("file:///etc/passwd", base), None);
+        assert_eq!(image_source("data:image/png;base64,AAAA", base), None);
     }
 
     #[test]

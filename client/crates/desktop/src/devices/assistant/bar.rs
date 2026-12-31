@@ -3,8 +3,8 @@
 //! computer the bar gives the keyboard back to the app being operated, so the agent's typing lands there.
 use agenthub_core::api::Device;
 use gpui::{
-    AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    App, AppContext, Bounds, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, WindowHandle, WindowBackgroundAppearance, WindowBounds, WindowKind,
     WindowOptions, div, point, prelude::FluentBuilder, px, size,
 };
 use gpui_component::Root;
@@ -35,14 +35,19 @@ pub fn toggle(devices: &Entity<DevicesState>, cx: &mut App) {
         return;
     }
     native::note_keyboard_owner();
-    let bar = open(devices.clone(), assistant.clone(), cx);
-    assistant.update(cx, |assistant, cx| {
-        assistant.set_bar(bar);
-        assistant.load_accounts(cx);
-    });
+    let Some(opening) = open(devices.clone(), assistant.clone(), cx) else {
+        log::error!("no display to show the assistant bar on");
+        return;
+    };
+    assistant.update(cx, |assistant, cx| assistant.load_accounts(cx));
+    cx.spawn(async move |cx| match opening.await {
+        Ok(bar) => assistant.update(cx, |assistant, _| assistant.set_bar(Some(bar.into()))),
+        Err(e) => log::error!("the assistant bar could not be opened: {e:#}"),
+    })
+    .detach();
 }
 
-fn open(devices: Entity<DevicesState>, assistant: Entity<AssistantState>, cx: &mut App) -> Option<AnyWindowHandle> {
+fn open(devices: Entity<DevicesState>, assistant: Entity<AssistantState>, cx: &mut App) -> Option<Task<gpui::Result<WindowHandle<Root>>>> {
     let display = cx.primary_display()?;
     let screen = display.bounds();
     let bounds = Bounds {
@@ -59,11 +64,10 @@ fn open(devices: Entity<DevicesState>, assistant: Entity<AssistantState>, cx: &m
         window_background: WindowBackgroundAppearance::Transparent,
         ..Default::default()
     };
-    let opened = cx.open_window(options, move |window, cx| {
+    Some(cx.open_window(options, move |window, cx| {
         let bar = cx.new(|cx| AssistantBar::new(devices, assistant, window, cx));
         cx.new(|cx| Root::new(bar, window, cx))
-    });
-    opened.map(Into::into).map_err(|e| log::error!("the assistant bar could not be opened: {e:#}")).ok()
+    }))
 }
 
 impl AssistantBar {
@@ -88,6 +92,9 @@ impl AssistantBar {
     /// Devices the assistant may work on now: connected, and allowing agents.
     fn usable_devices(&self, cx: &App) -> Vec<Device> {
         let state = self.devices.read(cx);
+        if !state.server_allows_control {
+            return Vec::new();
+        }
         let this_id = &state.settings.id;
         let mut list: Vec<Device> = state.devices.iter().filter(|d| d.online && d.allow_agents).cloned().collect();
         list.sort_by_key(|d| (&d.id != this_id, d.name.to_lowercase()));
@@ -172,7 +179,11 @@ impl AssistantBar {
                 chip(format!("device-{}", d.id).into(), label, chosen, Box::new(move |s| s.device = Some(id.clone())), cx)
             })
             .collect();
-        let no_devices = device_chips.is_empty().then(|| muted("No device allows agents now. Turn on Allow agents under Devices.", &t));
+        let no_devices = match (self.devices.read(cx).server_allows_control, device_chips.is_empty()) {
+            (false, _) => Some(muted("Device control is turned off on this server (DEVICE_CONTROL).", &t)),
+            (true, true) => Some(muted("No device allows agents now. Turn on Allow agents under Devices.", &t)),
+            (true, false) => None,
+        };
         let mut account_chips = vec![chip("account-auto".into(), "Automatic".into(), chosen_account.is_none(), Box::new(|s| s.account = None), cx)];
         for account in accounts {
             let chosen = chosen_account.as_deref() == Some(account.id.as_str());

@@ -1,7 +1,97 @@
-//! The assistant's global shortcut as the person presses and reads it on the Devices page.
-use gpui::Keystroke;
+//! The assistant's global shortcut as the person presses and reads it: the row on the Devices page (and the Settings
+//! page) that shows it and records a new one.
+use gpui::{
+    AnyView, App, AppContext, Context, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, ParentElement,
+    Render, SharedString, Styled, Window, div, px,
+};
 
 use super::screen::keyboard::key_code;
+use super::widgets::{ButtonKind, button};
+use crate::theme::{size as text_size, theme};
+
+/// The shortcut row, for any page that offers it.
+pub fn setting(_: &mut Window, cx: &mut App) -> AnyView {
+    cx.new(|cx| ShortcutSetting { recording: false, problem: None, focus: cx.focus_handle() }).into()
+}
+
+pub struct ShortcutSetting {
+    recording: bool,
+    problem: Option<SharedString>,
+    focus: FocusHandle,
+}
+
+impl ShortcutSetting {
+    fn row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme(cx).clone();
+        let current = crate::app::shortcut::current(cx).map(|hotkey| label(&hotkey.into_string()));
+        let text = match (self.recording, current) {
+            (true, _) => "Press the new shortcut…".to_owned(),
+            (false, Some(current)) => format!("The assistant opens with {current} in any app."),
+            (false, None) => "The assistant's shortcut is not available on this computer.".to_owned(),
+        };
+        div()
+            .id("assistant-shortcut")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| this.record(event, cx)))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .pt(px(6.))
+            .child(div().text_size(px(text_size::SMALL)).font_weight(FontWeight::BOLD).text_color(t.text_2).child("Assistant shortcut"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().text_color(t.text).child(text))
+                    .child(button(
+                        "change-shortcut",
+                        if self.recording { "Cancel" } else { "Change" },
+                        ButtonKind::Plain,
+                        Some(Box::new(cx.listener(|this, _, window, cx| {
+                            this.recording = !this.recording;
+                            this.problem = None;
+                            if this.recording {
+                                window.focus(&this.focus, cx);
+                            }
+                            cx.notify();
+                        }))),
+                        cx,
+                    )),
+            )
+            .children(self.problem.clone().map(|p| div().text_color(t.err).child(p)))
+    }
+
+    fn record(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if !self.recording || event.keystroke.is_modifier_key() {
+            return;
+        }
+        cx.stop_propagation();
+        let Some(written) = from_keystroke(&event.keystroke) else {
+            self.problem = Some("Hold Ctrl, Alt or Cmd/Win with the key.".into());
+            cx.notify();
+            return;
+        };
+        self.recording = false;
+        self.problem = match written.parse() {
+            Err(e) => Some(format!("Not a shortcut: {e}").into()),
+            Ok(hotkey) => match crate::app::shortcut::change(cx, hotkey) {
+                Ok(()) => {
+                    crate::shell::update_preferences(cx, |preferences| preferences.assistant_shortcut = Some(written.clone()));
+                    None
+                }
+                Err(e) => Some(format!("That shortcut is not available: {e}").into()),
+            },
+        };
+        cx.notify();
+    }
+}
+
+impl Render for ShortcutSetting {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.row(cx)
+    }
+}
 
 /// The shortcut `keystroke` stands for, as global-hotkey writes it (`shift+super+Space`). `None` for a key that
 /// cannot be a global shortcut: without Ctrl, Alt or Cmd/Win it would take ordinary typing away from every app.

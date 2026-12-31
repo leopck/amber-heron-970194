@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use agenthub_core::Client;
-use gpui::{App, AppContext, AsyncApp, Global, Task, WindowHandle, px, size};
+use gpui::{AnyWindowHandle, App, AsyncApp, Global, Task, WindowHandle, px, size};
 use url::Url;
 
 use super::{
@@ -37,32 +37,47 @@ pub fn may_show(url: &Url, server: &Url) -> bool {
     url.scheme() == "https" && (host == ACCESS_DOMAIN || host.ends_with(&format!(".{ACCESS_DOMAIN}")))
 }
 
-/// The open login window and everyone waiting for it to finish.
+/// The login in progress and everyone waiting for it to finish.
 struct AccessLogin {
-    window: WindowHandle<WebWindow>,
+    /// `None` while the window is still opening.
+    window: Option<AnyWindowHandle>,
     waiting: Vec<async_channel::Sender<Result<(), AccessError>>>,
+    /// The cookie arrived; closing the window no longer means the login was abandoned.
+    cookie_received: bool,
 }
 
 impl Global for AccessLogin {}
 
-/// Logs in at `login_url` and gives the cookie to `client`. A second call while the window is open brings it to the
-/// front and waits for the same login.
+/// Logs in at `login_url` and gives the cookie to `client`. A second call while the login is open brings its
+/// window to the front and waits for the same login.
 pub fn log_in(client: Client, login_url: Url, cx: &mut App) -> Task<Result<(), AccessError>> {
     let (sender, receiver) = async_channel::bounded(1);
     if let Some(login) = cx.try_global::<AccessLogin>() {
         let window = login.window;
         cx.global_mut::<AccessLogin>().waiting.push(sender);
-        window.update(cx, |_, window, _| window.activate_window()).ok();
+        if let Some(window) = window {
+            window.update(cx, |_, window, _| window.activate_window()).ok();
+        }
     } else {
-        let Some(window) = open_window(client, login_url, cx) else {
-            return Task::ready(Err(AccessError::NoWindow));
-        };
-        cx.set_global(AccessLogin { window, waiting: vec![sender] });
+        cx.set_global(AccessLogin { window: None, waiting: vec![sender], cookie_received: false });
+        let opening = open_window(client, login_url, cx);
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let window = opening.await;
+            cx.update(|cx| match window {
+                Some(window) => {
+                    if cx.has_global::<AccessLogin>() {
+                        cx.global_mut::<AccessLogin>().window = Some(window.into());
+                    }
+                }
+                None => finish(Err(AccessError::NoWindow), cx),
+            });
+        })
+        .detach();
     }
     cx.spawn(async move |_: &mut AsyncApp| receiver.recv().await.unwrap_or(Err(AccessError::Cancelled)))
 }
 
-fn open_window(client: Client, login_url: Url, cx: &mut App) -> Option<WindowHandle<WebWindow>> {
+fn open_window(client: Client, login_url: Url, cx: &mut App) -> Task<Option<WindowHandle<WebWindow>>> {
     let server = client.server();
     let allowed_server = server.clone();
     let spec = WebWindowSpec {
@@ -72,26 +87,29 @@ fn open_window(client: Client, login_url: Url, cx: &mut App) -> Option<WindowHan
         cookies: Vec::new(),
         allowed: Arc::new(move |url| may_show(url, &allowed_server)),
     };
-    let handle = webview::open(
-        spec,
-        move |this, event, cx| {
-            let WebEvent::Loaded(url) = event;
-            if !same_origin(&url, &server) {
-                return;
-            }
-            let Some(cookie) = this.cookie(&server, ACCESS_COOKIE) else { return };
-            let client = client.clone();
-            cx.spawn(async move |_, cx: &mut AsyncApp| {
-                let kept = client.set_access_cookie(&cookie).await.map_err(|e| AccessError::Keep(e.to_string()));
-                cx.update(|cx| finish(kept, cx));
-            })
-            .detach();
-        },
-        cx,
-    )?;
-    let entity = handle.root(cx).ok()?;
-    cx.observe_release(&entity, |_, cx| finish(Err(AccessError::Cancelled), cx)).detach();
-    Some(handle)
+    let on_loaded = move |this: &mut WebWindow, event: WebEvent, window: &mut gpui::Window, cx: &mut gpui::Context<WebWindow>| {
+        let WebEvent::Loaded(url) = event;
+        if !same_origin(&url, &server) {
+            return;
+        }
+        let Some(cookie) = this.cookie(&server, ACCESS_COOKIE) else { return };
+        if cx.has_global::<AccessLogin>() {
+            cx.global_mut::<AccessLogin>().cookie_received = true;
+        }
+        window.remove_window();
+        let client = client.clone();
+        cx.spawn(async move |_, cx: &mut AsyncApp| {
+            let kept = client.set_access_cookie(&cookie).await.map_err(|e| AccessError::Keep(e.to_string()));
+            cx.update(|cx| finish(kept, cx));
+        })
+        .detach();
+    };
+    let on_closed = |cx: &mut App| {
+        if cx.try_global::<AccessLogin>().is_some_and(|login| !login.cookie_received) {
+            finish(Err(AccessError::Cancelled), cx);
+        }
+    };
+    webview::open(spec, on_loaded, on_closed, cx)
 }
 
 /// Tells everyone waiting how it ended, and closes the window if it is still open.
@@ -103,7 +121,9 @@ fn finish(result: Result<(), AccessError>, cx: &mut App) {
     for sender in waiting {
         let _ = sender.try_send(result.clone());
     }
-    window.update(cx, |_, window, _| window.remove_window()).ok();
+    if let Some(window) = window {
+        window.update(cx, |_, window, _| window.remove_window()).ok();
+    }
 }
 
 #[cfg(test)]

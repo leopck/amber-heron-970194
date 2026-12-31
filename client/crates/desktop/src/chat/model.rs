@@ -10,14 +10,23 @@ use std::{
     sync::Arc,
 };
 
-use agenthub_core::api::Turn;
+use agenthub_core::api::{TurnPage, Turn};
 use gpui::{AppContext, Context, Entity, SharedString};
 
 use super::{
-    prepare::{BlockCache, PrepareContext, estimate_weight, turn_rows},
-    source::TurnSource,
+    prepare::{BlockCache, PrepareContext, estimate_weight, part_key, turn_rows, turn_state},
+    row::TurnState,
+    source::{SourceError, TurnSource, TurnSummary},
     view::{ChatEvent, ChatView},
 };
+
+/// Whether the conversation's list of turns is there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IndexStatus {
+    Loading,
+    Ready,
+    Failed(SharedString),
+}
 
 /// Turns loaded before and after the visible ones, so scrolling finds them ready.
 const KEEP_AROUND: usize = 40;
@@ -42,6 +51,9 @@ pub struct ConversationModel {
     visible: (usize, usize),
     /// Bumped when another conversation is opened, so late results of the old one are dropped.
     generation: u64,
+    /// The state of every turn, loaded or not, for the stop button, the queue and "Continue".
+    states: HashMap<SharedString, TurnState>,
+    index: IndexStatus,
 }
 
 impl ConversationModel {
@@ -49,7 +61,9 @@ impl ConversationModel {
         cx.subscribe(&view, |this, _, event, cx| match event {
             ChatEvent::Viewport { first, last } => this.viewport(*first, *last, cx),
             ChatEvent::ToggleFold { turn, group } => this.toggle(turn, group.clone(), cx),
-            ChatEvent::Answer { .. } => {}
+            ChatEvent::ToggleStep { turn, part } => this.toggle_step(turn, part, cx),
+            ChatEvent::ShowAll { turn, part } => this.show_all(turn, part, cx),
+            ChatEvent::Answer { .. } | ChatEvent::Cancel { .. } | ChatEvent::Download { .. } | ChatEvent::DownloadProjectFile { .. } => {}
         })
         .detach();
         Self {
@@ -60,6 +74,8 @@ impl ConversationModel {
             loading: HashSet::new(),
             visible: (usize::MAX, usize::MAX),
             generation: 0,
+            states: HashMap::new(),
+            index: IndexStatus::Loading,
         }
     }
 
@@ -68,33 +84,89 @@ impl ConversationModel {
         self.slots.len()
     }
 
+    pub fn index_status(&self) -> &IndexStatus {
+        &self.index
+    }
+
+    /// Turns that are running now.
+    pub fn running_turns(&self) -> Vec<SharedString> {
+        self.states.iter().filter(|(_, s)| **s == TurnState::Running).map(|(id, _)| id.clone()).collect()
+    }
+
+    pub fn queued_count(&self) -> usize {
+        self.states.values().filter(|s| **s == TurnState::Queued).count()
+    }
+
+    /// The newest turn and its state.
+    pub fn last_turn(&self, cx: &gpui::App) -> Option<(SharedString, TurnState)> {
+        let view = self.view.read(cx);
+        let id = view.turn_id(view.turn_count().checked_sub(1)?)?;
+        let state = self.states.get(&id).copied().unwrap_or(TurnState::Done);
+        Some((id, state))
+    }
+
     /// Shows the conversation of `source`, scrolled to its end.
     pub fn open(&mut self, source: Arc<dyn TurnSource>, cx: &mut Context<Self>) {
         self.generation += 1;
         self.source = source;
         self.slots.clear();
         self.loading.clear();
+        self.states.clear();
         self.context = PrepareContext::default();
         self.visible = (usize::MAX, usize::MAX);
+        self.index = IndexStatus::Loading;
+        self.view.update(cx, |view, cx| view.reset(Vec::new(), cx));
+        self.fetch_index(cx);
+        cx.notify();
+    }
+
+    /// Reads the list of turns again, after the client stored more of the conversation's history.
+    pub fn refresh_index(&mut self, cx: &mut Context<Self>) {
+        self.fetch_index(cx);
+    }
+
+    fn fetch_index(&mut self, cx: &mut Context<Self>) {
         let index = self.source.index();
         let generation = self.generation;
         cx.spawn(async move |this, cx| {
-            let index = match index.await {
-                Ok(index) => index,
-                Err(e) => {
-                    log::error!("loading the conversation's turns: {e}");
-                    return;
-                }
-            };
-            let turns = index.into_iter().map(|s| (s.id, estimate_weight(s.weight))).collect();
+            let index = index.await;
             this.update(cx, |this, cx| {
                 if this.generation == generation {
-                    this.view.update(cx, |view, cx| view.reset(turns, cx));
+                    this.index_arrived(index, cx);
                 }
             })
             .ok();
         })
         .detach();
+    }
+
+    fn index_arrived(&mut self, index: Result<Vec<TurnSummary>, SourceError>, cx: &mut Context<Self>) {
+        let index = match index {
+            Ok(index) => index,
+            Err(e) => {
+                if self.view.read(cx).turn_count() == 0 {
+                    self.index = IndexStatus::Failed(e.0.into());
+                }
+                log::warn!("the conversation's turns could not be listed: {e}");
+                cx.notify();
+                return;
+            }
+        };
+        for summary in &index {
+            self.states.entry(summary.id.clone()).or_insert(summary.state);
+        }
+        let turns: Vec<(SharedString, f32)> = index.into_iter().map(|s| (s.id, estimate_weight(s.weight))).collect();
+        let first = self.view.read(cx).turn_count() == 0;
+        self.view.update(cx, |view, cx| if first { view.reset(turns, cx) } else { view.reindex(turns, cx) });
+        self.index = IndexStatus::Ready;
+        cx.notify();
+    }
+
+    /// The server's newest turns, after the local store's were shown.
+    pub fn newest(&mut self, page: &TurnPage, cx: &mut Context<Self>) {
+        for turn in &page.turns {
+            self.turn_changed(turn.clone(), cx);
+        }
     }
 
     fn viewport(&mut self, first: usize, last: usize, cx: &mut Context<Self>) {
@@ -129,13 +201,15 @@ impl ConversationModel {
             .into_iter()
             .filter(|&t| t + DROP_BEYOND < first || t > last + DROP_BEYOND)
             .collect();
-        for turn in far {
-            let id = self.view.read(cx).turn_id(turn);
-            if let Some(id) = id {
+        if far.is_empty() {
+            return;
+        }
+        for &turn in &far {
+            if let Some(id) = self.view.read(cx).turn_id(turn) {
                 self.slots.remove(&id);
             }
-            self.view.update(cx, |view, cx| view.unload_turn(turn, cx));
         }
+        self.view.update(cx, |view, cx| view.unload_turns(&far, cx));
     }
 
     fn load(&mut self, ids: Vec<SharedString>, cx: &mut Context<Self>) {
@@ -182,14 +256,18 @@ impl ConversationModel {
             if !self.is_near(index) {
                 continue;
             }
-            self.slots.insert(id, TurnSlot { turn: Some(turn), cache: Some(cache), waiting: None });
-            self.view.update(cx, |view, cx| view.load_turn(index, rows, cx));
+            self.slots.insert(id.clone(), TurnSlot { turn: Some(turn), cache: Some(cache), waiting: None });
+            self.view.update(cx, |view, cx| view.load_turn(id, rows, cx));
         }
     }
 
     /// A turn started, grew or finished. Turns far from the reader are left to be loaded when the reader comes back.
     pub fn turn_changed(&mut self, turn: Arc<Turn>, cx: &mut Context<Self>) {
         let id: SharedString = turn.id.as_str().into();
+        let state = turn_state(&turn.status);
+        if self.states.insert(id.clone(), state) != Some(state) {
+            cx.notify();
+        }
         let estimate = estimate_weight(turn.prompt.len() as u32);
         let index = match self.view.read(cx).turn_by_id(&id) {
             Some(index) => index,
@@ -222,9 +300,8 @@ impl ConversationModel {
                 if !this.slots.contains_key(&id) {
                     return;
                 }
-                if let Some(index) = this.view.read(cx).turn_by_id(&id) {
-                    this.view.update(cx, |view, cx| view.load_turn(index, rows, cx));
-                }
+                let shown = id.clone();
+                this.view.update(cx, |view, cx| view.load_turn(shown, rows, cx));
                 let Some(slot) = this.slots.get_mut(&id) else { return };
                 match slot.waiting.take() {
                     Some(next) => this.prepare_one(id, next, cache, cx),
@@ -236,14 +313,75 @@ impl ConversationModel {
         .detach();
     }
 
-    /// Opens or closes a folded group (tool steps, thinking) and rebuilds its turn.
+    /// Opens or closes a folded group (tool calls, thinking, file list) and rebuilds its turn.
     fn toggle(&mut self, turn: &SharedString, group: SharedString, cx: &mut Context<Self>) {
-        let groups = &mut self.context.unfolded.groups;
+        let groups = &mut self.context.toggled;
         if !groups.remove(&group) {
             groups.insert(group);
         }
+        self.rebuild(turn, cx);
+    }
+
+    fn rebuild(&mut self, turn: &SharedString, cx: &mut Context<Self>) {
         if let Some(t) = self.slots.get(turn).and_then(|s| s.turn.clone()) {
             self.turn_changed(t, cx);
         }
     }
+
+    fn toggle_step(&mut self, turn: &SharedString, part: &SharedString, cx: &mut Context<Self>) {
+        let key = part_key(turn, part);
+        let steps = &mut self.context.open_steps;
+        if !steps.remove(&key) {
+            steps.insert(key);
+        }
+        self.rebuild(turn, cx);
+    }
+
+    /// Shows a long tool output whole (fetching it first when the server shortened it), or shortens it again.
+    fn show_all(&mut self, turn: &SharedString, part: &SharedString, cx: &mut Context<Self>) {
+        let key = part_key(turn, part);
+        if self.context.whole_outputs.remove(&key) {
+            self.rebuild(turn, cx);
+            return;
+        }
+        self.context.whole_outputs.insert(key.clone());
+        let shortened = self.slots.get(turn).and_then(|s| s.turn.as_ref()).is_some_and(|t| is_shortened(t, part));
+        if !shortened || self.context.full_outputs.contains_key(&key) {
+            self.rebuild(turn, cx);
+            return;
+        }
+        self.context.fetching.insert(key.clone());
+        self.rebuild(turn, cx);
+        let fetch = self.source.full_output(turn.clone(), part.clone());
+        let (turn, generation) = (turn.clone(), self.generation);
+        cx.spawn(async move |this, cx| {
+            let result = fetch.await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                this.context.fetching.remove(&key);
+                match result {
+                    Ok(output) => {
+                        this.context.full_outputs.insert(key, output);
+                    }
+                    Err(e) => {
+                        log::warn!("the full tool output could not be loaded: {e}");
+                        this.context.whole_outputs.remove(&key);
+                    }
+                }
+                this.rebuild(&turn, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+/// Whether the server sent only the start of this tool part's output.
+fn is_shortened(turn: &Turn, part: &str) -> bool {
+    turn.responses
+        .iter()
+        .flat_map(|r| &r.parts)
+        .any(|p| matches!(p, agenthub_core::api::Part::Tool(t) if t.id == part && t.truncated))
 }

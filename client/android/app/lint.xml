@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The UniFFI bindings (core-out/kotlin) are generated. Their only API-level findings are java.lang.ref.Cleaner
+     (API 33), which they use only when it exists and otherwise fall back to their own cleaner. -->
+<lint>
+    <issue id="NewApi">
+        <ignore path="**/core-out/**" />
+    </issue>
+</lint>

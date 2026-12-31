@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use agenthub_core::WebCookie;
 use gpui::{
-    App, AppContext, AsyncApp, Bounds, Context, IntoElement, ParentElement, Pixels, Render, SharedString, Size, Styled,
+    App, AppContext, AsyncApp, Bounds, Context, IntoElement, ParentElement, Pixels, Render, SharedString, Size, Styled, Task,
     TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, div, px,
 };
 use url::Url;
@@ -76,12 +76,14 @@ enum Request {
     Loaded(Url),
 }
 
-/// Opens the window; `on_event` hears about loaded pages for as long as the window is open.
+/// Opens the window; `on_event` hears about loaded pages for as long as the window is open, and `on_closed` runs
+/// once it is gone, however it closed. The task ends with the window, or `None` if it could not open.
 pub fn open(
     spec: WebWindowSpec,
-    on_event: impl Fn(&mut WebWindow, WebEvent, &mut Context<WebWindow>) + 'static,
+    on_event: impl Fn(&mut WebWindow, WebEvent, &mut Window, &mut Context<WebWindow>) + 'static,
+    on_closed: impl FnOnce(&mut App) + 'static,
     cx: &mut App,
-) -> Option<WindowHandle<WebWindow>> {
+) -> Task<Option<WindowHandle<WebWindow>>> {
     let (sender, receiver) = async_channel::unbounded::<Request>();
     let title = spec.title.clone();
     let options = WindowOptions {
@@ -95,13 +97,14 @@ pub fn open(
             Ok(webview) => Content::Shown { webview, size: None },
             Err(e) => Content::Failed(format!("The page cannot be shown: {e}").into()),
         };
-        cx.new(|cx| {
-            cx.spawn(async move |this, cx: &mut AsyncApp| {
+        cx.new(|cx: &mut Context<WebWindow>| {
+            cx.on_release(|_, cx| on_closed(cx)).detach();
+            cx.spawn_in(window, async move |this, cx| {
                 while let Ok(request) = receiver.recv().await {
-                    let handled = this.update(cx, |this, cx| match request {
+                    let handled = this.update_in(cx, |this, window, cx| match request {
                         Request::Browser(url) => cx.open_url(url.as_str()),
                         Request::Here(url) => this.load(&url),
-                        Request::Loaded(url) => on_event(this, WebEvent::Loaded(url), cx),
+                        Request::Loaded(url) => on_event(this, WebEvent::Loaded(url), window, cx),
                     });
                     if handled.is_err() {
                         break;
@@ -112,13 +115,13 @@ pub fn open(
             WebWindow { content }
         })
     });
-    match opened {
+    cx.spawn(async move |_: &mut AsyncApp| match opened.await {
         Ok(handle) => Some(handle),
         Err(e) => {
             log::error!("opening the window {title}: {e}");
             None
         }
-    }
+    })
 }
 
 fn build(spec: &WebWindowSpec, sender: async_channel::Sender<Request>, window: &Window) -> wry::Result<WebView> {

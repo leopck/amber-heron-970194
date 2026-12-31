@@ -23,6 +23,7 @@ use gpui::{
 use crate::{
     chat::{
         model::ConversationModel,
+        row::TurnState,
         source::{SourceError, SourceFuture, TurnSource, TurnSummary},
         view::ChatView,
     },
@@ -133,8 +134,11 @@ impl ImageLoader for BenchImages {
                 .next()
                 .and_then(|n| n.parse::<u64>().ok())
                 .ok_or_else(|| LoadError(format!("not a bench picture: {url}")))?;
-            let (width, height, rgba) = generate::picture(n, max_px);
-            Ok(Decoded { width, height, rgba })
+            let (width, height, mut bgra) = generate::picture(n, max_px);
+            for px in bgra.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+            Ok(Decoded { width, height, bgra })
         })
     }
 }
@@ -407,7 +411,11 @@ impl TurnSource for GeneratedTurns {
             Ok((0..count)
                 .map(|i| {
                     let (prompt, answer) = turn_text(i);
-                    TurnSummary { id: format!("{TURN_ID_PREFIX}{i}").into(), weight: (prompt.len() + answer.len()) as u32 }
+                    TurnSummary {
+                        id: format!("{TURN_ID_PREFIX}{i}").into(),
+                        weight: (prompt.len() + answer.len()) as u32,
+                        state: TurnState::Done,
+                    }
                 })
                 .collect())
         })
@@ -424,6 +432,10 @@ impl TurnSource for GeneratedTurns {
                 })
                 .collect()
         })
+    }
+
+    fn full_output(&self, turn: SharedString, part: SharedString) -> SourceFuture<Arc<str>> {
+        Box::pin(async move { Err(SourceError(format!("generated tool outputs are whole; {turn}/{part} has no more"))) })
     }
 }
 

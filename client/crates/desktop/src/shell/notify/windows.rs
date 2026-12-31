@@ -1,0 +1,129 @@
+//! Toast notifications. An app without a package needs an AppUserModelID that Windows knows: the app registers
+//! one under HKEY_CURRENT_USER\Software\Classes\AppUserModelId with its display name and uses it for its process.
+
+use std::{collections::VecDeque, sync::Mutex};
+
+use windows::{
+    Data::Xml::Dom::XmlDocument,
+    Foundation::TypedEventHandler,
+    UI::Notifications::{ToastActivatedEventArgs, ToastNotification, ToastNotificationManager},
+    core::{HSTRING, IInspectable, Interface},
+};
+use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+
+use super::{Alert, NotifyError, Target};
+use crate::shell::registry;
+
+const APP_ID: &str = "AgentHub.Desktop";
+const APP_ID_KEY: &str = r"Software\Classes\AppUserModelId\AgentHub.Desktop";
+const DISPLAY_NAME: &str = "AgentHub";
+/// Windows reports a click only while its toast object lives; the newest ones are kept.
+const KEPT_TOASTS: usize = 20;
+
+struct Toasts {
+    clicks: async_channel::Sender<Target>,
+    kept: VecDeque<ToastNotification>,
+}
+
+static TOASTS: Mutex<Option<Toasts>> = Mutex::new(None);
+
+fn error(context: &str, e: impl std::fmt::Display) -> NotifyError {
+    NotifyError(format!("{context}: {e}"))
+}
+
+pub fn install(clicks: async_channel::Sender<Target>) -> Result<(), NotifyError> {
+    registry::set(APP_ID_KEY, "DisplayName", DISPLAY_NAME).map_err(|e| error("registering the sender", e))?;
+    let app_id: Vec<u16> = APP_ID.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: `app_id` is NUL-terminated and outlives the call.
+    let result = unsafe { SetCurrentProcessExplicitAppUserModelID(app_id.as_ptr()) };
+    if result < 0 {
+        return Err(NotifyError(format!("setting the app id failed with {result:#x}")));
+    }
+    *TOASTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Toasts { clicks, kept: VecDeque::new() });
+    Ok(())
+}
+
+pub fn show(alert: &Alert) -> Result<(), NotifyError> {
+    let document = XmlDocument::new().map_err(|e| error("creating the toast", e))?;
+    document.LoadXml(&HSTRING::from(toast_xml(alert))).map_err(|e| error("writing the toast", e))?;
+    let toast = ToastNotification::CreateToastNotification(&document).map_err(|e| error("creating the toast", e))?;
+    toast.SetTag(&HSTRING::from(tag(&alert.id))).map_err(|e| error("naming the toast", e))?;
+    toast
+        .Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(|_, args| {
+            let arguments = args.as_ref().and_then(|a| a.cast::<ToastActivatedEventArgs>().ok()).and_then(|a| a.Arguments().ok());
+            if let Some(target) = arguments.and_then(|a| Target::decode(&a.to_string_lossy())) {
+                send_click(target);
+            }
+            Ok(())
+        }))
+        .map_err(|e| error("listening for clicks", e))?;
+    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))
+        .and_then(|notifier| notifier.Show(&toast))
+        .map_err(|e| error("showing the toast", e))?;
+    keep(toast);
+    Ok(())
+}
+
+fn send_click(target: Target) {
+    if let Some(toasts) = TOASTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = toasts.clicks.try_send(target);
+    }
+}
+
+fn keep(toast: ToastNotification) {
+    if let Some(toasts) = TOASTS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if toasts.kept.len() == KEPT_TOASTS {
+            toasts.kept.pop_front();
+        }
+        toasts.kept.push_back(toast);
+    }
+}
+
+/// Windows limits a toast's tag to 64 characters.
+fn tag(id: &str) -> String {
+    id.chars().take(64).collect()
+}
+
+fn toast_xml(alert: &Alert) -> String {
+    format!(
+        "<toast launch=\"{}\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+        escape(&alert.target.encode()),
+        escape(&alert.title),
+        escape(&alert.body)
+    )
+}
+
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toast_text_and_launch_argument_are_escaped() {
+        let alert = Alert {
+            id: "n1".into(),
+            title: "Q & A <now>".into(),
+            body: "say \"hi\"".into(),
+            thread: None,
+            target: Target::House { notification: "n1".into() },
+        };
+        let xml = toast_xml(&alert);
+        assert!(xml.contains("<text>Q &amp; A &lt;now&gt;</text>"));
+        assert!(xml.contains("<text>say &quot;hi&quot;</text>"));
+        assert!(xml.contains("launch=\"{&quot;open&quot;:&quot;house&quot;,&quot;notification&quot;:&quot;n1&quot;}\""));
+    }
+}

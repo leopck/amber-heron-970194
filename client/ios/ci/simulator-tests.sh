@@ -27,8 +27,13 @@ newest_simulator() {
 }
 
 xcodebuild -version
-xcodebuild build-for-testing -project "$ios/AgentHub.xcodeproj" -scheme AgentHub \
-  -destination "generic/platform=iOS Simulator" -derivedDataPath "$derived" "${unsigned[@]}" | tail -n 40
+# The full log goes to the results; the console shows the compiler's errors and warnings and the outcome.
+if ! xcodebuild build-for-testing -project "$ios/AgentHub.xcodeproj" -scheme AgentHub \
+  -destination "generic/platform=iOS Simulator" -derivedDataPath "$derived" "${unsigned[@]}" > "$out/build.log" 2>&1; then
+  grep -E "(error|warning): |^\*\* " "$out/build.log" | sort -u
+  exit 1
+fi
+grep -E "warning: |^\*\* " "$out/build.log" | sort -u
 
 status=0
 for kind in iPhone iPad; do
