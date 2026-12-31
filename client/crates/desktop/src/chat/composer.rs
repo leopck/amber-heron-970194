@@ -107,6 +107,18 @@ impl Composer {
         self.files.len()
     }
 
+    /// Files uploaded and ready to send.
+    #[cfg(all(debug_assertions, feature = "window-pictures"))]
+    pub fn ready_count(&self) -> usize {
+        self.ready_attachments().len()
+    }
+
+    /// What the send button does, for the end-to-end tour.
+    #[cfg(all(debug_assertions, feature = "window-pictures"))]
+    pub fn press_send(&mut self, cx: &mut Context<Self>) {
+        self.send(cx);
+    }
+
     /// A file starts uploading; the key names it in later calls.
     pub fn upload_started(&mut self, name: SharedString, size: u64, cx: &mut Context<Self>) -> u64 {
         self.next_key += 1;

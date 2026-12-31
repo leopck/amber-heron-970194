@@ -49,6 +49,8 @@ const MAX_FRAME_BYTES: usize = 16 << 20;
 enum Ended {
     /// Try again after a pause.
     Lost(String),
+    /// Cloudflare Access wants a login: try again with the next Access cookie.
+    NeedsAccess,
     /// A close code after which the client waits for a change (docs/DEVICES.md "Connection").
     Closed { code: u16, reason: String },
 }
@@ -255,6 +257,7 @@ async fn wait_answer<T>(answer: oneshot::Receiver<Result<T>>, limit: Duration) -
 async fn run(shared: Arc<Shared>) {
     let mut signed_in = shared.credentials.watch_signed_in();
     let mut enabled = shared.enabled.subscribe();
+    let mut access = shared.credentials.watch_access();
     let mut failures = 0u32;
     loop {
         if *enabled.borrow() && !forget_old_push(&shared).await {
@@ -275,6 +278,7 @@ async fn run(shared: Arc<Shared>) {
             continue;
         }
         emit(&shared, ConnectionState::Connecting);
+        access.mark_unchanged();
         let ended = tokio::select! {
             ended = connect_and_serve(&shared, &mut failures) => ended,
             _ = enabled.changed() => Ended::Lost("disabled".into()),
@@ -286,6 +290,15 @@ async fn run(shared: Arc<Shared>) {
                 if stay_away(&shared, code, reason) {
                     continue;
                 }
+            }
+            // A cookie handed over since the attempt started counts: `changed` then returns at once.
+            Ended::NeedsAccess => {
+                tokio::select! {
+                    _ = access.changed() => {}
+                    _ = enabled.changed() => {}
+                    _ = signed_in.changed() => {}
+                }
+                continue;
             }
             Ended::Lost(reason) => {
                 if !*enabled.borrow() || !*signed_in.borrow() {
@@ -455,6 +468,7 @@ fn refused_upgrade(shared: &Shared, url: &Url, response: &tungstenite::http::Res
 async fn connect_and_serve(shared: &Arc<Shared>, failures: &mut u32) -> Ended {
     let socket = match tokio::time::timeout(CONNECT_TIMEOUT, handshake(shared, shared.credentials.header())).await {
         Err(_) => return Ended::Lost("the server did not answer".into()),
+        Ok(Err(Error::NeedsAccessLogin(_))) => return Ended::NeedsAccess,
         Ok(Err(e)) => return Ended::Lost(e.to_string()),
         Ok(Ok(socket)) => socket,
     };

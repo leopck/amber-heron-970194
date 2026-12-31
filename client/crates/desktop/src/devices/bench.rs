@@ -64,25 +64,24 @@ pub fn run(frames: usize, cx: &mut App) {
     .detach();
 }
 
-/// The device's side: encodes each frame, waits while two pictures are not shown yet (the newest frame wins), and
-/// hands over the rest at the moment they "arrive".
+/// The device's side: every frame is encoded before the clock starts, so only the viewer's work is measured. Sends
+/// one each 60th of a second unless two are not shown yet (then the newest frame wins), and hands it over at the
+/// moment it "arrives".
 fn send_frames(source: &SyntheticScreen, frames: usize, arrivals: &async_channel::Sender<Instant>) {
     let mut painter = DesktopPainter::new(SCREEN);
+    let encoded: Vec<_> = (0..frames as u64)
+        .filter_map(|n| painter.frame(n).unwrap_or_else(|e| panic!("the made-up screen could not be encoded: {e}")))
+        .collect();
     let mut sent = 0u64;
     let started = Instant::now();
-    for n in 0..frames as u64 {
+    for (n, rects) in encoded.iter().enumerate() {
         let due = started + FRAME_INTERVAL * n as u32;
         std::thread::sleep(due.saturating_duration_since(Instant::now()));
-        let rects = match painter.frame(n) {
-            Ok(Some(rects)) => rects,
-            Ok(None) => continue,
-            Err(e) => panic!("the made-up screen could not be encoded: {e}"),
-        };
         if sent >= source.presented_count() + IN_FLIGHT {
             continue;
         }
         let arrived = Instant::now();
-        source.receive(&rects).expect("a made-up picture decodes");
+        source.receive(rects).expect("a made-up picture decodes");
         sent += 1;
         if arrivals.send_blocking(arrived).is_err() {
             return;

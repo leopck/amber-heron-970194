@@ -252,6 +252,19 @@ pub fn client_in(server: &Server, data_dir: &Path, device_info: DeviceInfo) -> (
     (client, Arc::new(Events { receiver: Mutex::new(receiver) }))
 }
 
+/// A client of the test server reached through `address` (a proxy in front of it), with its own data directory.
+pub fn client_with_server(server: &Server, address: &url::Url, name: &str, device_info: DeviceInfo) -> (Client, Arc<Events>, PathBuf) {
+    let data_dir = server.dir.join(format!("client-{name}"));
+    let (sender, receiver): (Sender<Event>, Receiver<Event>) = channel();
+    let sender = Mutex::new(sender);
+    let config = ClientConfig::new(address.clone(), data_dir.clone(), device_info);
+    let client = Client::new(config, move |event| {
+        let _ = sender.lock().unwrap().send(event);
+    })
+    .unwrap();
+    (client, Arc::new(Events { receiver: Mutex::new(receiver) }), data_dir)
+}
+
 /// Signs in as the admin, changing the temporary password the first time.
 pub async fn sign_in(client: &Client) {
     match client.login(ADMIN, PASSWORD).await {

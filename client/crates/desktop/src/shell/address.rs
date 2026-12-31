@@ -90,6 +90,11 @@ fn is_private_v6(ip: Ipv6Addr) -> bool {
     ip.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
 }
 
+/// Whether plain http to `url` stays on a private network (see [`ServerAddress`]).
+pub fn is_private_url(url: &Url) -> bool {
+    url.host().is_some_and(|host| is_private_host(&host.to_owned()))
+}
+
 /// Whether `url` is on the same origin (scheme, host, port) as `server`.
 pub fn same_origin(url: &Url, server: &Url) -> bool {
     url.origin() == server.origin()

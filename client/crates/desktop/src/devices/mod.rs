@@ -77,8 +77,7 @@ pub fn init(client: Client, settings: DeviceSettings, persist: Persist, cx: &mut
     };
     let state = cx.new(|cx| DevicesState::new(client, settings, persist, host, overlay, cx));
     state.update(cx, |state, cx| state.watch_permissions(cx));
-    let for_requests = state.clone();
-    hosting::forward_requests(requests, move |request, cx| for_requests.update(cx, |s, cx| s.overlay_request(request, cx)), cx);
+    hosting::forward_requests(requests, state.downgrade(), cx);
     cx.set_global(Devices { state });
     DevicesHooks {
         page: Rc::new(|window, cx| {

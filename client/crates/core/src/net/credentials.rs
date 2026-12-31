@@ -32,6 +32,8 @@ pub(crate) struct Credentials {
     session: Mutex<Option<String>>,
     access: Mutex<Option<String>>,
     signed_in: watch::Sender<bool>,
+    /// Bumped whenever the Access cookie changes, so whatever waits for a new one goes on.
+    access_changes: watch::Sender<u64>,
 }
 
 impl Credentials {
@@ -39,7 +41,7 @@ impl Credentials {
         let session = secrets.get(SESSION_KEY)?;
         let access = secrets.get(ACCESS_KEY)?;
         let signed_in = watch::Sender::new(session.is_some());
-        Ok(Self { secrets, session: Mutex::new(session), access: Mutex::new(access), signed_in })
+        Ok(Self { secrets, session: Mutex::new(session), access: Mutex::new(access), signed_in, access_changes: watch::Sender::new(0) })
     }
 
     pub(crate) fn is_signed_in(&self) -> bool {
@@ -71,7 +73,13 @@ impl Credentials {
     pub(crate) fn set_access(&self, value: Option<&str>) -> Result<()> {
         store(&*self.secrets, ACCESS_KEY, value)?;
         *lock(&self.access) = value.map(str::to_string);
+        self.access_changes.send_modify(|n| *n += 1);
         Ok(())
+    }
+
+    /// Follows changes of the Access cookie.
+    pub(crate) fn watch_access(&self) -> watch::Receiver<u64> {
+        self.access_changes.subscribe()
     }
 
     /// Takes the session cookie out of a response's `Set-Cookie` headers: a new login, or a logout (empty value).

@@ -146,11 +146,20 @@ async fn stream_turn(context: &LiveContext, conversation: &str, turn: &str) -> R
         final_snapshot: false,
     };
     let mut failures = 0u32;
+    let mut access = context.http.credentials().watch_access();
     loop {
+        access.mark_unchanged();
         match follower.read_stream(turn).await {
             Ok(()) if follower.finished => return follower.finish(turn).await,
             Ok(()) => failures = 0,
-            Err(e @ (Error::SignedOut | Error::NeedsAccessLogin(_))) => return Err(e),
+            // The app shows the Access login; the stream resumes where it was once the new cookie is there.
+            Err(Error::NeedsAccessLogin(_)) => {
+                if access.changed().await.is_err() {
+                    return Err(Error::Closed);
+                }
+                continue;
+            }
+            Err(e @ Error::SignedOut) => return Err(e),
             Err(e @ Error::Server { status: 400..=499, .. }) => return Err(e),
             Err(e) => {
                 log::info!("live turn {turn}: {e}; reconnecting");

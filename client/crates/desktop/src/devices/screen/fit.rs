@@ -48,12 +48,12 @@ fn axis_origin(content: f32, area: f32, pointer: Option<f32>) -> f32 {
 
 impl Placement {
     /// The remote pixel under `at`; `None` outside the screen.
-    pub fn to_remote(&self, at: Point<Pixels>, screen: ScreenSize) -> Option<(i32, i32)> {
+    pub fn to_remote(self, at: Point<Pixels>, screen: ScreenSize) -> Option<(i32, i32)> {
         self.bounds.contains(&at).then(|| self.to_remote_clamped(at, screen))
     }
 
     /// The remote pixel under `at`, or the nearest one on the screen's edge.
-    pub fn to_remote_clamped(&self, at: Point<Pixels>, screen: ScreenSize) -> (i32, i32) {
+    pub fn to_remote_clamped(self, at: Point<Pixels>, screen: ScreenSize) -> (i32, i32) {
         let x = f32::from(at.x - self.bounds.origin.x) / self.zoom;
         let y = f32::from(at.y - self.bounds.origin.y) / self.zoom;
         let max = |n: u32| n.saturating_sub(1) as f32;
@@ -61,7 +61,7 @@ impl Placement {
     }
 
     /// The window area of remote rectangle `x, y, w, h`.
-    pub fn window_rect(&self, x: u32, y: u32, w: u32, h: u32) -> Bounds<Pixels> {
+    pub fn window_rect(self, x: u32, y: u32, w: u32, h: u32) -> Bounds<Pixels> {
         Bounds {
             origin: self.bounds.origin + point(px(x as f32 * self.zoom), px(y as f32 * self.zoom)),
             size: size(px(w as f32 * self.zoom), px(h as f32 * self.zoom)),

@@ -92,6 +92,21 @@ impl ConversationPage {
         &self.opened
     }
 
+    #[cfg(all(debug_assertions, feature = "window-pictures"))]
+    pub fn chat(&self) -> &Entity<ChatView> {
+        &self.chat
+    }
+
+    #[cfg(all(debug_assertions, feature = "window-pictures"))]
+    pub fn composer(&self) -> &Entity<Composer> {
+        &self.composer
+    }
+
+    #[cfg(all(debug_assertions, feature = "window-pictures"))]
+    pub fn model(&self) -> &Entity<ConversationModel> {
+        &self.model
+    }
+
     pub fn open(&mut self, conversation: Conversation, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(&self.opened, Opened::Conversation(c) if c.id == conversation.id) {
             return;

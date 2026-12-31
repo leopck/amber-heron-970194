@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use agenthub_core::api::Device;
-use agenthub_core::{AssistEvent, Client, ConnectionState, Event, Platform, SessionEvent, SessionInfo, SessionKind};
+use agenthub_core::{AssistEvent, Client, ConnectionState, Event, SessionEvent, SessionInfo, SessionKind};
 use agenthub_device::{DesktopHost, Permission, Permissions, StopReason};
 use gpui::{App, AppContext, Context, Entity, SharedString, Task, WeakEntity, WindowHandle};
 
@@ -109,10 +109,6 @@ impl DevicesState {
 
     fn assist_event(&mut self, assist: &str, event: AssistEvent, cx: &mut Context<Self>) {
         self.assistant.update(cx, |assistant, cx| assistant.event(assist, event, cx));
-    }
-
-    pub fn this_platform() -> Platform {
-        if cfg!(target_os = "macos") { Platform::Mac } else { Platform::Windows }
     }
 
     // ------------------------------------------------------------------------------------------ this computer

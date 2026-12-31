@@ -18,8 +18,34 @@ use wry::{
 
 use crate::theme::{size, theme};
 
-/// Which addresses the web view itself may show; everything else goes to the browser.
+/// Which addresses the web view itself may show.
 pub type Allowed = Arc<dyn Fn(&Url) -> bool + Send + Sync>;
+
+/// What happens to a link the web view may not show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outside {
+    /// http, https and mailto links open in the browser.
+    Browser,
+    Blocked,
+}
+
+/// Each kind of window keeps its cookies to itself; on Windows they are separate WebView2 profiles (the Mac gives
+/// every private web view a store of its own anyway).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    House,
+    AccessLogin,
+}
+
+impl Profile {
+    #[cfg_attr(not(windows), expect(dead_code, reason = "only WebView2 has named profiles"))]
+    fn name(self) -> &'static str {
+        match self {
+            Profile::House => "house",
+            Profile::AccessLogin => "access-login",
+        }
+    }
+}
 
 pub struct WebWindowSpec {
     pub title: SharedString,
@@ -28,11 +54,15 @@ pub struct WebWindowSpec {
     /// Set in the web view's cookie store before the first page loads.
     pub cookies: Vec<WebCookie>,
     pub allowed: Allowed,
+    pub outside: Outside,
+    pub profile: Profile,
 }
 
 /// What happened in the web view, delivered on the UI thread.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WebEvent {
+    /// The view started loading a page of an allowed address.
+    Opening(Url),
     /// A page of an allowed address finished loading.
     Loaded(Url),
 }
@@ -73,7 +103,7 @@ enum Request {
     Browser(Url),
     /// `window.open` or a link with a target, to an allowed address: shown in this window.
     Here(Url),
-    Loaded(Url),
+    Page(WebEvent),
 }
 
 /// Opens the window; `on_event` hears about loaded pages for as long as the window is open, and `on_closed` runs
@@ -104,7 +134,7 @@ pub fn open(
                     let handled = this.update_in(cx, |this, window, cx| match request {
                         Request::Browser(url) => cx.open_url(url.as_str()),
                         Request::Here(url) => this.load(&url),
-                        Request::Loaded(url) => on_event(this, WebEvent::Loaded(url), window, cx),
+                        Request::Page(event) => on_event(this, event, window, cx),
                     });
                     if handled.is_err() {
                         break;
@@ -124,43 +154,68 @@ pub fn open(
     })
 }
 
+/// Where a link the view may not show goes, if anywhere.
+fn outside_request(url: Url, outside: Outside) -> Option<Request> {
+    (outside == Outside::Browser && matches!(url.scheme(), "http" | "https" | "mailto")).then_some(Request::Browser(url))
+}
+
 fn build(spec: &WebWindowSpec, sender: async_channel::Sender<Request>, window: &Window) -> wry::Result<WebView> {
     let (navigation, new_window, loaded) = (sender.clone(), sender.clone(), sender);
     let (allowed_navigation, allowed_new_window, allowed_loaded) = (spec.allowed.clone(), spec.allowed.clone(), spec.allowed.clone());
-    let webview = WebViewBuilder::new()
+    let outside = spec.outside;
+    let builder = WebViewBuilder::new()
         .with_incognito(true)
         .with_navigation_handler(move |address| match Url::parse(&address) {
             Ok(url) if allowed_navigation(&url) => true,
             Ok(url) => {
-                if matches!(url.scheme(), "http" | "https" | "mailto") {
-                    let _ = navigation.try_send(Request::Browser(url));
+                if let Some(request) = outside_request(url, outside) {
+                    let _ = navigation.try_send(request);
                 }
                 false
             }
             // about:blank and other internal pages the engine loads by itself.
             Err(_) => address.starts_with("about:"),
         })
+        // Pop-ups never open a second web view: allowed pages load here, others go where `outside` says.
         .with_new_window_req_handler(move |address, _features| {
             if let Ok(url) = Url::parse(&address) {
-                let request = if allowed_new_window(&url) { Request::Here(url) } else { Request::Browser(url) };
-                let _ = new_window.try_send(request);
+                let request = if allowed_new_window(&url) { Some(Request::Here(url)) } else { outside_request(url, outside) };
+                if let Some(request) = request {
+                    let _ = new_window.try_send(request);
+                }
             }
             NewWindowResponse::Deny
         })
+        .with_download_started_handler(|_, _| false)
         .with_on_page_load_handler(move |event, address| {
-            if let (PageLoadEvent::Finished, Ok(url)) = (event, Url::parse(&address))
-                && allowed_loaded(&url)
-            {
-                let _ = loaded.try_send(Request::Loaded(url));
+            let Ok(url) = Url::parse(&address) else { return };
+            if !allowed_loaded(&url) {
+                return;
             }
+            let event = match event {
+                PageLoadEvent::Started => WebEvent::Opening(url),
+                PageLoadEvent::Finished => WebEvent::Loaded(url),
+            };
+            let _ = loaded.try_send(Request::Page(event));
         })
-        .with_bounds(full_window(window.viewport_size()))
-        .build_as_child(window)?;
+        .with_bounds(full_window(window.viewport_size()));
+    let webview = with_profile(builder, spec.profile).build_as_child(window)?;
     for cookie in &spec.cookies {
         webview.set_cookie(&to_wry_cookie(cookie))?;
     }
     webview.load_url(spec.url.as_str())?;
     Ok(webview)
+}
+
+#[cfg(windows)]
+fn with_profile(builder: WebViewBuilder<'_>, profile: Profile) -> WebViewBuilder<'_> {
+    use wry::WebViewBuilderExtWindows;
+    builder.with_profile_name(profile.name())
+}
+
+#[cfg(not(windows))]
+fn with_profile(builder: WebViewBuilder<'_>, _: Profile) -> WebViewBuilder<'_> {
+    builder
 }
 
 fn to_wry_cookie(cookie: &WebCookie) -> Cookie<'static> {

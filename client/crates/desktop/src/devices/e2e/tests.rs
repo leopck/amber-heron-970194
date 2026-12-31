@@ -10,7 +10,7 @@ use agenthub_testkit::{Events, Server, device, run_token, sign_in};
 use gpui::{Bounds, KeyDownEvent, Keystroke, Modifiers, point, px, size};
 use pollster::block_on;
 
-use super::FakeHost;
+use super::fake_host::FakeHost;
 use super::fake_agent::{self, CORRECTED_WORDS, DONE_WORDS, FIRST_WORDS, WORKING_WORDS};
 use crate::devices::assistant::model::{Phase, Session, Step};
 use crate::devices::screen::fit::{Scale, place};

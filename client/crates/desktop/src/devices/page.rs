@@ -182,7 +182,7 @@ impl DevicesPage {
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
         let devices: Vec<Device> = ordered(&state.devices, &this_id).into_iter().filter(|d| d.id != this_id).cloned().collect();
         let connection = connection_line(&state.connection);
-        let switched_off = (state.connection == ConnectionState::Online && !state.server_allows_control).then(|| SERVER_SWITCHED_OFF);
+        let switched_off = (state.connection == ConnectionState::Online && !state.server_allows_control).then_some(SERVER_SWITCHED_OFF);
         let problem = state.problem.clone();
         let mut rows = Vec::with_capacity(devices.len());
         for device in &devices {

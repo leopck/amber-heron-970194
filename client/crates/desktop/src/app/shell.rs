@@ -154,6 +154,12 @@ impl Shell {
         cx.notify();
     }
 
+    /// The chat parts of a signed-in window, for the end-to-end tour.
+    #[cfg(all(debug_assertions, feature = "window-pictures"))]
+    pub fn chat_parts(&self) -> Option<(Entity<Library>, Entity<ConversationPage>)> {
+        self.signed_in.as_ref().map(|s| (s.library.clone(), s.page.clone()))
+    }
+
     /// Shows the Chats page on the conversation with this id.
     pub fn open_conversation(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(parts) = &self.signed_in else { return };

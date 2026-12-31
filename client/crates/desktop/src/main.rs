@@ -20,7 +20,7 @@ const PASSWORD_VARIABLE: &str = "AGENTHUB_PASSWORD";
 /// What the command line asked for.
 #[derive(Debug)]
 enum Command {
-    App(app::Options),
+    App(Box<app::Options>),
     BenchScroll(bench::Options),
     BenchRemoteScreen { frames: usize },
     DevicePictures(PathBuf),
@@ -48,6 +48,12 @@ fn number(value: Option<String>, flag: &'static str) -> Result<usize, ArgsError>
 
 fn path(value: Option<String>, flag: &'static str) -> Result<PathBuf, ArgsError> {
     value.map(PathBuf::from).ok_or(ArgsError::Missing(flag))
+}
+
+#[cfg_attr(not(debug_assertions), expect(dead_code, reason = "only debug builds take server addresses on the command line"))]
+fn address(value: Option<String>, flag: &'static str) -> Result<Url, ArgsError> {
+    let value = value.ok_or(ArgsError::Missing(flag))?;
+    Url::parse(&value).map_err(|_| ArgsError::BadServer(value))
 }
 
 /// Everything the command line says, before deciding what to run.
@@ -84,11 +90,31 @@ fn parse_args(args: impl IntoIterator<Item = String>, password: Option<String>) 
             }
             #[cfg(debug_assertions)]
             "--sign-in" => {
-                let server = args.next().ok_or(ArgsError::Missing("--sign-in"))?;
-                let server = Url::parse(&server).map_err(|_| ArgsError::BadServer(server))?;
+                let server = address(args.next(), "--sign-in")?;
                 let username = args.next().ok_or(ArgsError::Missing("--sign-in"))?;
                 let password = password.clone().ok_or(ArgsError::NoPassword)?;
                 parsed.app.sign_in = Some(app::SignIn { server, username, password });
+            }
+            #[cfg(debug_assertions)]
+            "--access-login" => {
+                let server = address(args.next(), "--access-login")?;
+                let login = address(args.next(), "--access-login")?;
+                parsed.app.access_login = Some((server, login));
+            }
+            #[cfg(all(debug_assertions, feature = "window-pictures"))]
+            "--tour" => {
+                let dir = path(args.next(), "--tour")?;
+                parsed.app.tour = Some(app::tour::TourOptions { dir, mode: theme::Mode::Light });
+            }
+            #[cfg(all(debug_assertions, feature = "window-pictures"))]
+            "--tour-theme" => {
+                let mode = match args.next().as_deref() {
+                    Some("light") => theme::Mode::Light,
+                    Some("dark") => theme::Mode::Dark,
+                    _ => return Err(ArgsError::Missing("--tour-theme light|dark")),
+                };
+                let tour = parsed.app.tour.as_mut().ok_or(ArgsError::Missing("--tour before --tour-theme"))?;
+                tour.mode = mode;
             }
             other => return Err(ArgsError::Unknown(other.to_owned())),
         }
@@ -110,7 +136,7 @@ fn command(parsed: Parsed) -> Command {
     if parsed.bench_scroll {
         return Command::BenchScroll(parsed.bench);
     }
-    Command::App(parsed.app)
+    Command::App(Box::new(parsed.app))
 }
 
 fn main() -> ExitCode {
@@ -125,7 +151,7 @@ fn main() -> ExitCode {
         Command::App(options) => {
             let application = gpui_platform::application();
             application.on_reopen(app::open_main_window);
-            application.run(move |cx| app::run(options, cx));
+            application.run(move |cx| app::run(*options, cx));
         }
         Command::BenchScroll(options) => gpui_platform::application().run(move |cx| bench::run(options, cx)),
         Command::BenchRemoteScreen { frames } => gpui_platform::application().run(move |cx| devices::bench::run(frames, cx)),

@@ -329,21 +329,29 @@ struct ModelRequest {
     messages: serde_json::Value,
 }
 
-/// The instructions (not the screen updates the server adds) among the messages, oldest first.
-fn instructions(messages: &serde_json::Value) -> Vec<String> {
-    let text = |m: &serde_json::Value| match &m["content"] {
+/// A message's text, whether it carries a picture (a list of parts) or not.
+fn message_text(message: &serde_json::Value) -> String {
+    match &message["content"] {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
         _ => String::new(),
-    };
-    messages.as_array().unwrap().iter().filter(|m| m["role"] == "user").map(text).filter(|t| !t.starts_with("The screen now")).collect()
+    }
+}
+
+/// A message of the person (not a screen update the server adds after actions).
+fn is_instruction(message: &serde_json::Value) -> bool {
+    message["role"] == "user" && !message_text(message).starts_with("The screen now")
+}
+
+/// The instructions among the messages, oldest first.
+fn instructions(messages: &serde_json::Value) -> Vec<String> {
+    messages.as_array().unwrap().iter().filter(|m| is_instruction(m)).map(message_text).collect()
 }
 
 fn acted_since_last_instruction(messages: &serde_json::Value) -> bool {
     let list = messages.as_array().unwrap();
-    let last_instruction = list.iter().rposition(|m| m["role"] == "user" && !m["content"].as_str().is_some_and(|t| t.starts_with("The screen now")) && !m["content"].is_array());
-    let last_instruction = last_instruction.or_else(|| list.iter().rposition(|m| m["role"] == "user" && m["content"].is_array() && !m["content"][0]["text"].as_str().unwrap_or("").starts_with("The screen now")));
-    list.iter().skip(last_instruction.map_or(0, |i| i + 1)).any(|m| m["role"] == "tool")
+    let last = list.iter().rposition(is_instruction).map_or(0, |i| i + 1);
+    list[last..].iter().any(|m| m["role"] == "tool")
 }
 
 enum Reply {
@@ -504,11 +512,20 @@ async fn the_live_assistant_acts_takes_a_correction_and_keeps_a_record() {
     });
     let corrected_at = Instant::now();
     shown.assist_say(&assist, "No, press Cancel instead").unwrap();
-    assert_eq!(wait_idle("the corrected instruction to be done"), None);
+    let mut seen = Vec::new();
+    let idle = events.wait_for("the corrected instruction to be done", WAIT, |e| match e {
+        Event::Assist { assist: id, event: AssistEvent::Idle { error } } if *id == assist => Some(error.clone()),
+        Event::Assist { event, .. } => {
+            seen.push(format!("{event:?}"));
+            None
+        }
+        _ => None,
+    });
+    assert_eq!(idle, None);
     let calls = host.calls.lock().unwrap().clone();
     let acts: Vec<_> = calls.iter().filter_map(|c| match c { Call::Act { actions, .. } => Some(actions[0].clone()), _ => None }).collect();
     let asked: Vec<Vec<String>> = model.requests.lock().unwrap().iter().map(|r| instructions(&r.messages)).collect();
-    assert_eq!(acts.len(), 2, "the slow answer led to no action: {calls:?}\nmodel asked with: {asked:?}");
+    assert_eq!(acts.len(), 2, "the slow answer led to no action: {calls:?}\nmodel asked with: {asked:?}\nevents: {seen:?}");
     assert!(matches!(acts[1], agenthub_core::Action::Click { at: agenthub_core::Target::Element(2), .. }), "{acts:?}");
     let requests = model.requests.lock().unwrap().clone();
     let asked_again = requests.iter().find(|r| r.arrived > corrected_at).expect("asked again");

@@ -1,6 +1,8 @@
 //! The app: start-up, its main window, the slot the devices slice fills, and the global shortcut.
 pub mod shell;
 pub mod shortcut;
+#[cfg(all(debug_assertions, feature = "window-pictures"))]
+pub mod tour;
 
 use std::path::PathBuf;
 
@@ -24,6 +26,11 @@ pub struct Options {
     pub close_windows_after: Option<std::time::Duration>,
     /// `--sign-in <server> <user>` (debug builds): signs in at start with the password in `AGENTHUB_PASSWORD`.
     pub sign_in: Option<SignIn>,
+    /// `--access-login <server> <login-url>` (debug builds): only tries the Cloudflare Access login, then quits.
+    pub access_login: Option<(Url, Url)>,
+    /// `--tour <dir> --tour-theme <light|dark>` (debug builds with window pictures): the end-to-end walk.
+    #[cfg(all(debug_assertions, feature = "window-pictures"))]
+    pub tour: Option<tour::TourOptions>,
 }
 
 /// A sign-in done at start instead of through the window, for development and end-to-end runs.
@@ -64,8 +71,16 @@ pub fn run(options: Options, cx: &mut App) {
     if let Err(e) = shortcut::install(hotkey, cx) {
         log::error!("the global shortcut is not available: {e}");
     }
+    if let Some((server, login)) = options.access_login {
+        crate::shell::try_access_login(server, login, cx);
+        return;
+    }
     if let Some(sign_in) = options.sign_in {
         sign_in_at_start(sign_in, cx);
+    }
+    #[cfg(all(debug_assertions, feature = "window-pictures"))]
+    if let Some(tour) = options.tour {
+        tour::start(tour, cx);
     }
     match start {
         Ok(crate::shell::Start::Background) => {}

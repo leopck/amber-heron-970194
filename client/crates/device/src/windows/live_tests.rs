@@ -227,10 +227,22 @@ fn serve_test_window() {
     });
 }
 
+/// The controls from the window process's report. The report may follow the test harness's own "test … ... " on the
+/// same line, because the harness ends that line only when the test ends.
 fn parse_controls(line: &str) -> Option<Controls> {
-    let mut numbers = line.strip_prefix(CONTROLS_LINE)?.split_whitespace().map(str::parse::<isize>);
+    let (_, report) = line.split_once(CONTROLS_LINE)?;
+    let mut numbers = report.split_whitespace().map(str::parse::<isize>);
     let mut next = || numbers.next()?.ok();
     Some(Controls { field: next()?, password: next()?, send: next()?, check: next()?, label: next()? })
+}
+
+#[test]
+fn the_window_report_is_read_even_after_the_harness_line_start() {
+    let line = format!("test windows::live_tests::serve_test_window ... {CONTROLS_LINE} 1 2 3 4 5");
+    let controls = parse_controls(&line).expect("the report is found");
+    assert_eq!((controls.field, controls.password, controls.send, controls.check, controls.label), (1, 2, 3, 4, 5));
+    assert!(parse_controls("running 1 test").is_none());
+    assert!(parse_controls(&format!("{CONTROLS_LINE} 1 2 x")).is_none());
 }
 
 impl TestWindow {

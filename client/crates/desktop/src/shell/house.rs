@@ -8,7 +8,7 @@ use gpui::{AnyWindowHandle, App, AsyncApp, Global, px, size};
 use super::{
     Session,
     address::same_origin,
-    webview::{self, WebWindowSpec},
+    webview::{self, Outside, Profile, WebWindowSpec},
 };
 
 /// The open House window; absent while closed or opening.
@@ -46,6 +46,8 @@ pub fn open(cx: &mut App) {
         url,
         cookies: client.web_cookies(),
         allowed: Arc::new(move |url| same_origin(url, &server)),
+        outside: Outside::Browser,
+        profile: Profile::House,
     };
     cx.set_global(HouseWindow { window: None });
     let opening = webview::open(spec, |_, _, _, _| {}, forget, cx);

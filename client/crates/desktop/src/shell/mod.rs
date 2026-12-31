@@ -162,6 +162,25 @@ pub fn sign_in(server: Url, username: String, password: String, cx: &mut App) ->
     })
 }
 
+/// `--access-login <server> <login-url>` (debug builds): runs the Cloudflare Access login window on `login_url`
+/// for `server`, prints whether the client got the cookie, and quits.
+pub fn try_access_login(server: Url, login_url: Url, cx: &mut App) {
+    let started = session::start_client(server, on_event, cx);
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let outcome = match started.await {
+            Ok((_, client)) => {
+                let result = cx.update(|cx| access::log_in(client.clone(), login_url, cx)).await;
+                let cookie = client.web_cookies().into_iter().find(|c| c.name == "CF_Authorization").map(|c| c.value);
+                format!("access login: {result:?}; CF_Authorization kept by the client: {cookie:?}; windows open: {}", cx.update(|cx| cx.windows().len()))
+            }
+            Err(e) => format!("access login: {e}"),
+        };
+        println!("{outcome}");
+        cx.update(|cx| cx.quit());
+    })
+    .detach();
+}
+
 fn remember_server(server: Url, cx: &mut App) {
     update_preferences(cx, |p| p.server = Some(server));
 }
