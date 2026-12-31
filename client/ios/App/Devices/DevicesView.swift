@@ -12,7 +12,9 @@ struct DevicesView: View {
         List {
             Section {
                 Toggle("Allow viewing", isOn: $viewing)
+                if !viewing { TrustNote() }
                 Toggle("Allow agents to look", isOn: $agents)
+                if !agents { TrustNote() }
                 ScreenShareRow(isBroadcasting: model.isBroadcasting, allowed: viewing && hub.deviceControlAllowed)
                 Button("Stop agents now", systemImage: "hand.raised", role: .destructive) { model.stopAgents() }
                     .disabled(!agents)
@@ -69,6 +71,15 @@ struct DevicesView: View {
 
     private func open(_ device: HubDevice) {
         model.open(device, control: device.input && device.allowControl)
+    }
+}
+
+/// Said before a switch is turned on: what turning it on trusts.
+private struct TrustNote: View {
+    var body: some View {
+        Text("Whoever controls your AgentHub server, or your login, can see this iPhone's screen while you share it.")
+            .font(.footnote)
+            .foregroundStyle(.orange)
     }
 }
 

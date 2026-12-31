@@ -170,9 +170,10 @@ fn wire_element(id: u32, e: &Element) -> WireElement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geometry::{OsPoint, PxSize};
+    use crate::geometry::{DisplayId, OsPoint, PxSize};
 
     const RETINA: Display = Display {
+        id: DisplayId(1),
         origin: OsPoint { x: 0.0, y: 0.0 },
         size: PxSize {
             width: 2000,

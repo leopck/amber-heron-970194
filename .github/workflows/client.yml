@@ -11,6 +11,9 @@
 # Clippy and the unit tests run in jobs of their own: a failure shows, but holds back neither packages, benchmarks nor
 # device tests. Two caches per system, each saved by one job only: debug builds by `*-tests` (restored by Clippy and the
 # device jobs), release builds by `windows` and `macos`.
+#
+# A push to the branch `capture` runs only the two `*-device`/`*-desktop` jobs that need a disposable desktop
+# (`windows-device`, `macos-desktop`): Mac runners are scarce, and everything else can run on a developer's computer.
 name: Desktop app
 on:
   push:
@@ -28,6 +31,7 @@ env:
 jobs:
   windows-clippy:
     name: Windows Clippy
+    if: github.ref_name != 'capture'
     runs-on: windows-2025
     timeout-minutes: 40
     defaults:
@@ -52,6 +56,7 @@ jobs:
 
   windows-tests:
     name: Windows tests
+    if: github.ref_name != 'capture'
     runs-on: windows-2025
     timeout-minutes: 60
     defaults:
@@ -76,6 +81,7 @@ jobs:
 
   windows:
     name: Windows app (build, package)
+    if: github.ref_name != 'capture'
     runs-on: windows-2025
     timeout-minutes: 60
     defaults:
@@ -190,6 +196,7 @@ jobs:
 
   windows-chat-tour:
     name: Windows chat tour against the stand-in server (pictures, debug build)
+    if: github.ref_name != 'capture'
     runs-on: windows-2025
     timeout-minutes: 40
     defaults:
@@ -285,6 +292,7 @@ jobs:
 
   macos-clippy:
     name: Mac Clippy
+    if: github.ref_name != 'capture'
     runs-on: macos-15
     timeout-minutes: 40
     defaults:
@@ -309,6 +317,7 @@ jobs:
 
   macos-tests:
     name: Mac tests
+    if: github.ref_name != 'capture'
     runs-on: macos-15
     timeout-minutes: 60
     defaults:
@@ -333,6 +342,7 @@ jobs:
 
   macos:
     name: Mac app (build, benchmarks)
+    if: github.ref_name != 'capture'
     runs-on: macos-15
     timeout-minutes: 60
     defaults:

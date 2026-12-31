@@ -200,10 +200,9 @@ fn build(spec: &WebWindowSpec, sender: async_channel::Sender<Request>, window: &
         })
         .with_bounds(full_window(window.viewport_size()));
     let webview = with_profile(builder, spec.profile).build_as_child(window)?;
+    // Without the handler the page could be clicked past a certificate error: then the page is not opened at all.
     #[cfg(windows)]
-    if let Err(e) = refuse_certificate_errors(&webview) {
-        log::error!("the web window may let a certificate error be clicked past: {e}");
-    }
+    refuse_certificate_errors(&webview).map_err(|e| wry::Error::WebView2Error(webview2_com::Error::WindowsError(e)))?;
     for cookie in &spec.cookies {
         webview.set_cookie(&to_wry_cookie(cookie))?;
     }

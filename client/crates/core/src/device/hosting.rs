@@ -257,6 +257,12 @@ impl Hosting {
             sessions.insert(id, session.clone());
             sessions.len() == 1
         };
+        // The device may have been blocked while the screen's size was asked for: `set_blocked` ended the sessions
+        // it saw, not this one.
+        if let Some(reason) = self.blocked() {
+            lock(&self.inner.sessions).remove(&id);
+            return Err(Error::Refused(reason));
+        }
         self.inner.outbox.send_json(&json!({"t": "session.accept", "session": id, "screen": screen}))?;
         if first {
             *lock(&self.inner.latest) = None;
@@ -267,7 +273,10 @@ impl Hosting {
             }
             // Starting may wait for the person (Android's consent): a viewer who left meanwhile found nothing to
             // stop, so capture must not go on for nobody.
-
+            if lock(&self.inner.sessions).is_empty() {
+                host.stop_capture();
+                return Ok(());
+            }
         } else {
             self.send_latest(id, &session);
         }
@@ -332,10 +341,18 @@ impl Hosting {
         if !removed {
             return;
         }
-        if now_empty && let Some(host) = self.host() {
-            self.inner.runtime.spawn_blocking(move || host.stop_capture());
+        if now_empty {
+            self.forget_screen();
         }
         self.tell_sessions();
+    }
+
+    /// Nobody watches any more: capture stops, and the last picture is not kept for whoever comes next.
+    fn forget_screen(&self) {
+        *lock(&self.inner.latest) = None;
+        if let Some(host) = self.host() {
+            self.inner.runtime.spawn_blocking(move || host.stop_capture());
+        }
     }
 
     /// Ends a session from this device: here at once, on the server when connected (a lost connection ends it
@@ -356,8 +373,8 @@ impl Hosting {
         for token in lock(&self.inner.calls).drain().map(|(_, token)| token) {
             token.cancel();
         }
-        if had_sessions && let Some(host) = self.host() {
-            self.inner.runtime.spawn_blocking(move || host.stop_capture());
+        if had_sessions {
+            self.forget_screen();
         }
         lock(&self.inner.agent).visible = None;
         self.tell_sessions();
@@ -383,9 +400,9 @@ impl Hosting {
         lock(&self.inner.calls).insert(id, token.clone());
         if is_approval {
             self.refuse_approval_after_timeout(id, token.clone());
-        } else {
-            self.agent_started(id);
         }
+        // Every call counts, the first approval question too: the device listens for Esc twice while one runs.
+        self.agent_started(id);
         let this = self.clone();
         self.inner.runtime.spawn_blocking(move || {
             let answer = host.call(call, token.clone());
@@ -652,10 +669,30 @@ mod tests {
         assert!(worst <= 8, "the viewer ends with the last frame (worst error {worst})");
     }
 
+    /// The longest a test host waits for its release before the test fails (instead of hanging the runner).
+    const RELEASE_DEADLINE: Duration = Duration::from_secs(10);
+
+    /// Waits until the test releases the host, drops its sender (the test ended), or `cancel` fires.
+    fn wait_for_release(release: &std::sync::mpsc::Receiver<()>, cancel: Option<&CancelToken>) {
+        let deadline = std::time::Instant::now() + RELEASE_DEADLINE;
+        loop {
+            match release.recv_timeout(Duration::from_millis(10)) {
+                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "the test never released the host within {RELEASE_DEADLINE:?}");
+        }
+    }
+
     /// A platform whose `start_capture` waits until released (Android asks the person first) and whose calls run
     /// until released or cancelled.
     #[derive(Default)]
     struct WaitingHost {
+        screen_asked: AtomicBool,
+        screen_release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
         start_called: AtomicBool,
         capturing: AtomicBool,
         start_release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
@@ -664,12 +701,16 @@ mod tests {
 
     impl DeviceHost for WaitingHost {
         fn screen(&self) -> Result<ScreenSize> {
+            self.screen_asked.store(true, Ordering::SeqCst);
+            if let Some(wait) = lock(&self.screen_release).take() {
+                wait_for_release(&wait, None);
+            }
             Ok(ScreenSize { width: W, height: H })
         }
         fn start_capture(&self, _: FrameSink) -> Result<()> {
             self.start_called.store(true, Ordering::SeqCst);
             if let Some(wait) = lock(&self.start_release).take() {
-                let _ = wait.recv();
+                wait_for_release(&wait, None);
             }
             self.capturing.store(true, Ordering::SeqCst);
             Ok(())
@@ -682,7 +723,7 @@ mod tests {
         }
         fn call(&self, call: Call, cancel: CancelToken) -> Result<CallAnswer> {
             if let Some(wait) = lock(&self.call_release).take() {
-                while wait.recv_timeout(Duration::from_millis(10)).is_err() && !cancel.is_cancelled() {}
+                wait_for_release(&wait, Some(&cancel));
             }
             match call {
                 Call::Approve { .. } => Ok(CallAnswer::Approval(!cancel.is_cancelled())),
@@ -709,12 +750,12 @@ mod tests {
         let host = Arc::new(WaitingHost { start_release: Mutex::new(Some(wait)), ..WaitingHost::default() });
         hosting.set_host(Some(host.clone()));
         let accepting = hosting.clone();
-        let accepted = std::thread::spawn(move || accepting.accept(7, "Viewer".into(), false));
+        let accepted = tokio::task::spawn_blocking(move || accepting.accept(7, "Viewer".into(), false));
         until("capture to be asked for", || host.start_called.load(Ordering::SeqCst)).await;
         hosting.on_closed(7);
         tokio::time::sleep(Duration::from_millis(100)).await;
         release.send(()).unwrap();
-        accepted.join().unwrap().unwrap();
+        tokio::time::timeout(RELEASE_DEADLINE, accepted).await.expect("accept ended").unwrap().unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!host.capturing.load(Ordering::SeqCst), "nobody watches: capture must not run");
     }
@@ -726,8 +767,16 @@ mod tests {
         let host = Arc::new(WaitingHost { call_release: Mutex::new(Some(wait)), ..WaitingHost::default() });
         hosting.set_host(Some(host));
         hosting.on_call(1, Ok(Call::Approve { agent: "a".into(), task: "t".into() }));
-        until("the agent to show", || hosting.sessions().iter().any(|s| s.kind == SessionKind::Agent)).await;
+        let mut shown = false;
+        for _ in 0..100 {
+            shown = hosting.sessions().iter().any(|s| s.kind == SessionKind::Agent);
+            if shown {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         release.send(()).unwrap();
+        assert!(shown, "while the question is open, an agent is on the device");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -756,5 +805,32 @@ mod tests {
 
         hosting.set_blocked(None);
         hosting.accept(10, "Viewer".into(), false).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_last_picture_is_forgotten_when_the_last_viewer_leaves() {
+        let (hosting, _host, sink, mut messages) = hosting_with_session(false);
+        push(&sink, &screen(&[1]), &[Rect::new(0, 0, W, H)]);
+        next_picture(&mut messages).await;
+        assert!(lock(&hosting.inner.latest).is_some());
+        hosting.on_closed(7);
+        assert!(lock(&hosting.inner.latest).is_none(), "no old picture waits for the next viewer");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_viewer_accepted_while_the_device_was_being_blocked_is_refused() {
+        let (hosting, _messages) = bare_hosting();
+        let (release, wait) = std::sync::mpsc::channel();
+        let host = Arc::new(WaitingHost { screen_release: Mutex::new(Some(wait)), ..WaitingHost::default() });
+        hosting.set_host(Some(host.clone()));
+        let accepting = hosting.clone();
+        let accepted = tokio::task::spawn_blocking(move || accepting.accept(7, "Viewer".into(), false));
+        until("the screen's size to be asked for", || host.screen_asked.load(Ordering::SeqCst)).await;
+        hosting.set_blocked(Some("This phone is locked".into()));
+        release.send(()).unwrap();
+        let refused = tokio::time::timeout(RELEASE_DEADLINE, accepted).await.expect("accept ended").unwrap();
+        assert!(matches!(&refused, Err(Error::Refused(reason)) if reason == "This phone is locked"), "{refused:?}");
+        assert!(hosting.sessions().is_empty());
+        assert!(!host.start_called.load(Ordering::SeqCst), "capture never started");
     }
 }

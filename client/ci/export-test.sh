@@ -68,6 +68,7 @@ home_network_named_in_a_binary() {
   printf 'x\000 %s.%s \000' 192.168.77 9 >"$1/server/dump.bin"
   printf 'example 192.168.77.1\n' >"$1/client/src/example.txt"
 }
+private_address_behind_an_example() { printf 'hosts %s,%s.%s\n' 10.0.2.2 10.9.8 7 >"$1/client/src/hosts.txt"; }
 unlisted_private_address() { printf 'server = "http://%s.%s:3000"\n' 10.9.8 7 >"$1/client/src/config.rs"; }
 listed_address_in_this_computers_network() {
   local own network
@@ -93,6 +94,7 @@ check binary-file-searched "private word" binary_with_private_word
 check invalid-utf8-searched "private word" invalid_byte_with_private_word
 check home-network-from-binary "home network" home_network_named_in_a_binary
 check private-address "not a listed example" unlisted_private_address
+check address-behind-an-example "not a listed example" private_address_behind_an_example
 check this-computers-network "this computer's network" listed_address_in_this_computers_network
 check unlisted-binary "not UTF-8 text and not on the list of binary files" unlisted_picture
 check login-cookie "AgentHub login cookie" login_cookie

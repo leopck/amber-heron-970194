@@ -61,12 +61,16 @@ impl Overlay for DesktopOverlay {
 
     fn agents_stopped(&self, reason: StopReason) {
         // At once on this thread, even while the UI thread is busy: the server withdraws the agents' approvals, and
-        // Esc twice also ends the viewers' control.
+        // Esc twice and macOS's Stop Sharing also end the viewers' sessions.
         match reason {
-            StopReason::EscapeTwice => self.stopper.stop_everything(),
+            StopReason::EscapeTwice | StopReason::SharingStopped => self.stopper.stop_everything(),
             _ => self.stopper.stop(),
         }
         self.send(OverlayRequest::Stopped(reason));
+    }
+
+    fn viewers_lost(&self) {
+        self.stopper.end_viewer_sessions();
     }
 
     fn sessions_changed(&self, sessions: &[SessionInfo]) {
@@ -224,12 +228,15 @@ impl OverlayState {
 }
 
 const TOOK_OVER_NOTICE: &str = "You took over, so the agent stopped. It must ask again before it uses this computer.";
+const SHARING_STOPPED_NOTICE: &str =
+    "You stopped sharing the screen, so everyone watching was disconnected and the agents stopped. They must ask again.";
 
 /// What the indicator says after the device stopped the agents for `reason`.
 pub fn stopped_notice(reason: StopReason) -> &'static str {
     match reason {
         StopReason::PersonMoved | StopReason::PersonTyped => TOOK_OVER_NOTICE,
         StopReason::EscapeTwice | StopReason::Cancelled => STOPPED_NOTICE,
+        StopReason::SharingStopped => SHARING_STOPPED_NOTICE,
     }
 }
 

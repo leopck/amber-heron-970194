@@ -21,6 +21,12 @@ struct SignInView: View {
                         .accessibilityIdentifier("server")
                 } header: {
                     Text("Your AgentHub")
+                } footer: {
+                    if let url = try? ServerAddress.parse(server), ServerAddress.isUnencrypted(url) {
+                        Label("Plain http: your password crosses your network unencrypted. Use https if you can.",
+                              systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                    }
                 }
                 Section {
                     TextField("Username", text: $username)

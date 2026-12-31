@@ -15,6 +15,7 @@ import android.view.accessibility.AccessibilityWindowInfo
 import androidx.core.content.ContextCompat
 import com.agenthub.kit.control.DeviceStep
 import com.agenthub.kit.control.DisplayPoint
+import com.agenthub.kit.control.ForegroundApp
 import com.agenthub.kit.control.GlobalAction
 import com.agenthub.kit.control.HumanTouchGuard
 import com.agenthub.kit.control.NodeFacts
@@ -238,13 +239,14 @@ class ControlService : AccessibilityService() {
     }
 
     /** The app in front, for the agent and for confirmations. */
-    fun foregroundApp(): String? {
-        val pkg = rootInActiveWindow?.packageName?.toString() ?: return null
-        return try {
+    fun foregroundApp(): ForegroundApp {
+        val pkg = rootInActiveWindow?.packageName?.toString() ?: return ForegroundApp(null, null)
+        val name = try {
             packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
         } catch (_: android.content.pm.PackageManager.NameNotFoundException) {
             pkg
         }
+        return ForegroundApp(name, pkg)
     }
 
     fun focusedEditable(): AccessibilityNodeInfo? = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }

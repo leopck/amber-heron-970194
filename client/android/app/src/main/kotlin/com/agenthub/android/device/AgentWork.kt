@@ -66,6 +66,9 @@ class AgentWork(private val context: Context) {
         val service = ControlService.require()
         val listed = elements.take(ElementFilter.MAX_ELEMENTS)
         val planner = AgentActionPlanner(geometry) { id -> listed.firstOrNull { it.id == id }?.bounds?.centre ?: throw UnknownElementException(id) }
+        // Every action is planned before anything runs: an unknown element or key, or a control character in typed
+        // text, refuses the whole act.
+        val plans = call.actions.map(planner::plan)
         val risks = ActRisks(call.actions, call.confirm)
         val allowed = HashSet<String>()
         val recognised = risks.all(planner, freshElements(service, geometry), service.foregroundApp())
@@ -75,19 +78,18 @@ class AgentWork(private val context: Context) {
         }
         val startedAtMs = SystemClock.uptimeMillis()
         var note: String? = null
-        for ((index, action) in call.actions.withIndex()) {
+        for (index in call.actions.indices) {
             if (cancelled()) { note = "Withdrawn after ${index} of ${call.actions.size} steps"; break }
             if (personTookOverAtMs > startedAtMs) { note = "Stopped after ${index} of ${call.actions.size} steps: the person touched the phone"; break }
             // The screen may have changed since the batch was checked (an app opened, a button appeared): look again
             // just before a press, and ask if it needs the person now.
             val now = if (risks.presses(index)) freshElements(service, geometry) else emptyList()
-            risks.risk(index, planner, now, service.foregroundApp())?.let { line ->
-                if (line !in allowed) {
-                    askToAct(listOf(line), agentText = null, stepsRan = index > 0, cancelled)
-                    allowed += line
-                }
+            val asked = risks.risks(index, planner, now, service.foregroundApp()).filter { it !in allowed }
+            if (asked.isNotEmpty()) {
+                askToAct(asked, agentText = null, stepsRan = index > 0, cancelled)
+                allowed += asked
             }
-            planner.plan(action).forEach(service::perform)
+            plans[index].forEach(service::perform)
         }
         waitUntilSettled(service)
         return screenAnswer(geometry, call.edge, note)
@@ -157,7 +159,7 @@ class AgentWork(private val context: Context) {
         val found = ElementFilter.select(nodes, geometry.display)
         elements = found
         return CallAnswer.Screen(
-            app = service.foregroundApp(),
+            app = service.foregroundApp().name,
             title = null,
             screen = geometry.capture,
             elements = found.take(ElementFilter.MAX_ELEMENTS).map { it.toAnswer(geometry) },
