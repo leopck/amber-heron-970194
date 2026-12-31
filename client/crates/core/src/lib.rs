@@ -3,6 +3,7 @@ pub mod api;
 mod client;
 pub mod config;
 mod device;
+mod download;
 pub mod error;
 pub mod event;
 pub mod host;
@@ -25,7 +26,7 @@ uniffi::setup_scaffolding!("agenthub");
 
 pub use client::Client;
 pub use config::{Capability, ClientConfig, DeviceInfo, Platform, PushRegistration, PushTarget};
-pub use device::{DeviceLink, RemoteScreen};
+pub use device::{AgentStopper, DeviceLink, RemoteScreen};
 pub use error::{Error, Result};
 pub use event::{AssistEvent, ConnectionState, ConversationChange, Event, PartRef, SessionEvent, TurnChange};
 pub use host::{

@@ -2,7 +2,6 @@ package com.agenthub.android.ui
 
 import android.annotation.SuppressLint
 import android.content.Intent
-import android.net.Uri
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -17,6 +16,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -99,11 +99,19 @@ fun AccessLoginScreen(core: CoreApi, url: String) {
     }
 }
 
+/** Removes every cookie of the app's web views (the login among them). */
+fun clearWebLogin() {
+    CookieManager.getInstance().removeAllCookies(null)
+    CookieManager.getInstance().flush()
+}
+
 @SuppressLint("SetJavaScriptEnabled") // The House is the person's own server's web app.
 @Composable
 private fun ServerWebView(core: CoreApi, url: String, modifier: Modifier, onPageCookies: ((String) -> Unit)?) {
     val app = androidx.compose.ui.platform.LocalContext.current.app
     val server = app.settings.server
+    // The login lives in the Keystore through the core; the web view's copy of it goes when the view does.
+    DisposableEffect(Unit) { onDispose { clearWebLogin() } }
     AndroidView(
         modifier = modifier.fillMaxSize(),
         factory = { context ->
@@ -116,14 +124,19 @@ private fun ServerWebView(core: CoreApi, url: String, modifier: Modifier, onPage
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
                 webViewClient = object : WebViewClient() {
+                    /** Only http(s); the House stays on the server and other web pages open in the browser. */
                     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                         val target = request.url.toString()
-                        if (onPageCookies != null || server == null || server.isSameOrigin(target)) return false
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)))
+                        val scheme = request.url.scheme?.lowercase()
+                        if (scheme != "https" && scheme != "http") return true
+                        if (onPageCookies != null || server?.isSameOrigin(target) == true) return false
+                        context.startActivity(Intent(Intent.ACTION_VIEW, request.url))
                         return true
                     }
 
+                    // The Access cookie counts only once the login has led back to the server itself.
                     override fun onPageFinished(view: WebView, finishedUrl: String) {
+                        if (server?.isSameOrigin(finishedUrl) != true) return
                         onPageCookies?.invoke(CookieManager.getInstance().getCookie(finishedUrl).orEmpty())
                     }
                 }

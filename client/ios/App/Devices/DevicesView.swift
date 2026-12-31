@@ -14,6 +14,8 @@ struct DevicesView: View {
                 Toggle("Allow viewing", isOn: $viewing)
                 Toggle("Allow agents to look", isOn: $agents)
                 ScreenShareRow(isBroadcasting: model.isBroadcasting, allowed: viewing)
+                Button("Stop agents now", systemImage: "hand.raised", role: .destructive) { model.stopAgents() }
+                    .disabled(!agents)
             } header: {
                 Text("This \(UIDevice.current.model)")
             } footer: {

@@ -38,3 +38,6 @@ AGENTHUB_KEYCHAIN_GROUP = $(AGENTHUB_BUNDLE_ID).shared
 AGENTHUB_PUSH = NO
 
 #include? "Local.xcconfig"
+
+// The Rust core is built for arm64 simulators only (Apple silicon Macs, GitHub's macOS runners).
+EXCLUDED_ARCHS[sdk=iphonesimulator*] = x86_64

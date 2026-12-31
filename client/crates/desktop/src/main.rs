@@ -5,6 +5,7 @@ mod chat;
 mod images;
 mod metrics;
 mod pictures;
+mod shell;
 mod theme;
 
 use std::{path::PathBuf, process::ExitCode};

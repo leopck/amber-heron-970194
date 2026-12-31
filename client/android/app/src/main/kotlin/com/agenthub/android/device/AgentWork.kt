@@ -49,44 +49,68 @@ class AgentWork(private val context: Context) {
         personTookOverAtMs = atMs
     }
 
-    fun run(call: Call, geometry: CaptureGeometry, cancelled: () -> Boolean): CallAnswer = when (call) {
-        is Call.Look -> screenAnswer(geometry, call.edge, note = null)
-        is Call.Act -> act(call, geometry, cancelled)
-        is Call.Show -> show(call, geometry)
-        is Call.Approve -> CallAnswer.Approval(approve(call, cancelled))
+    /** One call at a time (Gates.injection), so no earlier call's steps run while a later one asks the person. */
+    fun run(call: Call, geometry: CaptureGeometry, cancelled: () -> Boolean): CallAnswer = Gates.injection.oneCallAtATime {
+        when (call) {
+            is Call.Look -> screenAnswer(geometry, call.edge, note = null)
+            is Call.Act -> act(call, geometry, cancelled)
+            is Call.Show -> show(call, geometry)
+            is Call.Approve -> CallAnswer.Approval(approve(call, cancelled))
+        }
     }
 
     private fun act(call: Call.Act, geometry: CaptureGeometry, cancelled: () -> Boolean): CallAnswer {
         val service = ControlService.require()
         val known = elements
         val planner = AgentActionPlanner(geometry) { id -> known.firstOrNull { it.id == id }?.bounds?.centre ?: throw UnknownElementException(id) }
-        val recognised = recognisedPresses(call.actions, planner, known, service.foregroundApp())
+        val allowed = HashSet<String>()
+        val recognised = known.let { elements -> call.actions.mapNotNull { risky(it, planner, elements, service) } }.distinct()
         if (recognised.isNotEmpty() || call.confirm != null) {
-            val question = ActQuestion.of(recognised, call.confirm)
-            val sections = buildList {
-                if (question.deviceSees.isNotEmpty()) add(Prompts.DEVICE_SEES_HEADING to question.deviceSees.joinToString("\n"))
-                question.agentSays?.let { add(Prompts.AGENT_SAYS_HEADING to it) }
-            }
-            if (!AgentPrompts.ask(context, PromptContent(Prompts.ACT_TITLE, sections, Prompts.ACT_FOOTNOTE), cancelled)) {
-                throw AgentRefusedException("The person on the phone refused these steps")
-            }
+            askToAct(recognised, call.confirm, cancelled)
+            allowed += recognised
         }
         val startedAtMs = SystemClock.uptimeMillis()
         var note: String? = null
         for ((index, action) in call.actions.withIndex()) {
             if (cancelled()) { note = "Withdrawn after ${index} of ${call.actions.size} steps"; break }
             if (personTookOverAtMs > startedAtMs) { note = "Stopped after ${index} of ${call.actions.size} steps: the person touched the phone"; break }
+            // The screen may have changed since the batch was checked (an app opened, a button appeared): look again
+            // just before a press or Enter, and ask if it is consequential now.
+            risky(action, planner, freshElements(service, geometry), service)?.let { line ->
+                if (line !in allowed) {
+                    askToAct(listOf(line), agentText = null, cancelled)
+                    allowed += line
+                }
+            }
             planner.plan(action).forEach(service::perform)
         }
         waitUntilSettled(service)
         return screenAnswer(geometry, call.edge, note)
     }
 
-    /** "Press “Pay” in Shop" for every click on a button whose label the phone recognises as consequential. */
-    private fun recognisedPresses(actions: List<AgentAction>, planner: AgentActionPlanner, known: List<ScreenElement>, app: String?): List<String> =
-        actions.filterIsInstance<AgentAction.Click>().mapNotNull { click ->
-            ElementFilter.consequentialLabelAt(known, planner.point(click.at))?.let { Prompts.pressButton(it, app) }
-        }.distinct()
+    private fun askToAct(recognised: List<String>, agentText: String?, cancelled: () -> Boolean) {
+        val question = ActQuestion.of(recognised, agentText)
+        val sections = buildList {
+            if (question.deviceSees.isNotEmpty()) add(Prompts.DEVICE_SEES_HEADING to question.deviceSees.joinToString("\n"))
+            question.agentSays?.let { add(Prompts.AGENT_SAYS_HEADING to it) }
+        }
+        if (!AgentPrompts.ask(context, PromptContent(Prompts.ACT_TITLE, sections, Prompts.ACT_FOOTNOTE), cancelled)) {
+            throw AgentRefusedException("The person on the phone refused these steps")
+        }
+    }
+
+    /**
+     * What the phone itself recognises as consequential in one action: a press on a button labelled send, buy, pay,
+     * publish, delete and the like, or the keyboard's Enter, which sends in many apps.
+     */
+    private fun risky(action: AgentAction, planner: AgentActionPlanner, elements: List<ScreenElement>, service: ControlService): String? = when (action) {
+        is AgentAction.Click -> ElementFilter.consequentialLabelAt(elements, planner.point(action.at))?.let { Prompts.pressButton(it, service.foregroundApp()) }
+        is AgentAction.Key -> if (action.keys.trim().lowercase() in ENTER_KEYS) Prompts.pressEnter(service.foregroundApp()) else null
+        else -> null
+    }
+
+    private fun freshElements(service: ControlService, geometry: CaptureGeometry): List<ScreenElement> =
+        ElementFilter.select(service.readNodes().first, geometry.display)
 
     private fun waitUntilSettled(service: ControlService) {
         val startMs = SystemClock.uptimeMillis()
@@ -192,6 +216,7 @@ class AgentWork(private val context: Context) {
     }
 
     private companion object {
+        val ENTER_KEYS = setOf("enter", "return")
         const val JPEG_QUALITY = 70
         const val SCREENSHOT_TIMEOUT_S = 5L
         const val SCREENSHOT_INTERVAL_MS = 350L

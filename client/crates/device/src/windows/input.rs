@@ -11,7 +11,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
 
 use super::display::{PhysicalPixels, virtual_desktop};
-use super::elevation::{self, InputRefusal};
+use super::input_target::{self, InputRefusal};
 use super::geometry::{PixelRect, horizontal_wheel_data, normalized_point, vertical_wheel_data};
 use super::keys::scan_code;
 use super::takeover::INJECTED_MARK;
@@ -42,9 +42,9 @@ fn check_targets(events: &[OsInput]) -> Result<(), InputRefusal> {
     for event in events {
         match event {
             OsInput::Move(_) => {}
-            OsInput::Button { at, .. } | OsInput::Wheel { at, .. } => elevation::check_pointer_target(pixel_point(*at))?,
+            OsInput::Button { at, .. } | OsInput::Wheel { at, .. } => input_target::check_pointer_target(pixel_point(*at))?,
             OsInput::Key { .. } | OsInput::Text(_) if !keyboard_checked => {
-                elevation::check_keyboard_target()?;
+                input_target::check_keyboard_target()?;
                 keyboard_checked = true;
             }
             OsInput::Key { .. } | OsInput::Text(_) => {}

@@ -5,6 +5,7 @@ use std::ffi::c_void;
 use std::ptr::{self, NonNull};
 use std::time::{Duration, Instant};
 
+use objc2_app_kit::NSWorkspace;
 use objc2_application_services::{
     AXCopyMultipleAttributeOptions, AXError, AXUIElement, AXValue, AXValueType,
 };
@@ -13,7 +14,7 @@ use objc2_core_foundation::{
 };
 
 use crate::elements::{RawElement, Role};
-use crate::error::Result;
+use crate::error::{DeviceError, Result};
 use crate::geometry::{Display, OsRect};
 use crate::platform::{Focus, Foreground};
 
@@ -24,11 +25,8 @@ const TIME_LIMIT: Duration = Duration::from_millis(400);
 const MESSAGING_TIMEOUT_S: f32 = 0.25;
 
 pub(super) fn foreground(display: &Display, limit: usize) -> Result<Foreground> {
-    // SAFETY: creating the system-wide element and setting this process's timeout have no preconditions.
-    let system = unsafe { AXUIElement::new_system_wide() };
-    unsafe { system.set_messaging_timeout(MESSAGING_TIMEOUT_S) };
     let names = Names::new();
-    let Some(app) = attribute(&system, &names.focused_application).and_then(as_element) else {
+    let Some(app) = focused_app(&names)? else {
         return Ok(Foreground::default());
     };
     let window = attribute(&app, &names.focused_window).and_then(as_element);
@@ -62,11 +60,8 @@ pub(super) fn foreground(display: &Display, limit: usize) -> Result<Foreground> 
 }
 
 pub(super) fn focus() -> Result<Focus> {
-    // SAFETY: as in `foreground`.
-    let system = unsafe { AXUIElement::new_system_wide() };
-    unsafe { system.set_messaging_timeout(MESSAGING_TIMEOUT_S) };
     let names = Names::new();
-    let Some(app) = attribute(&system, &names.focused_application).and_then(as_element) else {
+    let Some(app) = focused_app(&names)? else {
         return Ok(Focus::default());
     };
     let default_button = attribute(&app, &names.focused_window)
@@ -89,6 +84,45 @@ pub(super) fn focus() -> Result<Focus> {
         default_button,
         focused_button,
     })
+}
+
+/// The app with the keyboard focus. The system-wide element's AXFocusedApplication can come back empty while an app
+/// is active and answers fine itself (it did on GitHub's virtual Macs), so then the frontmost app according to
+/// NSWorkspace is asked directly.
+fn focused_app(names: &Names) -> Result<Option<CFRetained<AXUIElement>>> {
+    // SAFETY: creating the system-wide element and setting this process's timeout have no preconditions.
+    let system = unsafe { AXUIElement::new_system_wide() };
+    unsafe { system.set_messaging_timeout(MESSAGING_TIMEOUT_S) };
+    let error = match attribute_or_error(&system, &names.focused_application) {
+        Ok(value) => return Ok(as_element(value)),
+        Err(error) => error,
+    };
+    let Some(pid) = NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .map(|app| app.processIdentifier())
+    else {
+        return match error {
+            AXError::NoValue => Ok(None),
+            error => Err(DeviceError::os(
+                "AXFocusedApplication",
+                format!("AXError {}", error.0),
+            )),
+        };
+    };
+    // SAFETY: creating an element for a process id has no preconditions.
+    let app = unsafe { AXUIElement::new_application(pid) };
+    unsafe { app.set_messaging_timeout(MESSAGING_TIMEOUT_S) };
+    Ok(Some(app))
+}
+
+/// The system-wide AXFocusedApplication read as it is, for the live tests to report.
+#[cfg(test)]
+pub(super) fn system_wide_focus() -> std::result::Result<(), i32> {
+    // SAFETY: as in `focused_app`.
+    let system = unsafe { AXUIElement::new_system_wide() };
+    attribute_or_error(&system, &CFString::from_static_str("AXFocusedApplication"))
+        .map(drop)
+        .map_err(|e| e.0)
 }
 
 fn label_of(element: &AXUIElement, names: &Names) -> Option<String> {
@@ -326,14 +360,24 @@ fn intersect(a: OsRect, b: OsRect) -> Option<OsRect> {
     })
 }
 
+/// An attribute's value; `None` when the element has none or does not answer.
 fn attribute(element: &AXUIElement, name: &CFString) -> Option<CFRetained<CFType>> {
+    attribute_or_error(element, name).ok()
+}
+
+fn attribute_or_error(
+    element: &AXUIElement,
+    name: &CFString,
+) -> std::result::Result<CFRetained<CFType>, AXError> {
     let mut value: *const CFType = ptr::null();
     // SAFETY: `value` is a valid out pointer; on success it holds a +1 reference that `from_raw` takes over.
     let error = unsafe { element.copy_attribute_value(name, NonNull::from(&mut value)) };
     if error != AXError::Success {
-        return None;
+        return Err(error);
     }
-    NonNull::new(value.cast_mut()).map(|v| unsafe { CFRetained::from_raw(v) })
+    NonNull::new(value.cast_mut())
+        .map(|v| unsafe { CFRetained::from_raw(v) })
+        .ok_or(AXError::NoValue)
 }
 
 /// Several attributes in one message; a missing one is `None`.

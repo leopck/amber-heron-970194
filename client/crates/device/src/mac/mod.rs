@@ -11,6 +11,9 @@ mod permissions;
 mod watch;
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use objc2_core_media::CMClock;
 
 use crate::error::Result;
 use crate::geometry::Display;
@@ -19,14 +22,35 @@ use crate::platform::{
     PersonInput, PersonWatch, Platform,
 };
 
+/// The CGWindowIDs to leave out of every capture, asked for when a capture starts.
+pub(crate) type ExcludedWindows = Box<dyn Fn() -> Vec<u32> + Send + Sync>;
+
+/// The `Instant` of a moment given in host time units (mach_absolute_time), as ScreenCaptureKit reports it.
+pub(super) fn instant_at_host_time(host_time: u64) -> Instant {
+    // SAFETY: CoreMedia's host time clock and conversion take no pointers.
+    let then = unsafe { CMClock::make_host_time_from_system_units(host_time).seconds() };
+    instant_at_host_seconds(then)
+}
+
+/// The `Instant` of a moment given in host time seconds, as `CACurrentMediaTime` gives it.
+pub(super) fn instant_at_host_seconds(then: f64) -> Instant {
+    // SAFETY: as above.
+    let now_seconds = unsafe { CMClock::host_time_clock().time().seconds() };
+    let now = Instant::now();
+    let ago = Duration::from_secs_f64((now_seconds - then).max(0.0));
+    now.checked_sub(ago).unwrap_or(now)
+}
+
 pub(crate) struct MacPlatform {
     injector: Mutex<input::Injector>,
+    excluded_windows: ExcludedWindows,
 }
 
 impl MacPlatform {
-    pub fn new() -> Self {
+    pub fn new(excluded_windows: ExcludedWindows) -> Self {
         Self {
             injector: Mutex::new(input::Injector::default()),
+            excluded_windows,
         }
     }
 }
@@ -49,7 +73,11 @@ impl Platform for MacPlatform {
         display: &Display,
         frames: Arc<dyn FrameReceiver>,
     ) -> Result<Box<dyn CaptureStream>> {
-        Ok(Box::new(capture::MacCapture::start(display, frames)?))
+        Ok(Box::new(capture::MacCapture::start(
+            display,
+            &(self.excluded_windows)(),
+            frames,
+        )?))
     }
 
     fn inject(&self, events: &[OsInput]) -> Result<()> {

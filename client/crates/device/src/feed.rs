@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use agenthub_core::host::FrameSink;
 use agenthub_core::screen::Frame;
 
+use crate::clock::{Clock, SystemClock};
 use crate::error::{DeviceError, Result, StopReason};
 use crate::geometry::Display;
 use crate::interrupt::Interrupt;
@@ -40,11 +41,11 @@ impl Capture {
 }
 
 /// Where the platform delivers frames.
-#[derive(Default)]
 struct Frames {
     newest: Mutex<Newest>,
     arrived: Condvar,
     viewer: Mutex<Option<FrameSink>>,
+    clock: Arc<dyn Clock>,
 }
 
 #[derive(Default)]
@@ -59,24 +60,27 @@ impl FrameReceiver for Frames {
             sink.push(&frame.frame());
         }
         let mut newest = self.newest.lock().unwrap_or_else(PoisonError::into_inner);
+        // When the change was on the display, if the system says, rather than when it arrived here.
+        newest.changed_at = Some(frame.displayed_at().unwrap_or_else(|| self.clock.now()));
         newest.frame = Some(frame);
-        newest.changed_at = Some(Instant::now());
         self.arrived.notify_all();
     }
 }
 
 impl ScreenFeed {
     pub fn new(platform: Arc<dyn Platform>) -> Arc<Self> {
-        Self::with_linger(platform, LINGER)
+        Self::with(platform, LINGER, Arc::new(SystemClock))
     }
 
-    pub fn with_linger(platform: Arc<dyn Platform>, linger: Duration) -> Arc<Self> {
-        Arc::new(Self {
-            platform,
-            frames: Arc::default(),
-            capture: Mutex::default(),
-            linger,
-        })
+    /// A feed that keeps capturing `linger` after the last call and times settling with `clock`.
+    pub fn with(platform: Arc<dyn Platform>, linger: Duration, clock: Arc<dyn Clock>) -> Arc<Self> {
+        let frames = Frames {
+            newest: Mutex::default(),
+            arrived: Condvar::new(),
+            viewer: Mutex::default(),
+            clock,
+        };
+        Arc::new(Self { platform, frames: Arc::new(frames), capture: Mutex::default(), linger })
     }
 
     pub fn start_viewer(&self, sink: FrameSink) -> Result<()> {
@@ -157,13 +161,10 @@ impl ScreenFeed {
         }
     }
 
-    /// Waits until no frame arrived for `rule.quiet`, counting from `since`, but not longer than `rule.longest`.
-    pub fn wait_settled(
-        &self,
-        since: Instant,
-        rule: SettleRule,
-        interrupt: &Interrupt,
-    ) -> Result<Settled, StopReason> {
+    /// Waits until no frame arrived for `rule.quiet`, counting from now, but not longer than `rule.longest`.
+    pub fn wait_settled(&self, rule: SettleRule, interrupt: &Interrupt) -> Result<Settled, StopReason> {
+        let clock = &self.frames.clock;
+        let since = clock.now();
         let deadline = since + rule.longest;
         loop {
             interrupt.check()?;
@@ -174,14 +175,14 @@ impl ScreenFeed {
                 .unwrap_or_else(PoisonError::into_inner)
                 .changed_at;
             let quiet_until = changed_at.map_or(since, |changed| changed.max(since)) + rule.quiet;
-            let now = Instant::now();
+            let now = clock.now();
             if now >= quiet_until {
                 return Ok(Settled::Quiet);
             }
             if now >= deadline {
                 return Ok(Settled::StillChanging);
             }
-            interrupt.sleep(quiet_until.min(deadline) - now)?;
+            clock.sleep(quiet_until.min(deadline) - now, interrupt)?;
         }
     }
 

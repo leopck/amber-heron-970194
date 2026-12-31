@@ -28,8 +28,10 @@ pub struct DesktopHost {
 impl DesktopHost {
     #[cfg(target_os = "macos")]
     pub fn new(overlay: Arc<dyn Overlay>) -> Result<Self> {
+        let windows = Arc::clone(&overlay);
+        let platform = crate::mac::MacPlatform::new(Box::new(move || windows.excluded_windows()));
         Ok(Self::with_platform(
-            Arc::new(crate::mac::MacPlatform::new()),
+            Arc::new(platform),
             overlay,
             ScreenFeed::new,
             Timing::STANDARD,

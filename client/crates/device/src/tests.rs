@@ -321,6 +321,10 @@ impl Overlay for FakeOverlay {
     }
 
     fn sessions_changed(&self, _: &[SessionInfo]) {}
+
+    fn excluded_windows(&self) -> Vec<u32> {
+        Vec::new()
+    }
 }
 
 // ---------------------------------------------------------------- helpers
@@ -352,6 +356,10 @@ struct Setup {
 }
 
 fn setup(answer: Answer) -> Setup {
+    setup_with(answer, TIMING)
+}
+
+fn setup_with(answer: Answer, timing: Timing) -> Setup {
     let platform = FakePlatform::new(mail_window());
     let overlay = FakeOverlay::new(answer);
     let feed = |p| ScreenFeed::with_linger(p, Duration::from_millis(50));
@@ -359,7 +367,7 @@ fn setup(answer: Answer) -> Setup {
         Arc::new(Shared(Arc::clone(&platform))),
         Arc::clone(&overlay) as _,
         feed,
-        TIMING,
+        timing,
     );
     Setup {
         platform,
@@ -517,8 +525,10 @@ fn act_runs_every_step_in_order() {
 
 #[test]
 fn act_answers_only_after_the_screen_stopped_changing() {
-    let setup = setup(Answer::Allow);
-    let changing_for = Duration::from_millis(150);
+    // A quiet time far above the gaps between changes, so a slow machine's scheduling cannot fake a settled screen.
+    let settle = SettleRule { quiet: Duration::from_millis(150), longest: Duration::from_secs(2) };
+    let setup = setup_with(Answer::Allow, Timing { settle, ..TIMING });
+    let changing_for = Duration::from_millis(300);
     let last_change = Arc::new(Mutex::new(None::<Instant>));
     let (platform, last) = (Arc::clone(&setup.platform), Arc::clone(&last_change));
     setup.platform.react_to_input(move |_| {
@@ -528,7 +538,7 @@ fn act_answers_only_after_the_screen_stopped_changing() {
             while start.elapsed() < changing_for {
                 platform.change_screen();
                 *last.lock().unwrap() = Some(Instant::now());
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(2));
             }
         });
     });
@@ -547,7 +557,7 @@ fn act_answers_only_after_the_screen_stopped_changing() {
         "the act answered while the screen still changed"
     );
     assert!(
-        answered.duration_since(last_change) >= SETTLE.quiet,
+        answered.duration_since(last_change) >= settle.quiet,
         "answered {:?} after the last change",
         answered.duration_since(last_change)
     );
@@ -556,14 +566,16 @@ fn act_answers_only_after_the_screen_stopped_changing() {
 
 #[test]
 fn act_stops_waiting_for_a_screen_that_keeps_changing_and_says_so() {
-    let setup = setup(Answer::Allow);
+    // A quiet time far above the gaps between changes, so a slow machine's scheduling cannot fake a settled screen.
+    let settle = SettleRule { quiet: Duration::from_millis(150), longest: Duration::from_millis(400) };
+    let setup = setup_with(Answer::Allow, Timing { settle, ..TIMING });
     let platform = Arc::clone(&setup.platform);
     let stop = Arc::new(AtomicUsize::new(0));
     let stop_changes = Arc::clone(&stop);
     let changes = thread::spawn(move || {
         while stop_changes.load(Ordering::SeqCst) == 0 {
             platform.change_screen();
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(2));
         }
     });
     let started = Instant::now();
@@ -577,7 +589,7 @@ fn act_stops_waiting_for_a_screen_that_keeps_changing_and_says_so() {
     stop.store(1, Ordering::SeqCst);
     changes.join().unwrap();
     assert!(
-        started.elapsed() >= SETTLE.longest && started.elapsed() < PROMPTLY,
+        started.elapsed() >= settle.longest && started.elapsed() < PROMPTLY,
         "answered after {:?}",
         started.elapsed()
     );

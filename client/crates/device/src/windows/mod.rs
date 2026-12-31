@@ -22,13 +22,13 @@ mod display;
 #[cfg(windows)]
 mod duplication;
 #[cfg(windows)]
-mod elevation;
-#[cfg(windows)]
 mod graphics_capture;
 #[cfg(windows)]
 mod hooks;
 #[cfg(windows)]
 mod input;
+#[cfg(windows)]
+mod input_target;
 #[cfg(windows)]
 mod process;
 #[cfg(windows)]

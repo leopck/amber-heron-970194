@@ -3,6 +3,7 @@ package com.agenthub.android.core
 import android.content.Context
 import com.agenthub.core.CoreException as HubError
 import com.agenthub.core.HubAccount
+import com.agenthub.core.HubAccountChoice
 import com.agenthub.core.HubAssistEvent
 import com.agenthub.core.HubAttachment
 import com.agenthub.core.HubClient
@@ -99,7 +100,10 @@ class CoreBridge private constructor(
     override suspend fun earlierTurns(conversationId: String, beforeTurnId: String): TurnPage =
         call { client.earlierTurns(conversationId, beforeTurnId).toKit() }
     override suspend fun send(conversationId: String, prompt: String, accounts: List<Account>, attachmentIds: List<String>): Turn =
-        call { client.send(conversationId, prompt, accounts.map { it.id }, attachmentIds).toKit(TurnChange.Replaced) }
+        call {
+            val choices = accounts.map { HubAccountChoice(account = it.id, model = null, effort = null) }
+            client.send(conversationId, prompt, choices, attachmentIds).toKit(TurnChange.Replaced)
+        }
     override suspend fun cancel(turnId: String) = call { client.cancel(turnId) }
     override suspend fun fullPart(turnId: String, partId: String): Part = call { client.fullPart(turnId, partId).toKit(turnId, "", blocksFrom = null) }
     override suspend fun upload(conversationId: String, path: String, progress: (sentBytes: Long) -> Unit): Attachment = call {
@@ -117,6 +121,7 @@ class CoreBridge private constructor(
     override suspend fun devices(): List<Device> = call { client.devices().map { it.toKit() } }
     override fun setDevice(allowControl: Boolean, allowAgents: Boolean) = client.setDevice(allowControl, allowAgents)
     override fun endHostedSession(session: Long) = client.endHostedSession(session.toUInt())
+    override fun stopAgents() = client.stopAgents()
     override fun hostedSessions(): List<SessionInfo> = client.hostedSessions().map { it.toKit() }
     override suspend fun openDevice(deviceId: String, control: Boolean): RemoteScreen = call { RemoteScreenBridge(client.openDevice(deviceId, control)) }
     override suspend fun assistStart(deviceId: String, text: String): String = call { client.assistStart(deviceId, null, null, text) }
@@ -185,7 +190,7 @@ class CoreBridge private constructor(
             status = status.toKit(),
             createdAtMs = createdAt,
             attachments = attachments.map { it.toKit() },
-            files = files,
+            files = files.map { it.path },
             responses = responses.map { r ->
                 Response(
                     r.id, r.kind, r.accountId, r.provider, r.label, r.model, r.status.toKit(),
@@ -287,7 +292,7 @@ private class RemoteScreenBridge(private val remote: HubRemoteScreen) : RemoteSc
 // ------------------------------------------------------------ plain conversions
 
 private fun HubUser.toKit() = User(id, username, displayName, if (admin) Role.Admin else Role.Member, timezone, mustChangePassword)
-private fun HubAccount.toKit() = Account(id, provider, label, model, models)
+private fun HubAccount.toKit() = Account(id, provider, label, model, models.map { it.id })
 private fun HubProject.toKit() = Project(id, name, description, color, updatedAt, conversationCount.toInt())
 private fun HubConversation.toKit() = Conversation(id, projectId, title, createdAt, updatedAt, turnCount?.toInt(), lastPrompt)
 private fun HubAttachment.toKit() = Attachment(id, name, size.toLong(), url, previewUrl)

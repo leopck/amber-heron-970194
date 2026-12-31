@@ -1,5 +1,11 @@
 //! The global shortcut that opens the live assistant bar from any app: Cmd+Shift+Space on the Mac, Ctrl+Shift+Space
-//! on Windows. The OS delivers presses on its own thread; they are handed to the UI thread through a channel.
+//! on Windows, changeable with [`change`]. The OS delivers presses on its own thread; they are handed to the UI
+//! thread through a channel.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
 
 use global_hotkey::{
     GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
@@ -11,23 +17,39 @@ use super::shell::DevicesHooks;
 
 const MODIFIERS: Modifiers = if cfg!(target_os = "macos") { Modifiers::SUPER } else { Modifiers::CONTROL };
 
-/// Keeps the registration alive for the life of the app.
-struct Registered(#[expect(dead_code, reason = "dropping the manager would unregister the shortcut")] GlobalHotKeyManager);
+pub fn default_hotkey() -> HotKey {
+    HotKey::new(Some(MODIFIERS | Modifiers::SHIFT), Code::Space)
+}
+
+/// The registration, kept for the life of the app; dropping the manager would unregister the shortcut.
+#[expect(dead_code, reason = "used by the Change shortcut control on the Devices page, which DesktopDevices is writing")]
+struct Registered {
+    manager: GlobalHotKeyManager,
+    current: HotKey,
+    /// Id of the current shortcut, read on the OS thread that delivers presses.
+    id: Arc<AtomicU32>,
+}
 
 impl Global for Registered {}
 
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct ShortcutError(#[from] global_hotkey::Error);
+pub enum ShortcutError {
+    #[error("{0}")]
+    System(#[from] global_hotkey::Error),
+    #[expect(dead_code, reason = "used by the Change shortcut control on the Devices page, which DesktopDevices is writing")]
+    #[error("the global shortcut was not installed")]
+    NotInstalled,
+}
 
 pub fn install(cx: &mut App) -> Result<(), ShortcutError> {
     let manager = GlobalHotKeyManager::new()?;
-    let hotkey = HotKey::new(Some(MODIFIERS | Modifiers::SHIFT), Code::Space);
+    let hotkey = default_hotkey();
     manager.register(hotkey)?;
+    let id = Arc::new(AtomicU32::new(hotkey.id()));
     let (tx, rx) = async_channel::unbounded::<()>();
-    let id = hotkey.id();
+    let pressed_id = id.clone();
     GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-        if event.id == id && event.state == HotKeyState::Pressed {
+        if event.id == pressed_id.load(Ordering::Relaxed) && event.state == HotKeyState::Pressed {
             tx.try_send(()).ok();
         }
     }));
@@ -37,6 +59,26 @@ pub fn install(cx: &mut App) -> Result<(), ShortcutError> {
         }
     })
     .detach();
-    cx.set_global(Registered(manager));
+    cx.set_global(Registered { manager, current: hotkey, id });
+    Ok(())
+}
+
+/// The shortcut that opens the assistant now.
+#[expect(dead_code, reason = "used by the Change shortcut control on the Devices page, which DesktopDevices is writing")]
+pub fn current(cx: &App) -> Option<HotKey> {
+    cx.try_global::<Registered>().map(|r| r.current)
+}
+
+/// Uses `hotkey` instead of the current shortcut. On failure (taken by another app) the old one stays.
+#[expect(dead_code, reason = "used by the Change shortcut control on the Devices page, which DesktopDevices is writing")]
+pub fn change(cx: &mut App, hotkey: HotKey) -> Result<(), ShortcutError> {
+    if !cx.has_global::<Registered>() {
+        return Err(ShortcutError::NotInstalled);
+    }
+    let registered = cx.global_mut::<Registered>();
+    registered.manager.register(hotkey)?;
+    registered.manager.unregister(registered.current)?;
+    registered.current = hotkey;
+    registered.id.store(hotkey.id(), Ordering::Relaxed);
     Ok(())
 }

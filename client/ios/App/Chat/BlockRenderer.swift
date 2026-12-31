@@ -1,3 +1,4 @@
+import AgentHubKit
 import UIKit
 
 /// What a chat row draws for one Markdown block.
@@ -130,8 +131,10 @@ final class BlockRenderer {
             attributes[.font] = base.adding(traits)
         }
         if span.strike { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-        if let index = span.link.map(Int.init), index < links.count, let url = URL(string: links[index], relativeTo: linkBase) {
-            attributes[.link] = url.absoluteURL
+        // Answers are written by agents: only web links work, and relative ones lead to the server.
+        if let index = span.link.map(Int.init), index < links.count, let link = URL(string: links[index]),
+           let target = ServerAddress.linkTarget(link, server: linkBase) {
+            attributes[.link] = target
         }
         return attributes
     }

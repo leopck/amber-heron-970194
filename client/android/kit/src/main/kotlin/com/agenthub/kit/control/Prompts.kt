@@ -51,6 +51,9 @@ object Prompts {
 
     fun pressButton(label: String, app: String?): String = "Press ${quotedLabel(label)}${inApp(app)}"
 
+    /** The keyboard's Enter sends a message in many apps, so the phone asks before an agent presses it. */
+    fun pressEnter(app: String?): String = "Press the keyboard's Enter key${inApp(app)}, which may send what is typed"
+
     private fun inApp(app: String?): String = app?.let { oneLine(it, APP_NAME_MAX_CHARS) }?.takeIf { it.isNotEmpty() }?.let { " in $it" }.orEmpty()
 
     private val WHITESPACE = Regex("\\s+")

@@ -36,6 +36,11 @@ final class DevicesModel {
         client?.setDevice(allowControl: viewing, allowAgents: agents)
     }
 
+    /// Ends every agent call under way without turning "Allow agents" off.
+    func stopAgents() {
+        client?.stopAgentCalls()
+    }
+
     // MARK: Lifetime
 
     func attach(_ client: HubClient) {

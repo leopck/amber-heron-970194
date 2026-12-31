@@ -36,13 +36,19 @@ for kind in iPhone iPad; do
   if [ -z "$udid" ]; then echo "No $kind simulator available" >&2; status=1; continue; fi
   echo "== $kind: $(xcrun simctl list devices | grep "$udid" | sed 's/^ *//')"
   xcrun simctl boot "$udid" 2>/dev/null || true
-  result="$out/$kind.xcresult"
-  rm -rf "$result"
-  TEST_RUNNER_AGENTHUB_SERVER=$server TEST_RUNNER_AGENTHUB_USERNAME=$username TEST_RUNNER_AGENTHUB_PASSWORD=$password \
-    xcodebuild test-without-building -project "$ios/AgentHub.xcodeproj" -scheme AgentHub \
-    -destination "id=$udid" -derivedDataPath "$derived" -resultBundlePath "$result" "${unsigned[@]}" || status=1
-  mkdir -p "$out/screenshots/$kind"
-  xcrun xcresulttool export attachments --path "$result" --output-path "$out/screenshots/$kind" || status=1
+  for appearance in light dark; do
+    xcrun simctl ui "$udid" appearance "$appearance"
+    result="$out/$kind-$appearance.xcresult"
+    rm -rf "$result"
+    TEST_RUNNER_AGENTHUB_SERVER=$server TEST_RUNNER_AGENTHUB_USERNAME=$username TEST_RUNNER_AGENTHUB_PASSWORD=$password \
+      TEST_RUNNER_AGENTHUB_APPEARANCE=$appearance \
+      xcodebuild test-without-building -project "$ios/AgentHub.xcodeproj" -scheme AgentHub \
+      -destination "id=$udid" -derivedDataPath "$derived" -resultBundlePath "$result" "${unsigned[@]}" || status=1
+    mkdir -p "$out/screenshots/$kind-$appearance"
+    xcrun xcresulttool export attachments --path "$result" --output-path "$out/screenshots/$kind-$appearance" || status=1
+    # Frame times of the scrolling test (simulator numbers).
+    xcrun xcresulttool get test-results metrics --path "$result" > "$out/screenshots/$kind-$appearance/scrolling-metrics.json" || status=1
+  done
   xcrun simctl shutdown "$udid" || true
 done
 rm -rf "$derived"

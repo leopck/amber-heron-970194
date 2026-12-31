@@ -1,6 +1,7 @@
 //! What the shared part needs from an operating system. `mac::MacPlatform` and `windows::WindowsPlatform`
 //! implement [`Platform`]; tests use a fake one.
 use std::sync::Arc;
+use std::time::Instant;
 
 use agenthub_core::screen::Frame;
 use url::Url;
@@ -52,6 +53,11 @@ pub(crate) trait Platform: Send + Sync + 'static {
 /// A frame from the capture, kept alive (and its pixels readable) for as long as it is held.
 pub(crate) trait CapturedFrame: Send + Sync {
     fn frame(&self) -> Frame<'_>;
+
+    /// When the system put this picture on the display, when it says; for latency measurements.
+    fn displayed_at(&self) -> Option<Instant> {
+        None
+    }
 }
 
 pub(crate) trait FrameReceiver: Send + Sync {

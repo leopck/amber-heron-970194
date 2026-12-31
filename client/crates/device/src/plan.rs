@@ -1,13 +1,15 @@
 //! Turns an agent's actions into the exact input to inject, checked completely before anything runs: an unknown
 //! element, key or address fails the whole call with nothing done. On the way it notes what it recognises as
 //! needing the person: pressing a button that sends, buys, publishes or deletes, Enter while such a button is the
-//! default or focused one, and Enter in a terminal. That is a safety net with known gaps (other shortcuts, unlabelled
-//! buttons, a terminal inside another app), not a guarantee.
+//! default or focused one, and Enter in a terminal. Because earlier steps change the screen (an app opens, a button
+//! appears), the plan also puts a [`Checkpoint`] before every press, Enter and Space, where the same is recognised
+//! again from the screen as it is then. That is a safety net with known gaps (other shortcuts, unlabelled buttons, a
+//! terminal inside another app), not a guarantee.
 use std::time::Duration;
 
 use agenthub_core::host::{Action, MouseButton, Target};
 
-use crate::elements::ElementTable;
+use crate::elements::{ElementTable, RawElement};
 use crate::error::{DeviceError, Result};
 use crate::geometry::{Display, OsPoint, PxPoint};
 use crate::keys::{KeyCode, KeyCombo, TextPiece, text_pieces};
@@ -24,6 +26,75 @@ pub(crate) enum Step {
     Inject(OsInput),
     Pause(Duration),
     Open(OpenTarget),
+    /// Look again at what the next press or key would do, and ask the person if it needs them.
+    Check(Checkpoint),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Checkpoint {
+    /// A mouse button is about to be pressed here.
+    Press { at: OsPoint },
+    /// Enter or Space is about to be pressed; `typed` is the text typed since the last Enter.
+    Key { key: SubmitKey, typed: String },
+}
+
+/// Keys that press buttons or run commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SubmitKey {
+    Enter,
+    Space,
+}
+
+impl SubmitKey {
+    /// Enter, also with modifiers (Cmd+Enter submits in many apps), and Space without any.
+    fn of(combo: &KeyCombo) -> Option<Self> {
+        match combo.key {
+            KeyCode::Enter | KeyCode::NumpadEnter => Some(SubmitKey::Enter),
+            KeyCode::Space if combo.modifiers.is_empty() => Some(SubmitKey::Space),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            SubmitKey::Enter => "Enter",
+            SubmitKey::Space => "Space",
+        }
+    }
+}
+
+/// What pressing `key` in the focused app would do that needs the person, in the person's words.
+pub(crate) fn key_risks(key: SubmitKey, typed: &str, focus: &Focus) -> Vec<String> {
+    let app = focus.app.as_deref();
+    let consequential = |label: &Option<String>| label.as_deref().filter(|l| is_consequential(l)).map(str::to_owned);
+    let mut risks = Vec::new();
+    if key == SubmitKey::Enter {
+        if let Some(label) = consequential(&focus.default_button) {
+            risks.push(prompts::enter_with_default_button(key.name(), &label, app));
+        }
+        if is_terminal(app, focus.executable.as_deref()) {
+            risks.push(prompts::run_in_terminal(typed, app));
+        }
+    }
+    if let Some(label) = consequential(&focus.focused_button) {
+        risks.push(prompts::key_on_focused_button(key.name(), &label, app));
+    }
+    risks
+}
+
+/// What pressing `element` would do that needs the person, if anything.
+pub(crate) fn press_risk(element: &RawElement, focus: &Focus) -> Option<String> {
+    (element.role.is_pressable() && is_consequential(&element.label))
+        .then(|| prompts::press_button(&element.label, focus.app.as_deref()))
+}
+
+/// The question for `device_sees`, with the agent's own description beside it, never instead of it.
+pub(crate) fn act_question(device_sees: Vec<String>, confirm: Option<&str>) -> Option<Question> {
+    let agent_says = confirm.map(|text| one_line(text, AGENT_SAYS_MAX_CHARS)).filter(|text| !text.is_empty());
+    if device_sees.is_empty() && agent_says.is_none() {
+        return None;
+    }
+    Some(Question::Act { device_sees, agent_says })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,19 +144,9 @@ impl Plan {
         Ok(planner.plan)
     }
 
-    /// What the person must allow before anything runs, if anything. The agent's `confirm` text is shown beside
-    /// what the device recognised, never instead of it.
+    /// What the person must allow before anything runs, if anything.
     pub fn question(&self, confirm: Option<&str>) -> Option<Question> {
-        let agent_says = confirm
-            .map(|text| one_line(text, AGENT_SAYS_MAX_CHARS))
-            .filter(|text| !text.is_empty());
-        if self.recognised.is_empty() && agent_says.is_none() {
-            return None;
-        }
-        Some(Question::Act {
-            device_sees: self.recognised.clone(),
-            agent_says,
-        })
+        act_question(self.recognised.clone(), confirm)
     }
 }
 
@@ -97,7 +158,7 @@ struct Planner<'a> {
     plan: Plan,
 }
 
-impl<'a> Planner<'a> {
+impl Planner<'_> {
     fn action(&mut self, action: &Action) -> Result<()> {
         match action {
             Action::Click { at, button, count } => self.click(*at, *button, *count),
@@ -146,10 +207,11 @@ impl<'a> Planner<'a> {
             .at(point)
             .filter(|e| e.is_consequential())
         {
-            self.recognise(prompts::press_button(&element.label, self.app()));
+            self.recognise(prompts::press_button(&element.label, self.context.focus.app.as_deref()));
         }
         let at = self.os_point(point);
         self.inject(OsInput::Move(at));
+        self.plan.steps.push(Step::Check(Checkpoint::Press { at }));
         for clicks in 1..=count.max(1) {
             self.inject(OsInput::Button {
                 at,
@@ -216,45 +278,22 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// Enter (with or without modifiers, as in Cmd+Enter) presses the default or focused button and runs a
-    /// terminal's command; Space presses the focused button.
+    /// Notes what a submitting key would do with the focus as it is now, and puts a checkpoint before it.
     fn note_key(&mut self, combo: &KeyCombo) {
-        let focus = self.context.focus;
-        let name = match combo.key {
-            KeyCode::Enter | KeyCode::NumpadEnter => "Enter",
-            KeyCode::Space if combo.modifiers.is_empty() => "Space",
-            _ => return,
+        let Some(key) = SubmitKey::of(combo) else {
+            return;
         };
-        if name == "Enter" {
-            if let Some(label) = focus
-                .default_button
-                .as_deref()
-                .filter(|l| is_consequential(l))
-            {
-                self.recognise(prompts::enter_with_default_button(name, label, self.app()));
-            }
-            if is_terminal(focus.app.as_deref(), focus.executable.as_deref()) {
-                let typed = std::mem::take(&mut self.typed);
-                self.recognise(prompts::run_in_terminal(&typed, self.app()));
-            }
+        let typed = if key == SubmitKey::Enter { std::mem::take(&mut self.typed) } else { self.typed.clone() };
+        for risk in key_risks(key, &typed, self.context.focus) {
+            self.recognise(risk);
         }
-        if let Some(label) = focus
-            .focused_button
-            .as_deref()
-            .filter(|l| is_consequential(l))
-        {
-            self.recognise(prompts::key_on_focused_button(name, label, self.app()));
-        }
+        self.plan.steps.push(Step::Check(Checkpoint::Key { key, typed }));
     }
 
     fn recognise(&mut self, what: String) {
         if !self.plan.recognised.contains(&what) {
             self.plan.recognised.push(what);
         }
-    }
-
-    fn app(&self) -> Option<&'a str> {
-        self.context.focus.app.as_deref()
     }
 
     fn strokes(&mut self, combo: &KeyCombo) {
@@ -390,6 +429,7 @@ mod tests {
             steps,
             vec![
                 Step::Inject(OsInput::Move(at)),
+                Step::Check(Checkpoint::Press { at }),
                 button(true, 1),
                 button(false, 1),
                 button(true, 2),
@@ -588,6 +628,10 @@ mod tests {
             steps,
             vec![
                 Step::Inject(OsInput::Text("a".into())),
+                Step::Check(Checkpoint::Key {
+                    key: SubmitKey::Enter,
+                    typed: "a".into()
+                }),
                 Step::Inject(OsInput::Key {
                     key: KeyCode::Enter,
                     down: true

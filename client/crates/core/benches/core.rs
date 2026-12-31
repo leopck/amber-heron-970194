@@ -122,7 +122,7 @@ fn codec() {
     let line_bytes: usize = line_rects.iter().map(|r| r.jpeg.len()).sum();
     println!("{:<58} {} rectangles, {} KB", "screen: one-line change on the wire", line_rects.len(), line_bytes / 1024);
 
-    let mut image = ScreenImage::new(WIDTH, HEIGHT);
+    let mut image = ScreenImage::new(WIDTH, HEIGHT).unwrap();
     report("screen: decode 1920x1080, fully changed", time(30, || drop(black_box(image.apply(&full).unwrap()))));
     report("screen: decode 1920x1080, one changed line", time(200, || drop(black_box(image.apply(&line_rects).unwrap()))));
 }
