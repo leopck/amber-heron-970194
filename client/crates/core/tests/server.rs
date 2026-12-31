@@ -134,15 +134,15 @@ async fn a_conversation_opens_from_the_store_then_from_the_server() {
     std::fs::create_dir_all(fresh_dir.join("secrets")).unwrap();
     std::fs::copy(data_dir.join("secrets/session"), fresh_dir.join("secrets/session")).unwrap();
     let (fresh, events) = client_in(&server, &fresh_dir, device("core-test-device-b", "B"));
-    assert!(fresh.turn_index(&conversation.id).await.unwrap().is_empty());
+    assert!(fresh.turn_index(&conversation.id).await.unwrap().turns.is_empty());
     events.wait_for("the index to grow", TURN_TIMEOUT, |e| match e {
         Event::Conversation { id, change: ConversationChange::IndexGrew } if *id == conversation.id => Some(()),
         _ => None,
     });
     let index = fresh.turn_index(&conversation.id).await.unwrap();
-    let ids: Vec<String> = index.iter().map(|t| t.id.clone()).collect();
+    let ids: Vec<String> = index.turns.iter().map(|t| t.id.clone()).collect();
     assert_eq!(ids, newest.turns.iter().map(|t| t.id.clone()).collect::<Vec<_>>());
-    assert!(index.iter().all(|t| t.status == Status::Done && t.weight > 0));
+    assert!(index.turns.iter().all(|t| t.status == Status::Done && t.weight > 0));
     let reversed: Vec<String> = ids.iter().rev().cloned().collect();
     let loaded = fresh.turns(&reversed).await.unwrap();
     assert_eq!(loaded.iter().map(|t| answer_text(t)).collect::<Vec<_>>(), [words(4), words(3)]);
@@ -456,4 +456,88 @@ async fn nothing_is_polled_while_the_device_link_works() {
     client.set_device_connection(false);
     tokio::time::sleep(QUICK_POLL.normal * 2 + Duration::from_millis(500)).await;
     assert!(proxy.count() >= at_online + 2, "reads while the link is down: {} after {at_online}", proxy.count());
+}
+
+/// What an app does with conversation pages: show the newer one. A page that arrives later but is older is dropped.
+#[derive(Default)]
+struct ShownPage {
+    turns: Vec<String>,
+    revision: agenthub_core::Revision,
+}
+
+impl ShownPage {
+    fn show(&mut self, page: &agenthub_core::api::TurnPage) {
+        if page.revision.is_newer_than(self.revision) {
+            self.turns = page.turns.iter().map(|t| t.id.clone()).collect();
+            self.revision = page.revision;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_page_that_arrives_late_never_replaces_the_servers_newer_one() {
+    let server = Server::start();
+    let (writer, writer_events, writer_dir) = client(&server, "writer", device("core-test-device-a", "A"));
+    sign_in(&writer).await;
+    let project = writer.create_project("Order").await.unwrap();
+    let conversation = writer.create_conversation(&project.id, None).await.unwrap();
+    for n in [2, 3] {
+        let turn = writer.send(&conversation.id, &format!("chunks={n} delay=5"), &[], &[]).await.unwrap();
+        writer_events.wait_for("the turn to finish", TURN_TIMEOUT, |e| match e {
+            Event::Turn { turn: t, change: TurnChange::Finished(_), .. } if t.id == turn.id => Some(()),
+            _ => None,
+        });
+    }
+
+    // A device that opens the conversation for the first time: its store has nothing, the server everything.
+    let fresh_dir = server.dir.join("client-fresh");
+    std::fs::create_dir_all(fresh_dir.join("secrets")).unwrap();
+    std::fs::copy(writer_dir.join("secrets/session"), fresh_dir.join("secrets/session")).unwrap();
+    let (fresh, events) = client_in(&server, &fresh_dir, device("core-test-device-b", "B"));
+    let stored = fresh.open_conversation(&conversation.id).await.unwrap();
+    assert!(stored.turns.is_empty(), "nothing stored yet");
+    let newest = events.wait_for("the server's page", TURN_TIMEOUT, |e| match e {
+        Event::Conversation { id, change: ConversationChange::Newest(page) } if *id == conversation.id => Some(page.clone()),
+        _ => None,
+    });
+    assert_eq!(newest.turns.len(), 2);
+
+    // The worst order an app can see them in: the event first, the returned page after it.
+    let mut shown = ShownPage::default();
+    shown.show(&newest);
+    shown.show(&stored);
+    assert_eq!(shown.turns.len(), 2, "the older stored page must not empty the conversation");
+    assert!(newest.revision.is_newer_than(stored.revision));
+
+    // The same for the index: a reading that started later is newer, whenever it arrives.
+    let (first, second) = tokio::join!(fresh.turn_index(&conversation.id), async {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        fresh.turn_index(&conversation.id).await
+    });
+    let (first, second) = (first.unwrap(), second.unwrap());
+    assert!(second.revision.is_newer_than(first.revision));
+    assert_eq!(second.turns.len(), 2);
+    let loaded = fresh.turns(&second.turns.iter().map(|t| t.id.clone()).collect::<Vec<_>>()).await.unwrap();
+    assert!(loaded.iter().all(|t| t.revision.is_newer_than(stored.revision)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_turn_read_from_the_store_is_never_older_than_its_live_events() {
+    let server = Server::start();
+    let (client, events, _) = client(&server, "a", device("core-test-device-a", "A"));
+    sign_in(&client).await;
+    let project = client.create_project("Live").await.unwrap();
+    let conversation = client.create_conversation(&project.id, None).await.unwrap();
+    let turn = client.send(&conversation.id, "chunks=60 delay=30", &[], &[]).await.unwrap();
+    let live = events.wait_for("the answer to grow", TURN_TIMEOUT, |e| match e {
+        Event::Turn { turn: t, .. } if t.id == turn.id && answer_text(t).contains("w010") => Some(t.clone()),
+        _ => None,
+    });
+    // The store still has the turn as it was sent; every read gives the live version instead.
+    let read = client.turns(std::slice::from_ref(&turn.id)).await.unwrap();
+    assert!(answer_text(&read[0]).starts_with(&answer_text(&live)), "the read is at least as far as the event");
+    assert!(!live.revision.is_newer_than(read[0].revision));
+    let page = client.open_conversation(&conversation.id).await.unwrap();
+    assert!(answer_text(&page.turns[0]).starts_with(&answer_text(&live)));
+    client.cancel(&turn.id).await.unwrap();
 }

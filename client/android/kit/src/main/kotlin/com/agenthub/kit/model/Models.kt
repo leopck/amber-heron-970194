@@ -113,10 +113,12 @@ data class Turn(
     /** Workspace paths the turn created or changed. */
     val files: List<String>,
     val responses: List<Response>,
+    /** The core's revision of this version: of two versions of one turn, the higher one is newer. */
+    val revision: Long,
 )
 
-/** Turns of a conversation in order, oldest first. */
-data class TurnPage(val turns: List<Turn>, val hasMore: Boolean)
+/** Turns of a conversation in order, oldest first, as read at `revision` (when the reading started). */
+data class TurnPage(val turns: List<Turn>, val hasMore: Boolean, val revision: Long)
 
 data class Notification(
     val id: String,
@@ -129,6 +131,8 @@ data class Notification(
     /** Read, answered or dismissed: nothing is waiting for the person any more. */
     val read: Boolean,
     val createdAtMs: Long,
+    /** The core's revision of this version: of two versions of one notification, the higher one is newer. */
+    val revision: Long,
 )
 
 data class SearchHit(

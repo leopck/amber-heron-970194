@@ -162,6 +162,7 @@ mod tests {
             turn_id: None,
             status,
             created_at: 0,
+            revision: Default::default(),
         }
     }
 
@@ -175,6 +176,7 @@ mod tests {
             attachments: Vec::new(),
             files: Vec::new(),
             responses: Vec::new(),
+            revision: Default::default(),
         }
     }
 

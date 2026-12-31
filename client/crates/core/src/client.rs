@@ -9,7 +9,7 @@ use url::Url;
 
 use crate::api::{
     Account, AccountChoice, Attachment, Download, Conversation, Device, Image, Meta, NotificationFilter, NotificationList, Part, PixelFormat, Project,
-    SearchHit, Turn, TurnPage, TurnSummary, User,
+    Notification, SearchHit, Turn, TurnIndex, TurnPage, TurnSummary, User,
 };
 use crate::config::{ClientConfig, PushRegistration};
 use crate::device::{AgentStopper, RemoteScreen};
@@ -23,6 +23,7 @@ use crate::live::{self, Following, LiveContext};
 use crate::net::credentials::{Credentials, WebCookie};
 use crate::net::http::{EventSink, Http};
 use crate::secret::{FileSecretStore, SecretStore};
+use crate::revision;
 use crate::store::Store;
 use crate::turns::{self, LiveTurn, turns_from_json};
 use crate::notifications::Poller;
@@ -339,9 +340,12 @@ impl Client {
         let id = id.to_string();
         let shared = self.shared();
         self.spawn(async move {
+            // Before the server is asked: its page, read later, always has a higher revision.
+            let revision = revision::next();
             let local_id = id.clone();
             let stored = shared.on_blocking(move |store| store.turns(&local_id, None, PAGE)).await?;
-            let page = TurnPage { turns: turns_from_json(&stored.turns), has_more: stored.has_older };
+            let turns = shared.live.following.newest(turns_from_json(&stored.turns, revision));
+            let page = TurnPage { turns, has_more: stored.has_older, revision };
             tokio::spawn(refresh_conversation(shared.clone(), id));
             Ok(page)
         })
@@ -353,20 +357,25 @@ impl Client {
         let (conversation, before) = (conversation.to_string(), before.to_string());
         let shared = self.shared();
         self.spawn(async move {
+            let revision = revision::next();
             let path = format!("/api/conversations/{conversation}/turns?before={before}&limit={PAGE}");
             match shared.http().get::<Value>(&path).await {
                 Ok(answer) => {
                     let rows = array(&answer, "turns");
                     let saved = rows.clone();
                     shared.on_blocking(move |store| store.save_turns(&saved)).await?;
-                    let page = TurnPage { turns: turns_from_json(&rows), has_more: answer["hasMore"].as_bool().unwrap_or(false) };
+                    let turns = shared.live.following.newest(turns_from_json(&rows, revision));
+                    let page = TurnPage { turns, has_more: answer["hasMore"].as_bool().unwrap_or(false), revision };
                     shared.follow_running(&page.turns);
                     Ok(page)
                 }
                 Err(e @ Error::Network(_)) => {
                     let stored = shared.on_blocking(move |store| store.turns(&conversation, Some(&before), PAGE)).await;
                     match stored {
-                        Ok(stored) if !stored.turns.is_empty() => Ok(TurnPage { turns: turns_from_json(&stored.turns), has_more: stored.has_older }),
+                        Ok(stored) if !stored.turns.is_empty() => {
+                            let turns = shared.live.following.newest(turns_from_json(&stored.turns, revision));
+                            Ok(TurnPage { turns, has_more: stored.has_older, revision })
+                        }
                         _ => Err(e),
                     }
                 }
@@ -378,17 +387,19 @@ impl Client {
 
     /// Every stored turn of the conversation, oldest first, without content. Missing history is fetched in the
     /// background; [`ConversationChange::IndexGrew`] says when to ask again.
-    pub async fn turn_index(&self, conversation: &str) -> Result<Vec<TurnSummary>> {
+    pub async fn turn_index(&self, conversation: &str) -> Result<TurnIndex> {
         let conversation = conversation.to_string();
         let shared = self.shared();
         self.spawn(async move {
+            let revision = revision::next();
             let id = conversation.clone();
             let rows = shared.on_blocking(move |store| store.index(&id)).await?;
             tokio::spawn(fetch_history(shared.clone(), conversation));
-            Ok(rows
+            let turns = rows
                 .into_iter()
                 .map(|r| TurnSummary { id: r.id, created_at: r.created_at, weight: r.weight, status: turns::status(&r.status) })
-                .collect())
+                .collect();
+            Ok(TurnIndex { turns, revision })
         })
         .await
     }
@@ -398,6 +409,7 @@ impl Client {
         let ids = ids.to_vec();
         let shared = self.shared();
         self.spawn(async move {
+            let revision = revision::next();
             let wanted = ids.clone();
             let mut found = shared.on_blocking(move |store| store.turns_by_id(&wanted)).await?;
             let missing: Vec<&String> = ids.iter().filter(|id| !found.iter().any(|t| t["id"].as_str() == Some(id.as_str()))).collect();
@@ -410,8 +422,9 @@ impl Client {
                 shared.on_blocking(move |store| store.save_turns(&saved)).await?;
                 found.extend(fetched);
             }
-            let parsed = tokio::task::spawn_blocking(move || turns_from_json(&found)).await.map_err(|e| Error::Store(e.to_string()))?;
+            let parsed = tokio::task::spawn_blocking(move || turns_from_json(&found, revision)).await.map_err(|e| Error::Store(e.to_string()))?;
             let ordered: Vec<Arc<Turn>> = ids.iter().filter_map(|id| parsed.iter().find(|t| t.id == *id).cloned()).collect();
+            let ordered = shared.live.following.newest(ordered);
             shared.follow_running(&ordered);
             Ok(ordered)
         })
@@ -468,9 +481,10 @@ impl Client {
         };
         let shared = self.shared();
         self.spawn(async move {
+            let revision = revision::next();
             let answer: Value = shared.http().get(&format!("/api/notifications?status={status}")).await?;
-            let items = array(&answer, "items").iter().map(notification).collect();
-            Ok(NotificationList { items, unread: answer["unread"].as_u64().unwrap_or(0) as u32 })
+            let items = array(&answer, "items").iter().map(|n| Notification { revision, ..notification(n) }).collect();
+            Ok(NotificationList { items, unread: answer["unread"].as_u64().unwrap_or(0) as u32, revision })
         })
         .await
     }
@@ -704,6 +718,7 @@ async fn refresh_conversation(shared: Arc<Shared>, id: String) {
         Ok(answer) => answer,
         Err(e) => return log::info!("conversation {id} could not be refreshed: {e}"),
     };
+    let revision = revision::next();
     let rows = array(&answer, "turns");
     let mut conversation = answer.clone();
     if let Some(object) = conversation.as_object_mut() {
@@ -717,7 +732,8 @@ async fn refresh_conversation(shared: Arc<Shared>, id: String) {
     if let Err(e) = stored.await {
         log::warn!("conversation {id} could not be kept: {e}");
     }
-    let page = TurnPage { turns: turns_from_json(&rows), has_more: answer["hasMore"].as_bool().unwrap_or(false) };
+    let turns = shared.live.following.newest(turns_from_json(&rows, revision));
+    let page = TurnPage { turns, has_more: answer["hasMore"].as_bool().unwrap_or(false), revision };
     shared.follow_running(&page.turns);
     shared.live.events.as_ref()(Event::Conversation { id, change: ConversationChange::Newest(page) });
 }

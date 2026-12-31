@@ -7,6 +7,7 @@ import com.agenthub.android.device.Notifications
 import com.agenthub.android.device.PhoneHostImpl
 import com.agenthub.kit.CoreApi
 import com.agenthub.kit.CoreEvent
+import com.agenthub.kit.NotificationVersions
 import com.agenthub.kit.ServerAddress
 import com.agenthub.kit.control.HostingIndicator
 import com.agenthub.kit.model.ConnectionState
@@ -42,6 +43,7 @@ class CoreConnection(private val context: Context, private val settings: Setting
 
     // Every turn event carries the whole turn, so one dropped under a burst is healed by the next.
     private val _events = MutableSharedFlow<CoreEvent>(extraBufferCapacity = 512, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private val notificationVersions = NotificationVersions()
     val events: SharedFlow<CoreEvent> = _events.asSharedFlow()
 
     /** The conversation on screen; its notifications are not posted. */
@@ -91,6 +93,7 @@ class CoreConnection(private val context: Context, private val settings: Setting
             }
             // The same notification comes again when its status changes (read, answered, dismissed elsewhere).
             is CoreEvent.NotificationArrived -> when {
+                !notificationVersions.note(event.notification) -> Unit
                 event.notification.read -> Notifications.cancel(context, event.notification.id.hashCode())
                 event.notification.conversationId == null || event.notification.conversationId != visibleConversation ->
                     Notifications.post(context, event.notification)

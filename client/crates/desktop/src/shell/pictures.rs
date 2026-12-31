@@ -164,6 +164,7 @@ fn made_up_notifications() -> Vec<Notification> {
         turn_id: None,
         status: if unread { NotificationStatus::Unread } else { NotificationStatus::Answered },
         created_at: 0,
+        revision: Default::default(),
     };
     vec![
         item("n1", "question", "Garden planner", "Should the tomatoes go in the raised bed or in pots on the balcony?", Some("c1"), true),

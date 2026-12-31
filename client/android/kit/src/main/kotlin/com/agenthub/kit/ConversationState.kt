@@ -10,6 +10,9 @@ import com.agenthub.kit.model.TurnPage
 /**
  * The turns of one open conversation and the rows the chat list shows for them. Every change returns a new state;
  * rows are worked out again only for what changed, so a streaming answer costs one turn's rows per update.
+ *
+ * Pages and turns reach it along several paths in any order (what a call returns, and events); each carries the core's
+ * revision, and the higher one wins: an older page or turn never replaces a newer one.
  */
 class ConversationState private constructor(
     val conversationId: String,
@@ -17,8 +20,8 @@ class ConversationState private constructor(
     val turns: List<Turn>,
     val hasEarlier: Boolean,
     private val rowsByTurn: Map<String, List<ChatRow>>,
-    /** Something came from the server already (a page or a turn), which is never older than the local store. */
-    private val hasServerData: Boolean,
+    /** The revision of the newest page shown so far. */
+    private val pageRevision: Long,
 ) {
     val rows: List<ChatRow> by lazy {
         buildList {
@@ -29,20 +32,21 @@ class ConversationState private constructor(
 
     val isAnswering: Boolean get() = turns.lastOrNull()?.status?.isFinished == false
 
-    /** The newest page from the server; it replaces the newest turns, keeping older ones. */
-    fun withNewest(page: TurnPage): ConversationState = newest(page, fromServer = true)
-
     /**
-     * The newest page from the local store, shown until the server answers. The core reads the server while the
-     * store's page is on its way, so the server's page may come first; the store's then changes nothing.
+     * The newest page (from the local store or the server): it replaces the newest turns, keeping older ones. A page
+     * older than one already shown changes nothing; turns that are newer than the page (a live answer, a turn sent
+     * after it was read) stay.
      */
-    fun withStored(page: TurnPage): ConversationState = if (hasServerData) this else newest(page, fromServer = false)
-
-    private fun newest(page: TurnPage, fromServer: Boolean): ConversationState {
-        val firstNew = page.turns.firstOrNull() ?: return rebuilt(emptyList(), hasEarlier = false, fromServer = fromServer)
-        val newIds = page.turns.mapTo(HashSet()) { it.id }
-        val kept = turns.takeWhile { it.createdAtMs < firstNew.createdAtMs && it.id !in newIds }
-        return rebuilt(kept + page.turns, hasEarlier = if (kept.isEmpty()) page.hasMore else hasEarlier, fromServer = fromServer)
+    fun withNewest(page: TurnPage): ConversationState {
+        if (page.revision < pageRevision) return this
+        val shown = turns.associateBy { it.id }
+        // The version already shown when that one is newer.
+        val pageTurns = page.turns.map { turn -> shown[turn.id]?.takeIf { it.revision > turn.revision } ?: turn }
+        val pageIds = pageTurns.mapTo(HashSet()) { it.id }
+        val firstNew = pageTurns.firstOrNull()
+        val older = if (firstNew == null) emptyList() else turns.takeWhile { it.createdAtMs < firstNew.createdAtMs && it.id !in pageIds }
+        val later = turns.subList(older.size, turns.size).filter { it.id !in pageIds && it.revision > page.revision }
+        return rebuilt(older + pageTurns + later, hasEarlier = if (older.isEmpty()) page.hasMore else hasEarlier, pageRevision = page.revision)
     }
 
     /** An older page, put in front. */
@@ -51,12 +55,16 @@ class ConversationState private constructor(
         return rebuilt(page.turns.filterNot { it.id in known } + turns, hasEarlier = page.hasMore)
     }
 
-    /** One turn changed or arrived; only its rows (and the previous newest turn's question card) are redone. */
+    /**
+     * One turn changed or arrived; only its rows (and the previous newest turn's question card) are redone. A version
+     * older than the one shown changes nothing.
+     */
     fun withTurn(turn: Turn): ConversationState {
         if (turn.conversationId != conversationId) return this
         val index = turns.indexOfFirst { it.id == turn.id }
+        if (index >= 0 && turns[index].revision > turn.revision) return this
         val updated = if (index >= 0) turns.toMutableList().also { it[index] = turn } else turns + turn
-        return rebuilt(updated, hasEarlier, onlyTurns = setOfNotNull(turn.id, turns.lastOrNull()?.id), fromServer = true)
+        return rebuilt(updated, hasEarlier, onlyTurns = setOfNotNull(turn.id, turns.lastOrNull()?.id))
     }
 
     fun turn(id: String): Turn? = turns.firstOrNull { it.id == id }
@@ -73,7 +81,7 @@ class ConversationState private constructor(
         newTurns: List<Turn>,
         hasEarlier: Boolean,
         onlyTurns: Set<String>? = null,
-        fromServer: Boolean = false,
+        pageRevision: Long = this.pageRevision,
     ): ConversationState {
         val latestId = newTurns.lastOrNull()?.id
         val rows = newTurns.associate { turn ->
@@ -82,11 +90,11 @@ class ConversationState private constructor(
                 ChatTimeline.rows(listOf(timelineTurn(turn, turn.id == latestId)), hasEarlier = false)
             }
         }
-        return ConversationState(conversationId, newTurns, hasEarlier, rows, hasServerData || fromServer)
+        return ConversationState(conversationId, newTurns, hasEarlier, rows, pageRevision)
     }
 
     companion object {
-        fun empty(conversationId: String) = ConversationState(conversationId, emptyList(), false, emptyMap(), hasServerData = false)
+        fun empty(conversationId: String) = ConversationState(conversationId, emptyList(), false, emptyMap(), pageRevision = 0)
 
         fun timelineTurn(turn: Turn, isLatest: Boolean): TimelineTurn {
             val interactive = isLatest && turn.status.isFinished

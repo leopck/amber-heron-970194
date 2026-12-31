@@ -56,7 +56,7 @@ class ChatViewModel(application: Application, private val core: CoreApi, val con
         }
         guarded {
             val page = core.openConversation(conversationId)
-            _state.update { it.withStored(page) }
+            _state.update { it.withNewest(page) }
         }
         guarded {
             val accounts = core.meta().accounts

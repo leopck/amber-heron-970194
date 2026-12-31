@@ -28,8 +28,9 @@ use gpui::{
 };
 
 use super::hosting::question::{ARM_DELAY, Answer};
+use super::hosting::windows::OverlayPlaces;
 use super::hosting::windows::{self as overlay_windows, WindowNumbers};
-use super::hosting::{self, DesktopOverlay, OverlayState, QuestionLayout};
+use super::hosting::{self, DesktopOverlay, OverlayState, QuestionButtons};
 use super::state::{DevicesState, HostState};
 use super::{DeviceSettings, assistant};
 use crate::theme::Mode;
@@ -49,8 +50,8 @@ const COLOR_TOLERANCE: u8 = 48;
 const MARK: (f32, f32, f32, f32) = (120., 520., 260., 90.);
 /// Where the indicator's middle is, below the display's top edge.
 const INDICATOR_MIDDLE: f32 = 60.;
-/// How far, in window pixels, the question's middle may be from the display's.
-const CENTRE_TOLERANCE: f32 = 2.;
+/// How far, in window pixels, an overlay window's edges may be from where it should stand.
+const PLACE_TOLERANCE: f32 = 2.;
 /// Beyond the question's delay before its buttons take clicks.
 const ARM_MARGIN: Duration = Duration::from_millis(300);
 /// A point of the test window right of and below the question.
@@ -258,6 +259,7 @@ impl Desk {
         self.bring_target_to_front(cx).await;
         let places = &self.places;
         let mut checks = vec![
+            self.overlay_windows_in_place(cx),
             self.expect_top(cx, "the question stays above the window in front", places.question_middle, Expected::Overlay),
             self.expect_top(cx, "the indicator stays above the window in front", places.indicator_middle, Expected::Overlay),
             self.keyboard_stays(cx, "showing the question and the indicator leaves the keyboard with the window in front"),
@@ -290,10 +292,7 @@ impl Desk {
         let mut checks = Vec::new();
         for button in [Button::Refuse, Button::Allow] {
             let answer = self.open_question(cx).await;
-            if button == Button::Refuse {
-                checks.push(self.question_in_the_middle(cx));
-            }
-            let Some(buttons) = self.overlay.read_with(cx, |overlay, _| overlay.question_layout) else {
+            let Some(buttons) = self.overlay.read_with(cx, |overlay, _| overlay.question_buttons) else {
                 checks.push(Check { name: button.answers(), outcome: Err("the question's buttons were never laid out".into()) });
                 continue;
             };
@@ -319,17 +318,23 @@ impl Desk {
         checks
     }
 
-    /// The question window sits in the middle of the display, where the person looks for it.
-    fn question_in_the_middle(&self, cx: &mut AsyncApp) -> Check {
-        let name = "the question sits in the middle of the display";
-        let Some(layout) = self.overlay.read_with(cx, |overlay, _| overlay.question_layout) else {
-            return Check { name, outcome: Err("the question was never laid out".into()) };
-        };
-        let (window, wanted) = (layout.window.center(), self.places.display.center());
-        let off = (f32::from(window.x - wanted.x).abs(), f32::from(window.y - wanted.y).abs());
-        println!("the question window is at {:?} on the display {:?}", layout.window, self.places.display);
-        Check::new(name, off.0 <= CENTRE_TOLERANCE && off.1 <= CENTRE_TOLERANCE, || {
-            format!("the window is at {:?}, its middle {off:?} px from that of the display {:?}", layout.window, self.places.display)
+    /// Every overlay window stands where it should on the display, at its size. Called while no other window of this
+    /// app but the test window is open.
+    fn overlay_windows_in_place(&self, cx: &mut AsyncApp) -> Check {
+        let places = OverlayPlaces::on(self.places.display);
+        let target: AnyWindowHandle = self.target.into();
+        let found: Vec<Bounds<Pixels>> = cx.update(|cx| {
+            cx.windows()
+                .into_iter()
+                .filter(|&window| window != target)
+                .filter_map(|window| window.update(cx, |_, window, _| window.bounds()).ok())
+                .collect()
+        });
+        println!("overlay windows at {found:?}; they should be at {places:?}");
+        let missing: Vec<Bounds<Pixels>> =
+            [places.marks, places.indicator, places.question].into_iter().filter(|wanted| !found.iter().any(|b| same_place(b, wanted))).collect();
+        Check::new("every overlay window stands at its place on the display", missing.is_empty() && found.len() == 3, || {
+            format!("no window at {missing:?}; the overlay windows are at {found:?}")
         })
     }
 
@@ -495,14 +500,14 @@ impl Desk {
 }
 
 /// A button of the question.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 enum Button {
     Refuse,
     Allow,
 }
 
 impl Button {
-    fn bounds(self, buttons: &QuestionLayout) -> Bounds<Pixels> {
+    fn bounds(self, buttons: &QuestionButtons) -> Bounds<Pixels> {
         match self {
             Self::Refuse => buttons.refuse,
             Self::Allow => buttons.allow,
@@ -663,6 +668,11 @@ fn save_for_ci(picture: &Picture, file: &str) -> Result<String, String> {
     let path = dir.join(format!("{file}.bmp"));
     std::fs::write(&path, picture.bmp()).map_err(|e| e.to_string())?;
     Ok(path.display().to_string())
+}
+
+fn same_place(a: &Bounds<Pixels>, b: &Bounds<Pixels>) -> bool {
+    let close = |x: Pixels, y: Pixels| f32::from(x - y).abs() <= PLACE_TOLERANCE;
+    close(a.origin.x, b.origin.x) && close(a.origin.y, b.origin.y) && close(a.size.width, b.size.width) && close(a.size.height, b.size.height)
 }
 
 /// The colour (0xRRGGBB) at a share of the frame's width and height.

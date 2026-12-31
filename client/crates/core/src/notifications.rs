@@ -14,13 +14,16 @@ use crate::device::protocol::notification;
 use crate::error::Result;
 use crate::event::{ConnectionState, Event};
 use crate::net::http::{EventSink, Http};
+use crate::revision::{self, Revision};
 use crate::store::Store;
 
 /// The newest ones the catch-up reads.
 const CATCH_UP: usize = 100;
 
 /// Passes a notification on when the app has not been told about it in this status.
-pub(crate) fn tell_once(store: &Store, events: &EventSink, notification: Notification) {
+/// `revision`: when the reading that brought it began (a list read later must win over it).
+pub(crate) fn tell_once(store: &Store, events: &EventSink, notification: Notification, revision: Revision) {
+    let notification = Notification { revision, ..notification };
     match store.note_notification(&notification.id, notification.status.as_str()) {
         Ok(true) => events.as_ref()(Event::Notification(notification)),
         Ok(false) => {}
@@ -33,12 +36,13 @@ pub(crate) fn tell_once(store: &Store, events: &EventSink, notification: Notific
 
 /// Reads the server's newest notifications and tells the app the new ones and the changed ones.
 pub(crate) async fn catch_up(http: &Http, store: &Store, events: &EventSink) -> Result<()> {
+    let revision = revision::next();
     let answer: Value = http.get(&format!("/api/notifications?status=all&limit={CATCH_UP}")).await?;
     let mut items: Vec<Notification> =
         answer.get("items").and_then(Value::as_array).map(|list| list.iter().map(notification).collect()).unwrap_or_default();
     items.reverse();
     let (store, events) = (store.clone(), events.clone());
-    tokio::task::spawn_blocking(move || items.into_iter().for_each(|n| tell_once(&store, &events, n)))
+    tokio::task::spawn_blocking(move || items.into_iter().for_each(|n| tell_once(&store, &events, n, revision)))
         .await
         .map_err(|e| crate::error::Error::Store(e.to_string()))
 }
@@ -118,7 +122,7 @@ impl Poller {
     /// Passes events on: notifications once, the link's state to the poll, and a catch-up when the link comes up.
     fn handle(&self, event: Event) {
         match event {
-            Event::Notification(notification) => tell_once(&self.store, &self.events, notification),
+            Event::Notification(notification) => tell_once(&self.store, &self.events, notification, revision::next()),
             Event::Connection(state) => {
                 let up = state == ConnectionState::Online;
                 self.link_up.send_if_modified(|current| std::mem::replace(current, up) != up);

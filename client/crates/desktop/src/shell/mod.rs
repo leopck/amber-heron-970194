@@ -21,6 +21,8 @@ pub mod secrets;
 pub mod session;
 pub mod settings;
 pub mod signin;
+#[cfg(windows)]
+mod title_bar;
 pub mod tray;
 pub mod webview;
 
@@ -131,6 +133,8 @@ fn on_desktop(cx: &App) -> bool {
 
 /// The tray icon, system notifications and the Dock's following of the windows.
 fn join_desktop(cx: &mut App) {
+    #[cfg(windows)]
+    title_bar::install(cx);
     idle::install(cx);
     power::install(cx);
     if let Err(e) = tray::install(on_tray_action, cx) {

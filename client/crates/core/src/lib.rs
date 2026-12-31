@@ -11,6 +11,7 @@ mod images;
 mod live;
 pub mod markdown;
 mod net;
+pub mod revision;
 mod notifications;
 pub mod screen;
 pub mod secret;
@@ -36,4 +37,5 @@ pub use host::{
     Picture, ScreenAnswer, ScreenSize, SessionInfo, SessionKind, Target,
 };
 pub use net::credentials::WebCookie;
+pub use revision::Revision;
 pub use secret::{FileSecretStore, SecretStore};

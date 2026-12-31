@@ -583,6 +583,7 @@ mod tests {
             prompt: "hello".into(),
             status: status.clone(),
             created_at: 0,
+            revision: Default::default(),
             attachments: Vec::new(),
             files: Vec::new(),
             responses: vec![Response {
