@@ -79,7 +79,6 @@ interface CoreApi {
     suspend fun upload(conversationId: String, path: String, progress: (sentBytes: Long) -> Unit): Attachment
     suspend fun createProject(name: String): Project
     suspend fun image(url: String, maxPx: Int): DecodedImage
-    suspend fun notifications(all: Boolean): List<Notification>
     /** Reads notifications from the server now (the app came to the front). */
     fun refreshNotifications()
     /** Battery saver: without the device link the core reads notifications every 5 minutes instead of every minute. */

@@ -31,8 +31,9 @@ import org.junit.runners.MethodSorters
 /**
  * The app against the AgentHub stand-in (client/ci/standin) on an emulator: signing in, projects, a chat with
  * Markdown, a picture and a question card, a streamed answer with its Stop button, search, a notification while the
- * app is in the background, settings, the House, and controlling the stand-in desktop. Screenshots of every step go
- * to the app's files ("screenshots"), which the workflow collects.
+ * app is in the background, settings, the House, controlling the stand-in desktop, an agent's Allow prompt, and
+ * answering a question in one's own words. Screenshots of every step go to the app's files ("screenshots"), which the
+ * workflow collects.
  *
  * Arguments: `server` (the stand-in as the emulator reaches it), `username`, `password`.
  */
@@ -128,7 +129,8 @@ class EndToEndTest {
     fun g_houseOpensInsideTheApp() {
         home()
         find(By.desc("The House")).click()
-        assertTrue(device.wait(Until.hasObject(By.textContains("The House")), 15_000))
+        // The stand-in's page itself, signed in with the app's login (the bar above also says "The House").
+        assertTrue("the House page loads signed in", device.wait(Until.hasObject(By.text("Signed in.")), 15_000))
         screenshot("10-house")
     }
 
@@ -177,6 +179,21 @@ class EndToEndTest {
         assertTrue("the agent is allowed: $answer", answer?.contains("\"allowed\":true") == true)
     }
 
+    /** A question is answered in the person's own words in its card, as on the website, and sent as the next message. */
+    @Test
+    fun j_answersAQuestionInOwnWords() {
+        openConversation("Welcome")
+        // The stand-in ends an answer with a question card when the prompt says "question".
+        find(By.res("prompt")).text = "One more question, please"
+        find(By.res("send")).click()
+        val input = find(By.res("question-input").enabled(true), timeoutMs = 30_000)
+        input.text = "MariaDB, please"
+        screenshot("14-own-answer")
+        find(By.res("question-answer").enabled(true)).click()
+        assertNotNull("the answer goes out as the next message and is answered", device.wait(Until.findObject(By.res("stop")), 10_000))
+        assertTrue("the answer is the newest message", device.hasObject(By.text("MariaDB, please")))
+    }
+
     // ------------------------------------------------------------ helpers
 
     private fun launch() {
@@ -215,7 +232,8 @@ class EndToEndTest {
      */
     private fun startControlService() {
         // Through UiDevice, whose accessibility connection keeps the services on (instrumentation.uiAutomation would
-        // reconnect without that flag).
+        // reconnect without that flag). Cleared first: writing the value it already has would not start the service.
+        device.executeShellCommand("settings delete secure enabled_accessibility_services")
         device.executeShellCommand("settings put secure enabled_accessibility_services $packageName/$packageName.device.ControlService")
         device.executeShellCommand("settings put secure accessibility_enabled 1")
         val accessibility = instrumentation.targetContext.getSystemService(AccessibilityManager::class.java)

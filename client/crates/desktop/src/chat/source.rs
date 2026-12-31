@@ -3,7 +3,7 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use agenthub_core::{
-    Client,
+    Client, Revision,
     api::{Part, Turn},
 };
 use gpui::SharedString;
@@ -17,6 +17,13 @@ pub struct TurnSummary {
     /// Bytes of prompt and answer text.
     pub weight: u32,
     pub state: TurnState,
+}
+
+/// Every turn of a conversation, oldest first, as the client knew it at `revision`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TurnIndex {
+    pub turns: Vec<TurnSummary>,
+    pub revision: Revision,
 }
 
 #[derive(Clone, Debug, thiserror::Error)]
@@ -34,7 +41,7 @@ pub type SourceFuture<T> = Pin<Box<dyn Future<Output = Result<T, SourceError>> +
 /// Runs off the drawing thread; both calls may take as long as a disk or network read.
 pub trait TurnSource: Send + Sync + 'static {
     /// Every turn, oldest first.
-    fn index(&self) -> SourceFuture<Vec<TurnSummary>>;
+    fn index(&self) -> SourceFuture<TurnIndex>;
     /// These turns, in the order asked.
     fn load(&self, ids: Vec<SharedString>) -> SourceFuture<Vec<Arc<Turn>>>;
     /// The whole output of a tool part the server sent shortened.
@@ -48,14 +55,16 @@ pub struct ClientTurns {
 }
 
 impl TurnSource for ClientTurns {
-    fn index(&self) -> SourceFuture<Vec<TurnSummary>> {
+    fn index(&self) -> SourceFuture<TurnIndex> {
         let (client, conversation) = (self.client.clone(), self.conversation.clone());
         Box::pin(async move {
             let index = client.turn_index(&conversation).await?;
-            Ok(index
+            let turns = index
+                .turns
                 .into_iter()
                 .map(|t| TurnSummary { id: t.id.into(), weight: t.weight, state: turn_state(&t.status) })
-                .collect())
+                .collect();
+            Ok(TurnIndex { turns, revision: index.revision })
         })
     }
 

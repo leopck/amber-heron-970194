@@ -139,6 +139,7 @@ pub(crate) fn notification(value: &Value) -> Notification {
         turn_id: str_field(value, "turnId"),
         status: NotificationStatus::parse(value.get("status").and_then(Value::as_str).unwrap_or("unread")),
         created_at: value.get("createdAt").and_then(Value::as_i64).unwrap_or(0),
+        revision: crate::revision::Revision::default(),
     }
 }
 

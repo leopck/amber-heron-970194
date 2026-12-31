@@ -11,8 +11,11 @@ use crate::host::{ScreenSize, SessionInfo};
 pub enum Event {
     /// The state of the connection to the server (the device socket, which also brings notifications).
     Connection(ConnectionState),
+    /// May arrive before the page `open_conversation` returns: show the page with the higher revision.
     Conversation { id: String, change: ConversationChange },
+    /// Keep the turn with the higher revision when it also arrives from a page or `turns`.
     Turn { conversation: String, turn: Arc<Turn>, change: TurnChange },
+    /// Keep the version with the higher revision when it also arrives in a list from `notifications`.
     Notification(Notification),
     Devices(Vec<Device>),
     Session(SessionEvent),

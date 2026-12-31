@@ -4,19 +4,25 @@
 //!
 //! While a turn's rows are being built, newer versions of that turn wait; only the newest is built next, so a fast
 //! stream skips intermediate states instead of queueing them.
+//!
+//! Turns and the index arrive along several paths (loads, live events, the server's newest page, index reads) in any
+//! order; each carries the client's [`Revision`], and an older value never replaces a newer one.
 
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
 
-use agenthub_core::api::{TurnPage, Turn};
+use agenthub_core::{
+    Revision,
+    api::{Turn, TurnPage},
+};
 use gpui::{AppContext, Context, Entity, SharedString};
 
 use super::{
     prepare::{BlockCache, PrepareContext, estimate_weight, part_key, turn_rows, turn_state},
     row::TurnState,
-    source::{SourceError, TurnSource, TurnSummary},
+    source::{SourceError, TurnIndex, TurnSource},
     view::{ChatEvent, ChatView},
 };
 
@@ -55,6 +61,10 @@ pub struct ConversationModel {
     /// The state of every turn, loaded or not, for the stop button, the queue and "Continue".
     states: HashMap<SharedString, TurnState>,
     index: IndexStatus,
+    /// The revision of the index shown.
+    index_revision: Revision,
+    /// The revision of the newest version of each turn seen, loaded or not.
+    revisions: HashMap<SharedString, Revision>,
 }
 
 impl ConversationModel {
@@ -77,6 +87,8 @@ impl ConversationModel {
             generation: 0,
             states: HashMap::new(),
             index: IndexStatus::Loading,
+            index_revision: Revision::default(),
+            revisions: HashMap::new(),
         }
     }
 
@@ -110,9 +122,7 @@ impl ConversationModel {
     pub fn open(&mut self, source: Arc<dyn TurnSource>, cx: &mut Context<Self>) {
         self.generation += 1;
         self.source = Some(source);
-        self.slots.clear();
-        self.loading.clear();
-        self.states.clear();
+        self.forget_turns();
         self.context = PrepareContext::default();
         self.visible = (usize::MAX, usize::MAX);
         self.index = IndexStatus::Loading;
@@ -125,14 +135,25 @@ impl ConversationModel {
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.generation += 1;
         self.source = None;
-        self.slots.clear();
-        self.loading.clear();
-        self.states.clear();
+        self.forget_turns();
         self.context = PrepareContext::default();
         self.visible = (usize::MAX, usize::MAX);
         self.index = IndexStatus::Ready;
         self.view.update(cx, |view, cx| view.reset(Vec::new(), cx));
         cx.notify();
+    }
+
+    fn forget_turns(&mut self) {
+        self.slots.clear();
+        self.loading.clear();
+        self.states.clear();
+        self.revisions.clear();
+        self.index_revision = Revision::default();
+    }
+
+    /// Whether a newer version of turn `id` than `revision` was seen already.
+    fn has_newer(&self, id: &SharedString, revision: Revision) -> bool {
+        self.revisions.get(id).is_some_and(|seen| seen.is_newer_than(revision))
     }
 
     /// Reads the list of turns again, after the client stored more of the conversation's history.
@@ -155,7 +176,7 @@ impl ConversationModel {
         .detach();
     }
 
-    fn index_arrived(&mut self, index: Result<Vec<TurnSummary>, SourceError>, cx: &mut Context<Self>) {
+    fn index_arrived(&mut self, index: Result<TurnIndex, SourceError>, cx: &mut Context<Self>) {
         let index = match index {
             Ok(index) => index,
             Err(e) => {
@@ -167,14 +188,31 @@ impl ConversationModel {
                 return;
             }
         };
-        for summary in &index {
+        if self.index_revision.is_newer_than(index.revision) {
+            return;
+        }
+        self.index_revision = index.revision;
+        for summary in &index.turns {
             self.states.entry(summary.id.clone()).or_insert(summary.state);
         }
-        let turns: Vec<(SharedString, f32)> = index.into_iter().map(|s| (s.id, estimate_weight(s.weight))).collect();
+        let later = self.turns_newer_than(&index, cx);
+        let mut turns: Vec<(SharedString, f32)> = index.turns.into_iter().map(|s| (s.id, estimate_weight(s.weight))).collect();
+        // Their estimates stay as they are: the view keeps the estimate of every turn it already has.
+        turns.extend(later.into_iter().map(|id| (id, estimate_weight(0))));
         let first = self.view.read(cx).turn_count() == 0;
         self.view.update(cx, |view, cx| if first { view.reset(turns, cx) } else { view.reindex(turns, cx) });
         self.index = IndexStatus::Ready;
         cx.notify();
+    }
+
+    /// Turns shown that `index` does not list because they arrived after it was read, oldest first.
+    fn turns_newer_than(&self, index: &TurnIndex, cx: &Context<Self>) -> Vec<SharedString> {
+        let listed: HashSet<&str> = index.turns.iter().map(|s| s.id.as_ref()).collect();
+        let view = self.view.read(cx);
+        (0..view.turn_count())
+            .filter_map(|t| view.turn_id(t))
+            .filter(|id| !listed.contains(id.as_ref()) && self.has_newer(id, index.revision))
+            .collect()
     }
 
     /// The server's newest turns, after the local store's were shown.
@@ -268,9 +306,10 @@ impl ConversationModel {
         for (turn, rows, cache) in prepared {
             let id: SharedString = turn.id.as_str().into();
             let Some(index) = self.view.read(cx).turn_by_id(&id) else { continue };
-            if !self.is_near(index) {
+            if !self.is_near(index) || self.has_newer(&id, turn.revision) {
                 continue;
             }
+            self.revisions.insert(id.clone(), turn.revision);
             self.slots.insert(id.clone(), TurnSlot { turn: Some(turn), cache: Some(cache), waiting: None });
             self.view.update(cx, |view, cx| view.load_turn(id, rows, cx));
         }
@@ -279,6 +318,10 @@ impl ConversationModel {
     /// A turn started, grew or finished. Turns far from the reader are left to be loaded when the reader comes back.
     pub fn turn_changed(&mut self, turn: Arc<Turn>, cx: &mut Context<Self>) {
         let id: SharedString = turn.id.as_str().into();
+        if self.has_newer(&id, turn.revision) {
+            return;
+        }
+        self.revisions.insert(id.clone(), turn.revision);
         let state = turn_state(&turn.status);
         if self.states.insert(id.clone(), state) != Some(state) {
             cx.notify();
@@ -399,4 +442,127 @@ fn is_shortened(turn: &Turn, part: &str) -> bool {
         .iter()
         .flat_map(|r| &r.parts)
         .any(|p| matches!(p, agenthub_core::api::Part::Tool(t) if t.id == part && t.truncated))
+}
+
+#[cfg(test)]
+mod tests {
+    use agenthub_core::api::Status;
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::{
+        chat::source::{SourceFuture, TurnSummary},
+        images::{ImageLoader, ImageStore, LoadError, LoadFuture, PICTURE_BUDGET_BYTES},
+    };
+
+    /// A conversation whose index reads and turn loads finish when the test sends their result.
+    struct HeldTurns {
+        index: async_channel::Receiver<TurnIndex>,
+        loads: async_channel::Receiver<Vec<Arc<Turn>>>,
+    }
+
+    fn released<T: Send + 'static>(results: &async_channel::Receiver<T>) -> SourceFuture<T> {
+        let results = results.clone();
+        Box::pin(async move { results.recv().await.map_err(|e| SourceError(e.to_string())) })
+    }
+
+    impl TurnSource for HeldTurns {
+        fn index(&self) -> SourceFuture<TurnIndex> {
+            released(&self.index)
+        }
+
+        fn load(&self, _ids: Vec<SharedString>) -> SourceFuture<Vec<Arc<Turn>>> {
+            released(&self.loads)
+        }
+
+        fn full_output(&self, _turn: SharedString, _part: SharedString) -> SourceFuture<Arc<str>> {
+            Box::pin(async { Err(SourceError("no tool outputs here".into())) })
+        }
+    }
+
+    struct NoPictures;
+
+    impl ImageLoader for NoPictures {
+        fn load(&self, _url: SharedString, _max_px: u32) -> LoadFuture {
+            Box::pin(async { Err(LoadError("no pictures here".into())) })
+        }
+    }
+
+    struct Opened {
+        model: Entity<ConversationModel>,
+        view: Entity<ChatView>,
+        index: async_channel::Sender<TurnIndex>,
+        loads: async_channel::Sender<Vec<Arc<Turn>>>,
+    }
+
+    fn open_held(cx: &mut TestAppContext) -> Opened {
+        let (index, index_results) = async_channel::unbounded();
+        let (loads, load_results) = async_channel::unbounded();
+        let (model, view) = cx.update(|cx| {
+            let images = cx.new(|_| ImageStore::new(Arc::new(NoPictures), PICTURE_BUDGET_BYTES));
+            let view = cx.new(|cx| ChatView::new(images, cx));
+            let model = cx.new(|cx| ConversationModel::new(view.clone(), cx));
+            (model, view)
+        });
+        let source = Arc::new(HeldTurns { index: index_results, loads: load_results });
+        model.update(cx, |model, cx| model.open(source, cx));
+        Opened { model, view, index, loads }
+    }
+
+    fn turn(id: &str, prompt: &str, revision: u64) -> Arc<Turn> {
+        Arc::new(Turn {
+            id: id.into(),
+            conversation_id: "c1".into(),
+            prompt: prompt.into(),
+            status: Status::Done,
+            created_at: 0,
+            attachments: Vec::new(),
+            files: Vec::new(),
+            responses: Vec::new(),
+            revision: Revision::from_value(revision),
+        })
+    }
+
+    fn index(ids: &[&str], revision: u64) -> TurnIndex {
+        let turns = ids.iter().map(|id| TurnSummary { id: (*id).into(), weight: 10, state: TurnState::Done }).collect();
+        TurnIndex { turns, revision: Revision::from_value(revision) }
+    }
+
+    fn shown_turns(opened: &Opened, cx: &mut TestAppContext) -> Vec<SharedString> {
+        opened.view.read_with(cx, |view, _| (0..view.turn_count()).filter_map(|t| view.turn_id(t)).collect())
+    }
+
+    #[gpui::test]
+    fn a_turn_that_arrived_while_the_first_index_was_read_stays_shown(cx: &mut TestAppContext) {
+        let opened = open_held(cx);
+        opened.model.update(cx, |model, cx| model.turn_changed(turn("t1", "from the server", 2), cx));
+        opened.index.try_send(index(&[], 1)).unwrap();
+        cx.run_until_parked();
+        assert_eq!(shown_turns(&opened, cx), vec![SharedString::from("t1")]);
+    }
+
+    #[gpui::test]
+    fn an_index_read_before_the_one_shown_is_ignored(cx: &mut TestAppContext) {
+        let opened = open_held(cx);
+        opened.index.try_send(index(&["t1", "t2"], 5)).unwrap();
+        cx.run_until_parked();
+        opened.model.update(cx, |model, cx| model.refresh_index(cx));
+        opened.index.try_send(index(&["t1"], 4)).unwrap();
+        cx.run_until_parked();
+        assert_eq!(shown_turns(&opened, cx), vec![SharedString::from("t1"), SharedString::from("t2")]);
+    }
+
+    #[gpui::test]
+    fn a_load_that_finishes_after_a_newer_live_version_does_not_replace_it(cx: &mut TestAppContext) {
+        let opened = open_held(cx);
+        opened.index.try_send(index(&["t1"], 1)).unwrap();
+        cx.run_until_parked();
+        opened.model.update(cx, |model, cx| model.viewport(0, 0, cx));
+        opened.model.update(cx, |model, cx| model.turn_changed(turn("t1", "live", 3), cx));
+        cx.run_until_parked();
+        opened.loads.try_send(vec![turn("t1", "stored", 2)]).unwrap();
+        cx.run_until_parked();
+        let kept = opened.model.read_with(cx, |model, _| model.slots["t1"].turn.as_ref().map(|t| t.prompt.clone()));
+        assert_eq!(kept.as_deref(), Some("live"));
+    }
 }

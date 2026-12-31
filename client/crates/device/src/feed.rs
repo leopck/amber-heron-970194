@@ -32,6 +32,8 @@ const RECHECK_AFTER: Duration = Duration::from_millis(100);
 const FIRST_GLANCES: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(300)];
 /// … and then at this interval, as long as no frame arrives.
 const GLANCE_EVERY: Duration = Duration::from_secs(1);
+/// Taking a picture apart from the stream makes it deliver a frame of what it missed, within this time.
+const BROUGHT_WITHIN: Duration = Duration::from_millis(100);
 /// The longest the glancing thread sleeps before it looks whether the viewer is still there.
 const VIEWER_CHECK: Duration = Duration::from_millis(100);
 
@@ -385,20 +387,21 @@ impl ScreenFeed {
     /// Takes a small picture, and runs the full comparison when it differs from the last one while no frame
     /// arrived in between: a change the stream did not report.
     fn glance(&self, glances: &mut Glances, arrivals: u64) {
+        let started = Instant::now();
         let small = match &self.lock().stream {
             Some((stream, _)) => stream.small_picture(),
             None => return,
         };
         // A glance that fails is like none: the stream's own frames remain.
         let Ok(Some(small)) = small else {
-            glances.taken(None, arrivals);
+            glances.taken(None, arrivals, started);
             return;
         };
         if glances.is_unexplained(&small, arrivals) {
             let _checking = self.checking.lock().unwrap_or_else(PoisonError::into_inner);
             self.compare_with_picture().ok();
         }
-        glances.taken(Some(small), arrivals);
+        glances.taken(Some(small), arrivals, started);
     }
 
     /// When the newest frame arrived, and how many frames did so far.
@@ -473,44 +476,60 @@ impl ScreenFeed {
 struct Glances {
     last: Option<Arc<dyn CapturedFrame>>,
     /// The frames that had arrived when the last picture was taken.
-    arrivals_then: u64,
-    last_at: Option<Instant>,
-    /// Pictures taken since the newest frame arrived.
+    arrivals_at_last: u64,
+    last_started: Option<Instant>,
+    /// The frames the schedule has seen, and when the newest of them that restarted it arrived.
+    frames_seen: u64,
+    frame_at: Option<Instant>,
+    /// Pictures taken since that frame.
     since_frame: usize,
 }
 
 impl Glances {
-    /// When the next picture is due, given the newest frame's arrival and the frames so far.
+    /// When the next picture is due, given the newest frame's arrival and the frames so far. A frame that the last
+    /// picture made the stream deliver does not restart the schedule: on a still screen that would repeat for ever.
     fn next_at(&mut self, arrived_at: Option<Instant>, arrivals: u64) -> Instant {
-        if arrivals != self.arrivals_then {
-            self.since_frame = 0;
+        if arrivals != self.frames_seen {
+            self.frames_seen = arrivals;
+            if !self.brought_by_last(arrived_at) {
+                self.frame_at = arrived_at;
+                self.since_frame = 0;
+            }
         }
-        let first = arrived_at
+        let first = self
+            .frame_at
             .zip(FIRST_GLANCES.get(self.since_frame))
             .map(|(arrived, after)| arrived + *after);
-        match (first, self.last_at) {
+        match (first, self.last_started) {
             (Some(due), _) => due,
             (None, Some(last)) => last + GLANCE_EVERY,
             (None, None) => Instant::now(),
         }
     }
 
+    fn brought_by_last(&self, arrived_at: Option<Instant>) -> bool {
+        match (self.last_started, arrived_at) {
+            (Some(started), Some(arrived)) => {
+                arrived >= started && arrived < started + BROUGHT_WITHIN
+            }
+            _ => false,
+        }
+    }
+
     /// Whether `small` shows a change that no frame since the last picture accounts for.
     fn is_unexplained(&self, small: &Arc<dyn CapturedFrame>, arrivals: u64) -> bool {
-        arrivals == self.arrivals_then
+        arrivals == self.arrivals_at_last
             && self
                 .last
                 .as_ref()
                 .is_some_and(|last| !changed_tiles(&last.frame(), &small.frame()).is_empty())
     }
 
-    fn taken(&mut self, small: Option<Arc<dyn CapturedFrame>>, arrivals: u64) {
-        if arrivals != self.arrivals_then {
-            self.since_frame = 0;
-        }
+    /// Notes a picture started at `started`, when `arrivals` frames had arrived.
+    fn taken(&mut self, small: Option<Arc<dyn CapturedFrame>>, arrivals: u64, started: Instant) {
         self.last = small;
-        self.arrivals_then = arrivals;
-        self.last_at = Some(Instant::now());
+        self.arrivals_at_last = arrivals;
+        self.last_started = Some(started);
         self.since_frame += 1;
     }
 }

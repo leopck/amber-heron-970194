@@ -65,3 +65,26 @@ struct FrameStatsTests {
         #expect(FrameStats().summary(budgetSeconds: 1.0 / 60) == "no frames")
     }
 }
+
+struct RevisionTests {
+    @Test func theStoredPageArrivingAfterTheServersPageIsIgnored() {
+        var pages = PageRevisions()
+        let serverPage = pages.accept(12)
+        let storedPage = pages.accept(7)
+        #expect(serverPage && !storedPage)
+    }
+
+    @Test func pagesInOrderAreAllShown() {
+        var pages = PageRevisions()
+        let stored = pages.accept(7)
+        let server = pages.accept(12)
+        let same = pages.accept(12)
+        #expect(stored && server && same)
+    }
+
+    @Test func anOlderLoadedTurnDoesNotReplaceANewerLiveOne() {
+        #expect(!TurnRevisions.shouldReplace(held: 30, with: 21))
+        #expect(TurnRevisions.shouldReplace(held: 30, with: 31))
+        #expect(TurnRevisions.shouldReplace(held: nil, with: 1))
+    }
+}

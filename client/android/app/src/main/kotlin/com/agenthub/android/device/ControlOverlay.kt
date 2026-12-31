@@ -3,6 +3,7 @@ package com.agenthub.android.device
 import android.accessibilityservice.AccessibilityService
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -95,22 +96,25 @@ class ControlOverlay(private val service: AccessibilityService, private val onOu
     /** A question over all apps. A new question closes the previous one unanswered. */
     fun ask(content: PromptContent, onAnswer: (Boolean?) -> Unit) {
         closePrompt()
+        val colors = if (isNight()) PromptColors.DARK else PromptColors.LIGHT
         val card = LinearLayout(service).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(Color.WHITE)
+            background = rounded(colors.card)
             setPadding(dp(20), dp(18), dp(20), dp(12))
         }
-        card.addView(label(content.title, 18f, bold = true))
+        card.addView(label(content.title, 18f, colors.text, bold = true))
         for ((heading, body) in content.sections) {
-            card.addView(label(heading, 13f, bold = true, color = Color.DKGRAY).apply { setPadding(0, dp(12), 0, 0) })
-            card.addView(label(body, 15f))
+            card.addView(label(heading, 13f, colors.heading, bold = true).apply { setPadding(0, dp(12), 0, 0) })
+            card.addView(label(body, 15f, colors.text))
         }
-        card.addView(label(content.footnote, 12f, color = Color.GRAY).apply { setPadding(0, dp(12), 0, 0) })
+        card.addView(label(content.footnote, 12f, colors.muted).apply { setPadding(0, dp(12), 0, 0) })
         val buttons = LinearLayout(service).apply { gravity = Gravity.END }
         buttons.addView(Button(service).apply { text = Prompts.REFUSE; setOnClickListener { answer(false) } })
         buttons.addView(allowButton())
         card.addView(buttons)
-        val layout = params(dp(340), WindowManager.LayoutParams.WRAP_CONTENT, touchable = true, gravity = Gravity.CENTER)
+        // At most 340 dp wide, and on a narrow screen 16 dp from each edge.
+        val width = minOf(dp(340), service.resources.displayMetrics.widthPixels - dp(32))
+        val layout = params(width, WindowManager.LayoutParams.WRAP_CONTENT, touchable = true, gravity = Gravity.CENTER)
         layout.dimAmount = 0.4f
         layout.flags = layout.flags or WindowManager.LayoutParams.FLAG_DIM_BEHIND
         windows.addView(card, layout)
@@ -145,7 +149,18 @@ class ControlOverlay(private val service: AccessibilityService, private val onOu
         promptAnswer = null
     }
 
-    private fun label(text: String, sizeSp: Float, bold: Boolean = false, color: Int = Color.BLACK) = TextView(service).apply {
+    private fun isNight(): Boolean =
+        service.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+
+    /** The app's colours (web/src/styles.css) for a question drawn over other apps. */
+    private class PromptColors(val card: Int, val text: Int, val heading: Int, val muted: Int) {
+        companion object {
+            val LIGHT = PromptColors(Color.WHITE, Color.rgb(0x17, 0x19, 0x23), Color.rgb(0x3F, 0x45, 0x55), Color.rgb(0x6F, 0x76, 0x87))
+            val DARK = PromptColors(Color.rgb(0x19, 0x1C, 0x24), Color.rgb(0xE9, 0xEA, 0xF0), Color.rgb(0xB4, 0xB8, 0xC5), Color.rgb(0x7D, 0x83, 0x94))
+        }
+    }
+
+    private fun label(text: String, sizeSp: Float, color: Int, bold: Boolean = false) = TextView(service).apply {
         this.text = text
         setTextColor(color)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp)

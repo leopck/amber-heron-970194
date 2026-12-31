@@ -27,6 +27,8 @@ final class ConversationModel {
 
     private let client: HubClient
     @ObservationIgnored private var rowsScheduled = false
+    /// The stored page and the server's newer one can arrive in either order; an older page must not replace a newer one.
+    @ObservationIgnored private var pages = PageRevisions()
 
     init(conversationID: String, projectID: String, client: HubClient) {
         self.conversationID = conversationID
@@ -61,7 +63,7 @@ final class ConversationModel {
             let page = try await client.earlierTurns(conversation: conversationID, before: first)
             let known = Set(turnOrder)
             let older = page.turns.filter { !known.contains($0.id) }
-            for turn in older { turns[turn.id] = state(of: turn, previous: nil, change: .replaced) }
+            for turn in older where turns[turn.id] == nil { turns[turn.id] = state(of: turn, previous: nil, change: .replaced) }
             turnOrder.insert(contentsOf: older.map(\.id), at: 0)
             hasEarlier = page.hasMore
             scheduleRows()
@@ -78,6 +80,7 @@ final class ConversationModel {
     }
 
     func apply(_ turn: HubTurn, change: HubTurnChange) {
+        guard TurnRevisions.shouldReplace(held: turns[turn.id]?.revision, with: turn.revision) else { return }
         if turns[turn.id] == nil { turnOrder.append(turn.id) }
         turns[turn.id] = state(of: turn, previous: turns[turn.id], change: change)
         scheduleRows()
@@ -94,9 +97,17 @@ final class ConversationModel {
     }
 
     private func replace(with page: HubTurnPage, keeping olderIDs: [String] = []) {
+        guard pages.accept(page.revision) else { return }
         var fresh: [String: TurnState] = [:]
         for id in olderIDs { fresh[id] = turns[id] }
-        for turn in page.turns { fresh[turn.id] = state(of: turn, previous: turns[turn.id], change: .replaced) }
+        for turn in page.turns {
+            // A live update may already have moved this turn past the page's copy.
+            if let known = turns[turn.id], !TurnRevisions.shouldReplace(held: known.revision, with: turn.revision) {
+                fresh[turn.id] = known
+            } else {
+                fresh[turn.id] = state(of: turn, previous: turns[turn.id], change: .replaced)
+            }
+        }
         turns = fresh
         turnOrder = olderIDs + page.turns.map(\.id)
         hasEarlier = olderIDs.isEmpty ? page.hasMore : hasEarlier

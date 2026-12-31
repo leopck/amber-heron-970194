@@ -25,7 +25,7 @@ use crate::{
         admission::ShapingBudget,
         model::ConversationModel,
         row::TurnState,
-        source::{SourceError, SourceFuture, TurnSource, TurnSummary},
+        source::{SourceError, SourceFuture, TurnIndex, TurnSource, TurnSummary},
         view::ChatView,
     },
     images::{Decoded, ImageLoader, ImageStore, LoadError, LoadFuture, PICTURE_BUDGET_BYTES},
@@ -397,6 +397,7 @@ fn bench_turn(index: usize, prompt: &str, answer: &str, status: Status, with_too
         prompt: Arc::from(prompt),
         status: status.clone(),
         created_at: 0,
+        revision: Default::default(),
         attachments: Vec::new(),
         files: Vec::new(),
         responses: vec![Response {
@@ -436,10 +437,10 @@ fn generated_turn(index: usize) -> Arc<Turn> {
 }
 
 impl TurnSource for GeneratedTurns {
-    fn index(&self) -> SourceFuture<Vec<TurnSummary>> {
+    fn index(&self) -> SourceFuture<TurnIndex> {
         let count = self.count;
         Box::pin(async move {
-            Ok((0..count)
+            let turns = (0..count)
                 .map(|i| {
                     let (prompt, answer) = turn_text(i);
                     TurnSummary {
@@ -448,7 +449,8 @@ impl TurnSource for GeneratedTurns {
                         state: TurnState::Done,
                     }
                 })
-                .collect())
+                .collect();
+            Ok(TurnIndex { turns, revision: Default::default() })
         })
     }
 
@@ -617,7 +619,7 @@ mod tests {
     #[test]
     fn a_generated_turn_loads_the_same_every_time() {
         let source = GeneratedTurns { count: 12 };
-        let index = futures_lite_block_on(source.index()).expect("index");
+        let index = futures_lite_block_on(source.index()).expect("index").turns;
         assert_eq!(index.len(), 12);
         let ids = vec![index[6].id.clone(), index[6].id.clone()];
         let turns = futures_lite_block_on(source.load(ids)).expect("turns");
