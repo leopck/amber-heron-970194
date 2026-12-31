@@ -168,12 +168,7 @@ class EndToEndTest {
      */
     @Test
     fun i_tappingAllowApprovesTheAgent() {
-        startControlService()
-        home()
-        find(By.desc("Settings")).click()
-        val agents = find(By.res("settings-allow-agents"))
-        if (!agents.isChecked) agents.click()
-        SystemClock.sleep(1500)
+        allowAgents()
         val phone = phoneId()
         var answer: String? = null
         val approval = Thread {
@@ -210,12 +205,7 @@ class EndToEndTest {
      */
     @Test
     fun k_agentTextLeavesWhenAQuestionOpens() {
-        startControlService()
-        home()
-        find(By.desc("Settings")).click()
-        val agents = find(By.res("settings-allow-agents"))
-        if (!agents.isChecked) agents.click()
-        SystemClock.sleep(1500)
+        allowAgents()
         val phone = phoneId()
         val show = JSONObject().put("text", "Tap Allow to continue").put("marks", org.json.JSONArray())
         val shown = JSONObject(call(phone, "show", show)).getJSONObject("result")
@@ -237,19 +227,17 @@ class EndToEndTest {
     /**
      * System UI's own questions are guarded, its notification shade is not. Another app's screen-recording request
      * (here this test's own, which AgentHub's consent gate does not cover) shows System UI's dialog; an agent's tap on
-     * its positive button is refused. What the dialog consists of goes to `systemui-dialog.txt` beside the pictures,
-     * since the rule rests on its button ids. Then a tap on a notification in the shade still works. The request comes
-     * from ScreenCaptureRequestActivity, which waits for its result (System UI closes the dialog at once otherwise) and
-     * covers AgentHub, whose own windows would refuse the tap for another reason.
+     * its positive button is refused. Android 14 and later withhold the dialog from AgentHub's service, so the agent
+     * gets no element for it and taps where the picture shows the button; older ones give the element, which System
+     * UI's rule guards. What the dialog consists of goes to `systemui-dialog.txt` beside the pictures, since the rule
+     * rests on its button ids, and the agent's look to `look-recording-consent.json`. Then a tap on a notification in
+     * the shade still works. The request comes from ScreenCaptureRequestActivity, which waits for its result (System UI
+     * closes the dialog at once otherwise) and covers AgentHub, whose own windows would refuse the tap for another
+     * reason.
      */
     @Test
     fun l_systemUiQuestionsAreGuardedAndTheShadeIsNot() {
-        startControlService()
-        home()
-        find(By.desc("Settings")).click()
-        val agents = find(By.res("settings-allow-agents"))
-        if (!agents.isChecked) agents.click()
-        SystemClock.sleep(1500)
+        allowAgents()
         val phone = phoneId()
 
         instrumentation.context.startActivity(
@@ -263,12 +251,17 @@ class EndToEndTest {
             screenshot("17-recording-consent")
             val positive = parts.firstOrNull { it.resourceName == "android:id/button1" } ?: dialog
             val label = positive.text ?: positive.contentDescription
-            val element = elementLabelled(look(phone), label) ?: throw AssertionError("The agent does not see \"$label\"")
-            val tapped = act(phone, JSONObject().put("type", "click").put("element", element).put("button", "left").put("count", 1))
-            assertTrue(
-                "an agent's tap on System UI's \"$label\" is refused as a permission dialog: $tapped",
-                tapped.optString("error").contains("cannot answer Android's permission dialogs"),
-            )
+            val screen = look(phone)
+            record("look-recording-consent.json", screen.toString(2))
+            val element = elementLabelled(screen, label)
+            val (target, refusal) = if (element != null) {
+                JSONObject().put("element", element) to "cannot answer Android's permission dialogs"
+            } else {
+                assertTrue("the look says a window is withheld: ${screen.optString("note")}", screen.optString("note").contains("Android does not let this phone read a window"))
+                pointOf(screen, positive.visibleCenter) to "cannot touch a window Android does not let AgentHub read"
+            }
+            val tapped = act(phone, target.put("type", "click").put("button", "left").put("count", 1))
+            assertTrue("an agent's tap on System UI's \"$label\" is refused: $tapped", tapped.optString("error").contains(refusal))
         } finally {
             // The dialog would otherwise stay over every later test.
             val cancel = device.findObject(By.pkg("com.android.systemui").res("android:id/button2"))
@@ -291,12 +284,7 @@ class EndToEndTest {
      */
     @Test
     fun m_aControlCharacterInTypedTextRefusesTheWholeAct() {
-        startControlService()
-        home()
-        find(By.desc("Settings")).click()
-        val agents = find(By.res("settings-allow-agents"))
-        if (!agents.isChecked) agents.click()
-        SystemClock.sleep(1500)
+        allowAgents()
         val refused = act(
             phoneId(),
             JSONObject().put("type", "key").put("keys", "home"),
@@ -394,6 +382,47 @@ class EndToEndTest {
         }
     }
 
+    /**
+     * An agent's look ends within about 5 s while the app in front does not answer, although Android waits up to 5 s
+     * for each request to that app: the answer says part of the screen could not be read and still has its picture.
+     * No UI Automator query touches the app while it is frozen, since each would wait for it too.
+     */
+    @Test
+    fun p_aLookEndsInTimeWhileAnAppDoesNotAnswer() {
+        allowAgents()
+        val phone = phoneId()
+        val other = instrumentation.context
+        other.startActivity(Intent(other, NotAnsweringActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        find(By.pkg(other.packageName).text(NotAnsweringActivity.LABEL), timeoutMs = 15_000)
+        // Its window was seen at most a second after it was drawn; it freezes FREEZE_AFTER_MS after its animation.
+        SystemClock.sleep(NotAnsweringActivity.FREEZE_AFTER_MS + 1_500)
+        try {
+            val startedMs = SystemClock.uptimeMillis()
+            val answer = JSONObject(call(phone, "look", JSONObject().put("edge", 640)))
+            val tookMs = SystemClock.uptimeMillis() - startedMs
+            screenshot("24-look-while-an-app-does-not-answer")
+            val screen = answer.getJSONObject("result")
+            assertTrue("the look answers without an error: $screen", !screen.has("error"))
+            assertTrue("the look ends within $LOOK_LIMIT_MS ms, not $tookMs ms", tookMs <= LOOK_LIMIT_MS)
+            assertTrue("the look says part of the screen was not read: ${screen.optString("note")}", screen.optString("note").contains("could not be read in time"))
+            assertTrue("the look has its picture", answer.optInt("pictureBytes") > 0)
+        } finally {
+            // Waits until it answers again and has closed, so the next test finds a working phone.
+            SystemClock.sleep(NotAnsweringActivity.FROZEN_MS)
+            device.wait(Until.gone(By.pkg(other.packageName)), 15_000)
+        }
+    }
+
+    /** AgentHub control on, with agents allowed in Settings. */
+    private fun allowAgents() {
+        startControlService()
+        home()
+        find(By.desc("Settings")).click()
+        val agents = find(By.res("settings-allow-agents"))
+        if (!agents.isChecked) agents.click()
+        SystemClock.sleep(1500)
+    }
+
     /** Fills in the sign-in screen for `address` with the stand-in's account and signs in. */
     private fun signIn(address: String) {
         find(By.res("server"), timeoutMs = 20_000).text = address
@@ -431,14 +460,34 @@ class EndToEndTest {
         (device.findObject(By.pkg("com.android.systemui").res("android:id/button1")) ?: start).click()
     }
 
-    /** The Stop action of AgentHub's connection notification in the open shade, expanding it when needed. */
+    /**
+     * The Stop action of AgentHub's connection notification in the open shade, scrolled to and expanded when needed
+     * (picture 18-notification-stop). When it is not there, what the shade shows goes to `shade.txt` beside the
+     * pictures.
+     */
     private fun tapNotificationStop() {
+        val systemUi = By.pkg("com.android.systemui")
+        val title = By.pkg("com.android.systemui").textContains("can see this screen")
         val stop = By.pkg("com.android.systemui").text(java.util.regex.Pattern.compile("(?i)stop"))
-        val action = device.wait(Until.findObject(stop), 5_000) ?: run {
-            find(By.pkg("com.android.systemui").textContains("can see this screen")).swipe(Direction.DOWN, 1f)
-            find(stop)
-        }
+        val notification = device.wait(Until.findObject(title), 5_000)
+            ?: device.findObject(By.res("com.android.systemui:id/notification_stack_scroller"))?.scrollUntil(Direction.DOWN, Until.findObject(title))
+            ?: run {
+                screenshot("failed-shade")
+                record("shade.txt", device.findObjects(systemUi).joinToString("\n") { "${it.className} id=${it.resourceName} text=${it.text} desc=${it.contentDescription}" })
+                throw AssertionError("AgentHub's notification is not in the shade")
+            }
+        if (!device.hasObject(stop)) notification.swipe(Direction.DOWN, 1f)
+        val action = find(stop)
+        screenshot("18-notification-stop")
         action.click()
+    }
+
+    /** A point of the display as an agent gives it: in the pixels of the look's `screen`. */
+    private fun pointOf(screen: JSONObject, display: android.graphics.Point): JSONObject {
+        val size = screen.getJSONObject("screen")
+        return JSONObject()
+            .put("x", display.x * size.getInt("width") / device.displayWidth)
+            .put("y", display.y * size.getInt("height") / device.displayHeight)
     }
 
     private fun standInSessionOpen(session: Int): Boolean = JSONObject(get("/standin/state")).getJSONArray("sessions").let { list ->
@@ -542,6 +591,8 @@ class EndToEndTest {
     private companion object {
         /** The heading above an agent's text (ControlOverlay's MarksView); nothing else on these screens has it. */
         val AGENT_SHOWS_ORANGE = Color.rgb(255, 170, 0)
+        /** How long an agent's look may take, the stand-in's way to and from the phone included. */
+        const val LOOK_LIMIT_MS = 5_000L
     }
 
     private fun desktopInputs(): Int = JSONObject(get("/standin/state")).getJSONArray("desktopInputs").length()

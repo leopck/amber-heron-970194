@@ -5,5 +5,9 @@
         <activity
             android:name="com.agenthub.android.ScreenCaptureRequestActivity"
             android:exported="true" />
+        <!-- EndToEndTest's stand-in for another app whose main thread stops answering. -->
+        <activity
+            android:name="com.agenthub.android.NotAnsweringActivity"
+            android:exported="true" />
     </application>
 </manifest>

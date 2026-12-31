@@ -14,6 +14,12 @@ enum class WindowKind {
     AgentHub,
     /** Android's permission and install dialogs, and the system settings pages about AgentHub. */
     Guarded,
+    /**
+     * A window whose content Android does not let AgentHub read: since Android 14 its permission and screen-sharing
+     * questions are withheld from accessibility services that are not assistive tools. Nobody knows what a touch
+     * there would answer.
+     */
+    Withheld,
 }
 
 /** A window on the screen and whose it is. */
@@ -22,9 +28,10 @@ data class ScreenWindow(val bounds: PixelRect, val kind: WindowKind)
 /** Whose a window is; `settingsPackage` is the system settings app as Android names it on this phone. */
 class WindowKinds(private val ownPackage: String, private val settingsPackage: String) {
     /**
-     * `namesAgentHub` is asked only for a system settings window: whether its text names this app, as its pages in
-     * App info, Accessibility and Special app access do. `hasDialogButton` is asked only for a System UI window:
-     * whether it has a standard dialog's positive button (`android:id/button1`).
+     * `packageName` is null when Android gives no content for the window. `namesAgentHub` is asked only for a system
+     * settings window: whether its text names this app, as its pages in App info, Accessibility and Special app access
+     * do. `hasDialogButton` is asked only for a System UI window: whether it has a standard dialog's positive button
+     * (`android:id/button1`).
      */
     fun of(
         packageName: String?,
@@ -33,6 +40,7 @@ class WindowKinds(private val ownPackage: String, private val settingsPackage: S
         hasDialogButton: () -> Boolean,
     ): WindowKind = when {
         isAccessibilityOverlay || packageName == ownPackage -> WindowKind.AgentHub
+        packageName == null -> WindowKind.Withheld
         packageName in PERMISSION_PACKAGES -> WindowKind.Guarded
         packageName == settingsPackage && namesAgentHub() -> WindowKind.Guarded
         // System UI's questions (another app's screen recording, USB debugging) are standard dialogs; its
@@ -107,7 +115,7 @@ class InjectionGate {
 
     /**
      * Throws when an injected step may not run now: a question is open, or a touch or the focused field (`focus`, for
-     * text and keys) is in AgentHub's own or a guarded window.
+     * text and keys) is in AgentHub's own, a guarded or a withheld window.
      */
     fun check(touches: List<DisplayPoint>, windows: List<ScreenWindow>, focus: WindowKind = WindowKind.Ordinary) {
         if (isAsking) throw InjectionRefusedException("A question is open on the phone; nothing is touched until the person answers it")
@@ -116,5 +124,11 @@ class InjectionGate {
         if (WindowKind.Guarded in reached) {
             throw InjectionRefusedException("Agents and other devices cannot answer Android's permission dialogs or change AgentHub's settings on this phone")
         }
+        if (WindowKind.Withheld in reached) throw InjectionRefusedException(WITHHELD_REFUSAL)
+    }
+
+    companion object {
+        const val WITHHELD_REFUSAL =
+            "Agents and other devices cannot touch a window Android does not let AgentHub read, as it does for its permission and screen-sharing questions"
     }
 }

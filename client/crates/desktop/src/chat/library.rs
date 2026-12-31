@@ -30,6 +30,15 @@ pub enum Loadable<T> {
 }
 
 impl<T> Loadable<T> {
+    /// The answer to a refresh. What is shown stays when the request did not get to the server: the chat's notice
+    /// says so, and the list comes back with the connection.
+    fn refreshed(self, result: agenthub_core::Result<T>) -> Self {
+        if matches!(self, Loadable::Ready(_)) && Reach::of(&result) != Reach::Reachable {
+            return self;
+        }
+        Loadable::from_result(result)
+    }
+
     fn from_result(result: agenthub_core::Result<T>) -> Self {
         match result {
             Ok(value) => Loadable::Ready(value),
@@ -51,7 +60,7 @@ pub enum Reach {
 
 impl Reach {
     /// What the last request to find out says.
-    fn of(answer: &Result<agenthub_core::api::Me, agenthub_core::Error>) -> Self {
+    fn of<T>(answer: &agenthub_core::Result<T>) -> Self {
         match answer {
             Err(agenthub_core::Error::Network(_)) => Reach::Unreachable,
             Err(agenthub_core::Error::CloudflareChallenge { app_key_sent }) => Reach::CloudflareChallenge { app_key_sent: *app_key_sent },
@@ -246,7 +255,8 @@ impl Library {
                     this.expanded.insert(first.id.clone());
                 }
                 let expanded: Vec<String> = this.expanded.iter().cloned().collect();
-                this.projects = Loadable::from_result(result);
+                this.note_answer(&result, cx);
+                this.projects = std::mem::replace(&mut this.projects, Loadable::Loading).refreshed(result);
                 for project in expanded {
                     this.refresh_conversations(&project, cx);
                 }
@@ -263,7 +273,9 @@ impl Library {
         cx.spawn(async move |this, cx| {
             let result = client.conversations(&project).await;
             this.update(cx, |this, cx| {
-                this.conversations.insert(project, Loadable::from_result(result));
+                this.note_answer(&result, cx);
+                let shown = this.conversations.remove(&project).unwrap_or(Loadable::Loading);
+                this.conversations.insert(project, shown.refreshed(result));
                 cx.notify();
             })
             .ok();
@@ -335,6 +347,7 @@ impl Library {
             cx.background_executor().timer(SEARCH_DELAY).await;
             let result = client.search(query.trim()).await;
             this.update(cx, |this, cx| {
+                this.note_answer(&result, cx);
                 if this.search.as_ref().is_some_and(|(q, _)| *q == query) {
                     this.search = Some((query, Loadable::from_result(result)));
                     cx.notify();
@@ -392,6 +405,19 @@ impl Library {
         })
     }
 
+    /// A request of the library's own that did not get to the server shows it at once and starts asking now and then,
+    /// also when no device link would tell (servers without one).
+    fn note_answer<T>(&mut self, answer: &agenthub_core::Result<T>, cx: &mut Context<Self>) {
+        let reach = Reach::of(answer);
+        if reach == Reach::Reachable {
+            return;
+        }
+        self.set_reach(reach, cx);
+        if self.probing.is_none() {
+            self.probing = Some(self.probe(cx));
+        }
+    }
+
     fn set_reach(&mut self, reach: Reach, cx: &mut Context<Self>) {
         if self.reach == reach {
             return;
@@ -408,7 +434,17 @@ impl Library {
 mod tests {
     use agenthub_core::Error;
 
-    use super::Reach;
+    use super::{Loadable, Reach};
+
+    #[test]
+    fn a_refresh_that_cannot_reach_the_server_keeps_the_list_shown() {
+        let blocked = Error::CloudflareChallenge { app_key_sent: true };
+        assert!(matches!(Loadable::Ready(vec![1]).refreshed(Err(blocked.clone())), Loadable::Ready(list) if list == [1]));
+        assert!(matches!(Loadable::<Vec<i32>>::Loading.refreshed(Err(blocked)), Loadable::Failed(_)), "nothing to keep");
+        let refused = Error::Server { status: 500, message: "broken".into() };
+        assert!(matches!(Loadable::Ready(vec![1]).refreshed(Err(refused)), Loadable::Failed(_)), "the server answered");
+        assert!(matches!(Loadable::Ready(vec![1]).refreshed(Ok(vec![2])), Loadable::Ready(list) if list == [2]));
+    }
 
     #[test]
     fn the_answer_to_a_probe_says_how_far_requests_get() {

@@ -49,7 +49,7 @@ class ControlOverlay(private val service: AccessibilityService, private val onOu
             HostingIndicator.Nobody -> return hide()
             is HostingIndicator.Watched -> "${hosting.by.joinToString()} sees this screen"
             is HostingIndicator.Controlled -> "${hosting.by.joinToString()} controls this phone"
-            is HostingIndicator.AgentWorking -> "An agent is using this phone · touch to stop"
+            is HostingIndicator.AgentWorking -> "An agent is using this phone"
         }
         val view = indicator ?: indicatorView().also {
             windows.addView(it, params(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, touchable = true, gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL))
@@ -63,22 +63,35 @@ class ControlOverlay(private val service: AccessibilityService, private val onOu
         indicator = null
     }
 
-    @SuppressLint("ClickableViewAccessibility") // Only watches touches outside it; its button is an ordinary button.
+    /**
+     * A pill at the top centre within the status bar's height (taller only with a large text setting), so the top bar
+     * of the app below stays usable. The whole pill is the Stop button; the text gives way (ellipsized) to "Stop" on a
+     * narrow screen.
+     */
+    @SuppressLint("ClickableViewAccessibility") // Only watches touches outside it; clicks are handled as usual.
     private fun indicatorView(): View {
         val row = LinearLayout(service).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = rounded(Color.argb(235, 200, 30, 50))
-            setPadding(dp(14), dp(6), dp(6), dp(6))
+            setPadding(dp(12), 0, dp(12), 0)
+            minimumHeight = dp(INDICATOR_HEIGHT_DP)
+            setOnClickListener { StopAllReceiver.stopAll(service) }
         }
         row.addView(TextView(service).apply {
             tag = TAG_TEXT
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, INDICATOR_TEXT_SP)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
-        row.addView(Button(service).apply {
+        row.addView(TextView(service).apply {
             text = "Stop"
-            setOnClickListener { StopAllReceiver.stopAll(service) }
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, INDICATOR_TEXT_SP)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(12), 0, 0, 0)
         })
         row.setOnTouchListener { _, event ->
             if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) onOutsideTouch(event.eventTime)
@@ -249,6 +262,9 @@ class ControlOverlay(private val service: AccessibilityService, private val onOu
 
     private companion object {
         const val TAG_TEXT = "indicator-text"
+        /** No taller than a status bar (24 dp or more), which it covers. */
+        const val INDICATOR_HEIGHT_DP = 24
+        const val INDICATOR_TEXT_SP = 12f
         const val SHOW_MS = 6000L
         const val SHOW_MAX_CHARS = 200
     }
