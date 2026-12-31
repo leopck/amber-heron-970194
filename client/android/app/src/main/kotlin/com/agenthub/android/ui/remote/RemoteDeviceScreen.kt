@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -36,6 +37,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -171,12 +175,23 @@ private fun RemoteCanvas(bitmap: Bitmap, frame: Int, remote: RemoteScreen, batch
 private fun KeyboardBar(batcher: InputBatcher) {
     var text by rememberSaveable { mutableStateOf("") }
     Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        OutlinedTextField(text, { text = it }, Modifier.weight(1f), placeholder = { Text("Type on the device") }, singleLine = true)
+        OutlinedTextField(text, { text = it }, Modifier.weight(1f), placeholder = { OneLine("Type on the device") }, singleLine = true)
         Button(onClick = { batcher.appendAll(SoftKeyboard.events(text)); text = "" }) { Text("Type") }
-        OutlinedButton(onClick = { batcher.appendAll(RemoteInput.press("Enter")) }) { Text("⏎") }
-        OutlinedButton(onClick = { batcher.appendAll(SoftKeyboard.deleteBackward) }) { Text("⌫") }
+        KeyButton("⏎", "Return") { batcher.appendAll(RemoteInput.press("Enter")) }
+        KeyButton("⌫", "Backspace") { batcher.appendAll(SoftKeyboard.deleteBackward) }
     }
 }
+
+/** A key as a compact button, so the text field keeps most of a phone's width. */
+@Composable
+private fun KeyButton(glyph: String, name: String, onClick: () -> Unit) {
+    IconButton(onClick = onClick, modifier = Modifier.semantics { contentDescription = name }) {
+        Text(glyph, style = MaterialTheme.typography.titleLarge)
+    }
+}
+
+@Composable
+private fun OneLine(text: String) = Text(text, maxLines = 1, overflow = TextOverflow.Ellipsis)
 
 /** The live assistant on that device: instructions, what it says and does, and a Stop button while it may act. */
 @Composable
@@ -211,7 +226,7 @@ private fun AssistPanel(core: CoreApi, deviceId: String) {
         }
         (error ?: state.error)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            OutlinedTextField(instruction, { instruction = it }, Modifier.weight(1f), placeholder = { Text("Tell the assistant what to do") }, singleLine = true)
+            OutlinedTextField(instruction, { instruction = it }, Modifier.weight(1f), placeholder = { OneLine("Tell the assistant what to do") }, singleLine = true)
             Button(onClick = {
                 val text = instruction.trim()
                 if (text.isEmpty()) return@Button

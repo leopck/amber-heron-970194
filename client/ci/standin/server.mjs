@@ -325,6 +325,7 @@ route('POST', /^\/api\/notifications\/([^/]+)\/(read|dismiss)$/, ({ m }) => {
   if (n) n.status = m[2] === 'read' ? 'read' : 'dismissed';
   return { ok: !!n, unread: unread(store) };
 });
+route('GET', /^\/api\/devices$/, () => hub.devices());
 route('GET', /^\/api\/search$/, ({ url }) => {
   const term = String(url.searchParams.get('q') || '').trim().toLowerCase();
   if (!term) return [];

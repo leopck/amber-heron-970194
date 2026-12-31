@@ -29,7 +29,7 @@ use gpui::{
 
 use super::hosting::question::{ARM_DELAY, Answer};
 use super::hosting::windows::{self as overlay_windows, WindowNumbers};
-use super::hosting::{self, DesktopOverlay, OverlayState, QuestionButtons};
+use super::hosting::{self, DesktopOverlay, OverlayState, QuestionLayout};
 use super::state::{DevicesState, HostState};
 use super::{DeviceSettings, assistant};
 use crate::theme::Mode;
@@ -49,6 +49,8 @@ const COLOR_TOLERANCE: u8 = 48;
 const MARK: (f32, f32, f32, f32) = (120., 520., 260., 90.);
 /// Where the indicator's middle is, below the display's top edge.
 const INDICATOR_MIDDLE: f32 = 60.;
+/// How far, in window pixels, the question's middle may be from the display's.
+const CENTRE_TOLERANCE: f32 = 2.;
 /// Beyond the question's delay before its buttons take clicks.
 const ARM_MARGIN: Duration = Duration::from_millis(300);
 /// A point of the test window right of and below the question.
@@ -176,6 +178,11 @@ impl Places {
     fn mark_edge(&self) -> Point<Pixels> {
         point(self.mark.origin.x + px(1.), self.mark.center().y)
     }
+
+    /// A point on the top edge of the frame, away from where the pointer was left: captures show the pointer.
+    fn mark_top_edge(&self) -> Point<Pixels> {
+        point(self.mark.center().x, self.mark.origin.y + px(1.))
+    }
 }
 
 /// Everything under test, open on the desktop.
@@ -236,7 +243,8 @@ impl Desk {
         // Shown again, so the frames are surely on the screen while the capture starts (a `show` ends after 6 s).
         self.overlay.update(cx, |overlay, cx| overlay.show("Overlay live test".into(), vec![mark], cx));
         cx.background_executor().timer(SETTLE).await;
-        checks.push(self.not_captured(cx, "the frames of show are not in the captured picture", "overlay-capture-frames", &[edge]).await);
+        let top_edge = self.places.mark_top_edge();
+        checks.push(self.not_captured(cx, "the frames of show are not in the captured picture", "overlay-capture-frames", &[top_edge]).await);
         checks
     }
 
@@ -282,7 +290,10 @@ impl Desk {
         let mut checks = Vec::new();
         for button in [Button::Refuse, Button::Allow] {
             let answer = self.open_question(cx).await;
-            let Some(buttons) = self.overlay.read_with(cx, |overlay, _| overlay.question_buttons) else {
+            if button == Button::Refuse {
+                checks.push(self.question_in_the_middle(cx));
+            }
+            let Some(buttons) = self.overlay.read_with(cx, |overlay, _| overlay.question_layout) else {
                 checks.push(Check { name: button.answers(), outcome: Err("the question's buttons were never laid out".into()) });
                 continue;
             };
@@ -306,6 +317,20 @@ impl Desk {
             checks.push(self.keyboard_stays(cx, button.keyboard_after()));
         }
         checks
+    }
+
+    /// The question window sits in the middle of the display, where the person looks for it.
+    fn question_in_the_middle(&self, cx: &mut AsyncApp) -> Check {
+        let name = "the question sits in the middle of the display";
+        let Some(layout) = self.overlay.read_with(cx, |overlay, _| overlay.question_layout) else {
+            return Check { name, outcome: Err("the question was never laid out".into()) };
+        };
+        let (window, wanted) = (layout.window.center(), self.places.display.center());
+        let off = (f32::from(window.x - wanted.x).abs(), f32::from(window.y - wanted.y).abs());
+        println!("the question window is at {:?} on the display {:?}", layout.window, self.places.display);
+        Check::new(name, off.0 <= CENTRE_TOLERANCE && off.1 <= CENTRE_TOLERANCE, || {
+            format!("the window is at {:?}, its middle {off:?} px from that of the display {:?}", layout.window, self.places.display)
+        })
     }
 
     /// Esc pressed twice while a question is open and another device controls this computer.
@@ -470,14 +495,14 @@ impl Desk {
 }
 
 /// A button of the question.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Button {
     Refuse,
     Allow,
 }
 
 impl Button {
-    fn bounds(self, buttons: &QuestionButtons) -> Bounds<Pixels> {
+    fn bounds(self, buttons: &QuestionLayout) -> Bounds<Pixels> {
         match self {
             Self::Refuse => buttons.refuse,
             Self::Allow => buttons.allow,

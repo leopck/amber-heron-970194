@@ -33,6 +33,9 @@ pub struct Options {
     /// `--access-login <server> <login-url>`: only tries the Cloudflare Access login, then quits.
     #[cfg(debug_assertions)]
     pub access_login: Option<(Url, Url)>,
+    /// `--tour-on-screen <dir>`: the end-to-end tour in the real window (see [`tour`]).
+    #[cfg(all(debug_assertions, feature = "window-pictures"))]
+    pub tour: Option<tour::TourOptions>,
 }
 
 /// A sign-in done at start instead of through the window, for development and end-to-end runs.
@@ -83,6 +86,10 @@ pub fn run(options: Options, cx: &mut App) {
     #[cfg(debug_assertions)]
     if let Some(sign_in) = options.sign_in {
         sign_in_at_start(sign_in, cx);
+    }
+    #[cfg(all(debug_assertions, feature = "window-pictures"))]
+    if let Some(tour) = options.tour {
+        tour::start_on_screen(tour, cx);
     }
     match start {
         Ok(crate::shell::Start::Background) => {}

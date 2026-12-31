@@ -44,44 +44,17 @@ const NO_MINIMUM_INTERVAL: CMTime = CMTime {
     flags: CMTimeFlags::Valid,
     epoch: 0,
 };
+/// Small pictures are at most this wide: about 0.9 MB of pixels, whatever the display.
+const SMALL_PICTURE_MAX_WIDTH: u32 = 640;
 /// How long starting or stopping may take before it counts as failed.
 const COMPLETION_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// How a stream is set up: [`StreamSettings::STANDARD`] in the product; the live tests compare others.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct StreamSettings {
-    /// Frames ScreenCaptureKit may have out at once, 3 to 8.
-    pub queue_depth: isize,
-    /// At most this many frames per second; `None` for a frame with every display refresh that changed something.
-    pub frame_limit: Option<i32>,
-    pub shows_cursor: bool,
-}
-
-impl StreamSettings {
-    pub const STANDARD: StreamSettings = StreamSettings {
-        queue_depth: QUEUE_DEPTH,
-        frame_limit: None,
-        shows_cursor: true,
-    };
-
-    fn minimum_interval(&self) -> CMTime {
-        match self.frame_limit {
-            None => NO_MINIMUM_INTERVAL,
-            Some(per_second) => CMTime {
-                value: 1,
-                timescale: per_second,
-                flags: CMTimeFlags::Valid,
-                epoch: 0,
-            },
-        }
-    }
-}
 
 pub(super) struct MacCapture {
     stream: Retained<SCStream>,
     /// The stream's filter and configuration, for pictures taken apart from it.
     filter: Retained<SCContentFilter>,
     config: Retained<SCStreamConfiguration>,
+    small_config: Retained<SCStreamConfiguration>,
     _output: Retained<FrameOutput>,
 }
 
@@ -94,13 +67,21 @@ impl CaptureStream for MacCapture {
         CaptureMethod::ScreenCaptureKit
     }
 
-    /// ScreenCaptureKit at times reports a changed screen as unchanged (`SCFrameStatus::Idle`) until something else
-    /// changes. Pictures come from SCScreenshotManager, which macOS 13 lacks.
+    /// The stream at times delivers no frame for a change on a still screen until something else changes (more than
+    /// half of the changes after a pause on a CI Mac, whatever the queue depth, frame limit or cursor setting).
+    /// SCScreenshotManager's picture showed every one of those changes. macOS 13 lacks it.
     fn picture_now(&self) -> Result<Option<Arc<dyn CapturedFrame>>> {
         if !objc2::available!(macos = 14.0) {
             return Ok(None);
         }
-        Ok(Some(Arc::new(self.screenshot()?)))
+        Ok(Some(Arc::new(self.screenshot(&self.config)?)))
+    }
+
+    fn small_picture(&self) -> Result<Option<Arc<dyn CapturedFrame>>> {
+        if !objc2::available!(macos = 14.0) {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(self.screenshot(&self.small_config)?)))
     }
 }
 
@@ -112,15 +93,31 @@ impl MacCapture {
         excluded: &[u32],
         frames: Arc<dyn FrameReceiver>,
     ) -> Result<Self> {
-        Self::start_with(display, excluded, frames, StreamSettings::STANDARD)
+        Self::start_with_interval(display, excluded, frames, NO_MINIMUM_INTERVAL)
     }
 
-    /// As [`MacCapture::start`], set up as `settings` say.
-    pub fn start_with(
+    /// As [`MacCapture::start`], but at most `per_second` frames: for the live tests' comparison.
+    #[cfg(test)]
+    pub fn start_limited(
         display: &Display,
         excluded: &[u32],
         frames: Arc<dyn FrameReceiver>,
-        settings: StreamSettings,
+        per_second: i32,
+    ) -> Result<Self> {
+        let interval = CMTime {
+            value: 1,
+            timescale: per_second,
+            flags: CMTimeFlags::Valid,
+            epoch: 0,
+        };
+        Self::start_with_interval(display, excluded, frames, interval)
+    }
+
+    fn start_with_interval(
+        display: &Display,
+        excluded: &[u32],
+        frames: Arc<dyn FrameReceiver>,
+        minimum_interval: CMTime,
     ) -> Result<Self> {
         let Handed(content) = shareable_content(excluded)?;
         // SAFETY: plain ScreenCaptureKit object construction with valid arguments.
@@ -130,7 +127,7 @@ impl MacCapture {
                 &content.display,
                 &content.excluded,
             );
-            let config = configuration(display, settings);
+            let config = configuration(display, minimum_interval);
             let stream = SCStream::initWithFilter_configuration_delegate(
                 SCStream::alloc(),
                 &filter,
@@ -154,16 +151,18 @@ impl MacCapture {
         wait_for_completion("SCStream.startCapture", |done| unsafe {
             stream.startCaptureWithCompletionHandler(Some(done))
         })?;
+        let small_config = small_configuration(display);
         Ok(Self {
             stream,
             filter,
             config,
+            small_config,
             _output: output,
         })
     }
 
-    /// A picture of what the stream shows, taken apart from it by SCScreenshotManager (macOS 14).
-    fn screenshot(&self) -> Result<MacFrame> {
+    /// A picture of what the stream shows, as `config` says, taken apart from it by SCScreenshotManager (macOS 14).
+    fn screenshot(&self, config: &SCStreamConfiguration) -> Result<MacFrame> {
         const CALL: &str = "SCScreenshotManager.captureSampleBuffer";
         let (send, receive) = mpsc::channel();
         let block = RcBlock::new(move |sample: *mut CMSampleBuffer, error: *mut NSError| {
@@ -176,11 +175,11 @@ impl MacCapture {
             };
             send.send(Handed(found)).ok();
         });
-        // SAFETY: the stream's own filter and configuration; ScreenCaptureKit copies the block.
+        // SAFETY: the stream's own filter and a configuration of this capture; ScreenCaptureKit copies the block.
         unsafe {
             SCScreenshotManager::captureSampleBufferWithFilter_configuration_completionHandler(
                 &self.filter,
-                &self.config,
+                config,
                 Some(&block),
             );
         }
@@ -197,15 +196,6 @@ impl MacCapture {
     pub fn counts(&self) -> &FrameCounts {
         &self._output.ivars().counts
     }
-
-    /// Hands the stream its own content filter again, which may make ScreenCaptureKit send a new complete frame.
-    pub fn refresh(&self) -> Result<()> {
-        // SAFETY: the block lives until the completion handler was called or the wait gave up.
-        wait_for_completion("SCStream.updateContentFilter", |done| unsafe {
-            self.stream
-                .updateContentFilter_completionHandler(&self.filter, Some(done))
-        })
-    }
 }
 
 impl Drop for MacCapture {
@@ -218,10 +208,10 @@ impl Drop for MacCapture {
     }
 }
 
-/// Frames in the display's own pixels, BGRA.
+/// Frames in the display's own pixels, BGRA, with the cursor.
 unsafe fn configuration(
     display: &Display,
-    settings: StreamSettings,
+    minimum_interval: CMTime,
 ) -> Retained<SCStreamConfiguration> {
     // SAFETY: setters of a fresh configuration object.
     unsafe {
@@ -229,9 +219,23 @@ unsafe fn configuration(
         config.setWidth(display.size.width as usize);
         config.setHeight(display.size.height as usize);
         config.setPixelFormat(kCVPixelFormatType_32BGRA);
-        config.setMinimumFrameInterval(settings.minimum_interval());
-        config.setShowsCursor(settings.shows_cursor);
-        config.setQueueDepth(settings.queue_depth);
+        config.setMinimumFrameInterval(minimum_interval);
+        config.setShowsCursor(true);
+        config.setQueueDepth(QUEUE_DEPTH);
+        config
+    }
+}
+
+/// The display scaled down to at most [`SMALL_PICTURE_MAX_WIDTH`] pixels wide, BGRA, with the cursor.
+fn small_configuration(display: &Display) -> Retained<SCStreamConfiguration> {
+    let divisor = display.size.width.div_ceil(SMALL_PICTURE_MAX_WIDTH).max(1);
+    // SAFETY: setters of a fresh configuration object.
+    unsafe {
+        let config = SCStreamConfiguration::new();
+        config.setWidth((display.size.width / divisor) as usize);
+        config.setHeight((display.size.height / divisor) as usize);
+        config.setPixelFormat(kCVPixelFormatType_32BGRA);
+        config.setShowsCursor(true);
         config
     }
 }

@@ -1847,17 +1847,34 @@ fn an_answer_right_after_input_shows_the_change_the_capture_missed() {
     feed.input_injected();
     platform.change_screen_unreported(50);
     let interrupt = Interrupt::new(CancelToken::new());
-    let frame = feed.latest_frame(PROMPTLY, &interrupt).unwrap();
+    let frame = feed.current_frame(PROMPTLY, &interrupt).unwrap();
     assert_eq!(frame.frame().bgra[0], 50);
 }
 
 #[test]
-fn an_answer_without_input_since_the_last_check_takes_no_picture() {
+fn act_answers_with_the_effect_of_its_click_that_the_capture_missed() {
     let setup = setup(Answer::Allow);
-    setup.look();
-    setup.platform.repaint_screen(50);
-    setup.look();
-    assert_eq!(setup.platform.pictures(), 0);
+    let before = setup.look().picture;
+    let platform = Arc::clone(&setup.platform);
+    setup.platform.react_to_input(move |input| {
+        if matches!(input, OsInput::Button { down: true, .. }) {
+            platform.change_screen_unreported(0);
+        }
+    });
+    let answer = screen(
+        setup
+            .act(vec![click(Target::Point { x: 10, y: 10 })])
+            .expect("act works"),
+    );
+    assert_ne!(answer.picture, before);
+}
+
+#[test]
+fn a_look_shows_a_change_the_capture_missed_without_any_input() {
+    let setup = setup(Answer::Allow);
+    let before = setup.look().picture;
+    setup.platform.change_screen_unreported(0);
+    assert_ne!(setup.look().picture, before);
 }
 
 #[test]

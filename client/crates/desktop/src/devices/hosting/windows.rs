@@ -11,7 +11,7 @@ use gpui::{
     TaskExt, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, canvas, div, point, prelude::FluentBuilder, px, size,
 };
 
-use super::{OverlayState, QuestionButtons};
+use super::{OverlayState, QuestionLayout};
 use super::indicator::{STOP_HINT, indicator_lines};
 use super::question::{Choice, Source};
 use crate::devices::native::{self, Clicks};
@@ -58,7 +58,9 @@ pub fn open(state: &Entity<OverlayState>, numbers: &WindowNumbers, stop: Arc<dyn
         origin: point(screen.center().x - px(INDICATOR_SIZE.0 / 2.), screen.origin.y + px(INDICATOR_TOP)),
         size: size(px(INDICATOR_SIZE.0), px(INDICATOR_SIZE.1)),
     };
-    let question = Bounds::centered(Some(display.id()), size(px(QUESTION_SIZE.0), px(QUESTION_SIZE.1)), cx);
+    // In the middle of the whole display, measured as the indicator's place is, not of its free area: the person
+    // finds it at the same place on every computer.
+    let question = Bounds::centered_at(screen.center(), size(px(QUESTION_SIZE.0), px(QUESTION_SIZE.1)));
     let marks = Overlay { bounds: screen, clicks: Clicks::PassThrough, shown_when: MarksView::has_content };
     marks.open(state, numbers, cx, {
         let state = state.clone();
@@ -269,14 +271,14 @@ impl QuestionView {
     }
 }
 
-/// Keeps where the question's two buttons are on the display (`bounds` are the footer's children, in window
-/// coordinates).
+/// Keeps where the question window and its two buttons are on the display (`bounds` are the footer's children, in
+/// window coordinates).
 fn record_buttons(state: &Entity<OverlayState>, bounds: &[Bounds<Pixels>], window: &Window, cx: &mut App) {
     let [allow, refuse] = bounds else { return };
-    let origin = window.bounds().origin;
-    let on_display = |b: &Bounds<Pixels>| Bounds { origin: b.origin + origin, size: b.size };
-    let buttons = QuestionButtons { allow: on_display(allow), refuse: on_display(refuse) };
-    state.update(cx, |state, _| state.question_buttons = Some(buttons));
+    let window = window.bounds();
+    let on_display = |b: &Bounds<Pixels>| Bounds { origin: b.origin + window.origin, size: b.size };
+    let layout = QuestionLayout { window, allow: on_display(allow), refuse: on_display(refuse) };
+    state.update(cx, |state, _| state.question_layout = Some(layout));
 }
 
 fn choose(state: &Entity<OverlayState>, choice: Choice, cx: &mut App) {
