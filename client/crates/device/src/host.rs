@@ -7,7 +7,7 @@ use agenthub_core::host::{
 };
 
 use crate::calls::{Calls, Timing};
-use crate::error::{DeviceError, Result};
+use crate::error::{DeviceError, Result, StopReason};
 use crate::feed::ScreenFeed;
 use crate::gate::InputGate;
 use crate::geometry::{Display, PxPoint};
@@ -67,6 +67,8 @@ impl DesktopHost {
             Arc::clone(&platform),
             Arc::clone(&overlay),
         ));
+        let stopper = Arc::clone(&person);
+        feed.when_sharing_stopped(move || stopper.stop_everything(StopReason::SharingStopped));
         let gate = Arc::new(InputGate::new(Arc::clone(&overlay)));
         let calls = Calls::new(
             Arc::clone(&platform),
@@ -195,7 +197,7 @@ impl DeviceHost for DesktopHost {
 
     fn input(&self, events: &[InputEvent]) -> agenthub_core::Result<()> {
         self.require(Permission::Control)?;
-        let display = self.platform.display()?;
+        let display = self.feed.display_for_input()?;
         let mut inputs = Vec::with_capacity(events.len());
         for event in events {
             self.os_input(&display, event, &mut inputs)?;

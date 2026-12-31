@@ -43,6 +43,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -112,18 +113,20 @@ fun ChatList(core: CoreApi, state: ConversationState, model: ChatViewModel, modi
 }
 
 /**
- * Rows added below the newest one (a sent prompt, an answer starting) come into view when the person was at the
- * newest row. The list keeps its first visible row in place by key, so without this they would appear off-screen;
- * someone who scrolled up to read stays where they are.
+ * Rows added below the newest one (a sent prompt, an answer starting) come into view while the person stays at the
+ * bottom. The list keeps its first visible row in place by key, so without this they would appear off-screen;
+ * someone who scrolled up to read stays where they are. Whether to follow is decided when a scroll ends (by hand or
+ * by this), never by the insertion itself.
  */
 @Composable
 private fun FollowNewest(listState: LazyListState, newestKey: String?) {
-    var previousNewest by remember { mutableStateOf<String?>(null) }
+    var follow by remember { mutableStateOf(true) }
+    LaunchedEffect(listState) {
+        // In a reversed list "backward" is towards the newest row at the bottom.
+        snapshotFlow { listState.isScrollInProgress }.collect { scrolling -> if (!scrolling) follow = !listState.canScrollBackward }
+    }
     LaunchedEffect(newestKey) {
-        val bottom = listState.layoutInfo.visibleItemsInfo.firstOrNull()
-        val wasAtNewest = previousNewest == null || (bottom?.key == previousNewest && listState.firstVisibleItemScrollOffset == 0)
-        if (wasAtNewest && newestKey != null) listState.scrollToItem(0)
-        previousNewest = newestKey
+        if (follow && newestKey != null) listState.scrollToItem(0)
     }
 }
 

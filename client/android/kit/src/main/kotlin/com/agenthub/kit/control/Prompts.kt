@@ -14,7 +14,15 @@ object Prompts {
             "it recognises that an agent is about to send, buy, pay, publish or delete something, but it cannot recognise " +
             "everything. Touch the screen to take over and stop the agent."
 
+    /**
+     * Under the Allow control and Allow agents switches while off, as on the desktops
+     * (client/crates/desktop/src/devices/page.rs, WHO_CAN_USE), with "phone" for "computer".
+     */
+    const val WHO_CAN_USE = "Whoever controls your AgentHub server, or your login, can use this phone while this is on."
+
     const val ACT_TITLE = "An agent needs your permission"
+    /** Above what an agent shows on the screen with `show`, as on the desktops. */
+    const val AGENT_SHOWS_HEADING = "The agent shows (not checked)"
     /** Above what the phone itself recognised in the planned actions. */
     const val DEVICE_SEES_HEADING = "This device sees"
     /** Above the agent's own description, which the phone cannot check. */
@@ -34,6 +42,7 @@ object Prompts {
     const val AGENT_SAYS_MAX_CHARS = 300
     const val LABEL_MAX_CHARS = 80
     const val APP_NAME_MAX_CHARS = 60
+    const val COMMAND_MAX_CHARS = 200
 
     /**
      * One line of plain text, at most `maxChars` characters (code points): line breaks, tabs, control and invisible
@@ -61,6 +70,19 @@ object Prompts {
 
     /** The keyboard's Enter sends a message in many apps, so the phone asks before an agent presses it. */
     fun pressEnter(app: String?): String = "Press the keyboard's Enter key${inApp(app)}, which may send what is typed"
+
+    /** A paste into a terminal: the pasted text may end in a line break, which runs it. */
+    fun pasteInTerminal(app: String?): String = "Paste into a terminal${inApp(app)}, which runs the pasted text if it holds a line break"
+
+    /** Enter, Ctrl+O or Ctrl+X in a terminal, which runs `typed`, the line typed in this act since the last Enter. */
+    fun runInTerminal(typed: String, app: String?): String {
+        val command = oneLine(typed, COMMAND_MAX_CHARS)
+        return if (command.isEmpty()) {
+            "Press Enter in a terminal${inApp(app)}, which runs what is typed there"
+        } else {
+            "Run a command in a terminal${inApp(app)}: $command (together with anything typed there before)"
+        }
+    }
 
     private fun inApp(app: String?): String = app?.let { oneLine(it, APP_NAME_MAX_CHARS) }?.takeIf { it.isNotEmpty() }?.let { " in $it" }.orEmpty()
 
@@ -127,8 +149,12 @@ class PersonAnswer(private val askedAtMs: Long, private val timeoutMs: Long = TI
     fun dismissed() = settle(null, Outcome.Refused)
     fun screenLocked() = settle(null, Outcome.Refused)
 
-    /** Called by a timer; refuses once the time is up. */
-    fun tick(nowMs: Long): Outcome {
+    /**
+     * Called by a timer; refuses once the time is up, and as soon as the screen is locked: whoever picks up a locked
+     * phone must not be able to allow what its owner was asked.
+     */
+    fun tick(nowMs: Long, isScreenLocked: Boolean): Outcome {
+        if (isScreenLocked) screenLocked()
         if (outcome == Outcome.Pending && nowMs - askedAtMs >= timeoutMs) outcome = Outcome.Refused
         return outcome
     }

@@ -19,7 +19,8 @@ use crate::overlay::{ConfirmReply, Overlay, Question};
 use crate::person::Guard;
 use crate::person::PersonMonitor;
 use crate::plan::{
-    Checkpoint, Context, Pauses, Plan, Step, act_question, agent_confirmed, key_risks, press_risk,
+    Checkpoint, Context, Pauses, Plan, Step, act_question, agent_confirmed, click_risk, key_risks,
+    press_risk,
 };
 use crate::platform::{Foreground, OsInput, Permission, Platform};
 use crate::prompts::{self, AGENT_NAME_MAX_CHARS, TASK_MAX_CHARS, one_line};
@@ -50,6 +51,8 @@ pub(crate) struct Calls {
     person: Arc<PersonMonitor>,
     /// The elements of the last answer, which ids in the next call refer to.
     elements: Mutex<ElementTable>,
+    /// The display of the last answer, which the coordinates in the next `act` refer to.
+    answered_display: Mutex<Option<Display>>,
     one_at_a_time: Mutex<()>,
     gate: Arc<InputGate>,
     timing: Timing,
@@ -70,6 +73,7 @@ impl Calls {
             overlay,
             person,
             elements: Mutex::default(),
+            answered_display: Mutex::default(),
             one_at_a_time: Mutex::new(()),
             gate,
             timing,
@@ -113,6 +117,14 @@ impl Calls {
         self.require(Permission::ScreenCapture)?;
         self.require(Permission::Control)?;
         let feed = self.feed.begin_call()?;
+        let answered = *self
+            .answered_display
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if feed.display_changed || answered.is_some_and(|display| display != feed.display) {
+            // The agent's coordinates and elements belong to a picture of another display.
+            return Err(DeviceError::DisplayChanged);
+        }
         // Without the focus the plan recognises less in advance; every press, Enter and Space still has a checkpoint,
         // which asks when it cannot see either.
         let focus = self.platform.focus().unwrap_or_default();
@@ -282,10 +294,18 @@ impl Calls {
             Err(error) => return cannot_see(error),
         };
         match checkpoint {
-            Checkpoint::Press { at, signals } => match self.platform.element_at(*at) {
+            Checkpoint::Press {
+                at,
+                button,
+                signals,
+            } => match self.platform.element_at(*at) {
                 Ok(element) => {
                     let target = element.as_ref().map(|e| (e.role, e.label.as_str()));
-                    press_risk(target, &focus, *signals).into_iter().collect()
+                    let press = press_risk(target, &focus, *signals);
+                    press
+                        .into_iter()
+                        .chain(click_risk(*button, &focus))
+                        .collect()
                 }
                 Err(error) => cannot_see(error),
             },
@@ -314,6 +334,10 @@ impl Calls {
         let table = ElementTable::new(foreground.elements, display);
         let elements = table.to_wire();
         *self.elements.lock().unwrap_or_else(PoisonError::into_inner) = table;
+        *self
+            .answered_display
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(*display);
         Ok(CallAnswer::Screen(ScreenAnswer {
             app: foreground.app,
             title: foreground.title,

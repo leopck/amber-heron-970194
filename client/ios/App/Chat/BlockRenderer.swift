@@ -71,18 +71,18 @@ final class BlockRenderer {
         case .quote(let blocks):
             let quoted = NSMutableAttributedString()
             for inner in blocks { append(inner, depth: depth + 1, to: quoted) }
-            quoted.addAttribute(.foregroundColor, value: UIColor.secondaryLabel, range: NSRange(location: 0, length: quoted.length))
+            quoted.addAttribute(.foregroundColor, value: Palette.muted, range: NSRange(location: 0, length: quoted.length))
             text.append(quoted)
         case .code(_, let code, let tokens, _):
             text.append(Self.code(code, tokens: tokens))
         case .table(let align, let header, let rows):
             text.append(Self.table(align: align, header: header, rows: rows))
         case .image(_, let alt, _):
-            text.append(NSAttributedString(string: alt, attributes: [.font: UIFont.preferredFont(forTextStyle: .body)]))
+            text.append(NSAttributedString(string: alt, attributes: Self.bodyAttributes(color: Palette.muted)))
         case .rule:
-            text.append(NSAttributedString(string: "———", attributes: [.foregroundColor: UIColor.separator]))
+            text.append(NSAttributedString(string: "———", attributes: [.foregroundColor: Palette.border]))
         case .question(let question, _):
-            text.append(NSAttributedString(string: question, attributes: [.font: UIFont.preferredFont(forTextStyle: .body)]))
+            text.append(NSAttributedString(string: question, attributes: Self.bodyAttributes(color: Palette.text)))
         }
     }
 
@@ -98,7 +98,7 @@ final class BlockRenderer {
             }
             let entry = NSMutableAttributedString()
             for inner in item.blocks { append(inner, depth: depth + 1, to: entry) }
-            entry.insert(NSAttributedString(string: "\(marker)\t", attributes: [.font: UIFont.preferredFont(forTextStyle: .body)]), at: 0)
+            entry.insert(NSAttributedString(string: "\(marker)\t", attributes: Self.bodyAttributes(color: Palette.muted)), at: 0)
             entry.addAttribute(.paragraphStyle, value: Self.indented(depth + 1), range: NSRange(location: 0, length: entry.length))
             if text.length > 0 { text.append(NSAttributedString(string: "\n")) }
             text.append(entry)
@@ -109,7 +109,7 @@ final class BlockRenderer {
         let base = UIFont.preferredFont(forTextStyle: style)
         let font = bold ? base.adding(.traitBold) : base
         let text = NSMutableAttributedString(string: content.text, attributes: [
-            .font: font, .foregroundColor: UIColor.label, .paragraphStyle: Self.indented(indent),
+            .font: font, .foregroundColor: Palette.text, .paragraphStyle: Self.indented(indent),
         ])
         for span in content.spans {
             let range = NSRange(location: Int(span.startUtf16), length: Int(span.endUtf16) - Int(span.startUtf16))
@@ -143,7 +143,7 @@ final class BlockRenderer {
 
     static func code(_ code: String, tokens: [MdToken]) -> NSAttributedString {
         let font = UIFontMetrics(forTextStyle: .body).scaledFont(for: .monospacedSystemFont(ofSize: 14, weight: .regular))
-        let text = NSMutableAttributedString(string: code, attributes: [.font: font, .foregroundColor: UIColor.label])
+        let text = NSMutableAttributedString(string: code, attributes: [.font: font, .foregroundColor: Palette.text])
         for token in tokens {
             let range = NSRange(location: Int(token.startUtf16), length: Int(token.endUtf16) - Int(token.startUtf16))
             guard range.length > 0, NSMaxRange(range) <= text.length else { continue }
@@ -168,6 +168,11 @@ final class BlockRenderer {
     }
 
     // MARK: Layout helpers
+
+    /// Every run of text names its colour: text without one is drawn black, which disappears in dark mode.
+    private static func bodyAttributes(color: UIColor) -> [NSAttributedString.Key: Any] {
+        [.font: UIFont.preferredFont(forTextStyle: .body), .foregroundColor: color]
+    }
 
     private static func headingStyle(_ level: UInt8) -> UIFont.TextStyle {
         switch level {
@@ -220,10 +225,10 @@ extension BlockRenderer {
             }
             if text.length > 0 { text.append(NSAttributedString(string: "\n")) }
             text.append(NSAttributedString(string: cells.joined(separator: "  │  "),
-                                           attributes: [.font: isHeader ? bold : font, .foregroundColor: UIColor.label]))
+                                           attributes: [.font: isHeader ? bold : font, .foregroundColor: Palette.text]))
             if isHeader {
                 let rule = widths.map { String(repeating: "─", count: $0) }.joined(separator: "──┼──")
-                text.append(NSAttributedString(string: "\n" + rule, attributes: [.font: font, .foregroundColor: UIColor.separator]))
+                text.append(NSAttributedString(string: "\n" + rule, attributes: [.font: font, .foregroundColor: Palette.muted]))
             }
         }
         return text

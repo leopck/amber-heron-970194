@@ -20,9 +20,10 @@ pub trait Overlay: Send + Sync {
     /// Takes the open question away unanswered: the call was withdrawn or the person stopped the agent.
     fn withdraw_question(&self);
 
-    /// The person stopped the agents: they took over during an `act` (`PersonMoved`, `PersonTyped`) or pressed Esc
-    /// twice (`EscapeTwice`). Tell core, so the server withdraws the agents' permission to use this device until it
-    /// is given again; for `EscapeTwice` also end every control session. Called once per stop.
+    /// The person stopped the agents: they took over during an `act` (`PersonMoved`, `PersonTyped`), pressed Esc
+    /// twice (`EscapeTwice`) or stopped the screen sharing in macOS (`SharingStopped`). Tell core, so the server
+    /// withdraws the agents' permission to use this device until it is given again; for `EscapeTwice` and
+    /// `SharingStopped` also end every viewer's session. Called once per stop.
     fn agents_stopped(&self, reason: StopReason);
 
     /// Who is watching or controlling this device now, for the visible indicator. Empty: nobody.

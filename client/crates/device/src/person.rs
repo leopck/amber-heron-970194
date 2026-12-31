@@ -30,8 +30,10 @@ struct MonitorState {
 }
 
 impl MonitorState {
+    /// Esc twice must be heard while any call of an agent runs (the first approval question too, before any
+    /// session exists), and between calls while someone may control the device.
     fn needs_watch(&self) -> bool {
-        self.sessions_active || self.guarded.is_some()
+        self.sessions_active || self.call.is_some() || self.guarded.is_some()
     }
 }
 
@@ -44,9 +46,15 @@ impl PersonMonitor {
         }
     }
 
-    /// Registers the running call for Esc twice until the returned value is dropped.
+    /// Registers the running call for Esc twice, and listens for it, until the returned value is dropped.
     pub fn running(&self, call: Arc<Interrupt>) -> RunningCall<'_> {
-        self.lock().call = Some(call);
+        let mut state = self.lock();
+        state.call = Some(call);
+        // Without the control permission there is no watch; then nothing can be controlled either, and an approval
+        // question is still answered by the person in the window.
+        if self.platform.permissions().control {
+            self.ensure_watch(&mut state).ok();
+        }
         RunningCall { monitor: self }
     }
 
@@ -59,6 +67,14 @@ impl PersonMonitor {
             return Err(error);
         }
         Ok(Guard { monitor: self })
+    }
+
+    /// Stops the running call and tells the overlay, as Esc twice does; for a stop the person made elsewhere.
+    pub fn stop_everything(&self, reason: StopReason) {
+        if let Some(call) = &self.lock().call {
+            call.stop(reason);
+        }
+        self.overlay.agents_stopped(reason);
     }
 
     pub fn set_sessions_active(&self, active: bool) {
@@ -155,7 +171,11 @@ pub(crate) struct RunningCall<'a> {
 
 impl Drop for RunningCall<'_> {
     fn drop(&mut self) {
-        self.monitor.lock().call = None;
+        let mut state = self.monitor.lock();
+        state.call = None;
+        let unneeded = take_unneeded_watch(&mut state);
+        drop(state);
+        drop(unneeded);
     }
 }
 

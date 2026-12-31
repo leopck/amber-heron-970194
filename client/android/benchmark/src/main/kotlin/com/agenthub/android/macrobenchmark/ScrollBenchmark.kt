@@ -52,7 +52,9 @@ class ScrollBenchmark {
         }
     }
 
+    /** The app's first screen is the sign-in or the projects, once the core has loaded; until then neither shows. */
     private fun MacrobenchmarkScope.signInIfNeeded() {
+        find(By.res(FIRST_SCREEN), 20_000)
         if (!device.hasObject(By.res("sign-in"))) return
         find(By.res("server")).text = arguments.getString("server") ?: error("Pass -e server <address of the stand-in>")
         find(By.res("username")).text = arguments.getString("username") ?: "person"
@@ -61,8 +63,9 @@ class ScrollBenchmark {
         find(By.res("sign-in")).click()
     }
 
+    /** From wherever the last iteration left the app; Back only while there is a screen to go back from. */
     private fun MacrobenchmarkScope.openLongConversation() {
-        repeat(4) { if (!device.hasObject(By.res("projects"))) device.pressBack() }
+        while (!device.wait(Until.hasObject(By.res("projects")), 5_000) && device.hasObject(By.desc("Back"))) device.pressBack()
         find(By.res("projects"), 20_000)
         find(By.text("Demo")).click()
         find(By.text("Long conversation"), 10_000).click()
@@ -81,6 +84,7 @@ class ScrollBenchmark {
 
     private companion object {
         const val TARGET = "com.agenthub.android"
+        val FIRST_SCREEN: java.util.regex.Pattern = java.util.regex.Pattern.compile("sign-in|projects")
         const val ITERATIONS = 5
         const val FLINGS = 4
     }

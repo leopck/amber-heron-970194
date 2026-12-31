@@ -19,7 +19,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use agenthub_core::{
-    Capability, Client, ClientConfig, DeviceHost, DeviceInfo, Event, FrameSink, Platform, PushRegistration, SessionEvent, SessionInfo, SessionKind,
+    Call, CallAnswer, CancelToken, Capability, Client, ClientConfig, DeviceHost, DeviceInfo, Event, FrameSink, Platform, PushRegistration,
+    SessionEvent, SessionInfo, SessionKind,
 };
 use agenthub_device::{DesktopHost, OsRect, Question};
 use gpui::{
@@ -27,6 +28,7 @@ use gpui::{
     MouseButton, MouseDownEvent, Pixels, Point, Render, Styled, Window, WindowBounds, WindowHandle, WindowOptions, div, point, px, rgb,
 };
 
+use super::console::{self, Console};
 use super::hosting::question::{ARM_DELAY, Answer};
 use super::hosting::windows::OverlayPlaces;
 use super::hosting::windows::{self as overlay_windows, WindowNumbers};
@@ -48,10 +50,15 @@ const TARGET_COLOR: u32 = 0xff00ff;
 const COLOR_TOLERANCE: u8 = 48;
 /// A frame of `show`, in window pixels from the primary display's top left, away from the question and indicator.
 const MARK: (f32, f32, f32, f32) = (120., 520., 260., 90.);
+/// A point this far below the display's top edge lies in the menu bar on macOS.
+const TOP_EDGE: f32 = 8.;
 /// Where the indicator's middle is, below the display's top edge.
 const INDICATOR_MIDDLE: f32 = 60.;
 /// How far, in window pixels, an overlay window's edges may be from where it should stand.
 const PLACE_TOLERANCE: f32 = 2.;
+/// How long a question the device crate asks may take to appear, and how often to look.
+const QUESTION_WAIT: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_millis(100);
 /// Beyond the question's delay before its buttons take clicks.
 const ARM_MARGIN: Duration = Duration::from_millis(300);
 /// A point of the test window right of and below the question.
@@ -219,7 +226,10 @@ impl Desk {
     }
 
     async fn checks(&self, cx: &mut AsyncApp) -> Vec<Check> {
-        let mut checks = self.frames_of_show(cx).await;
+        let mut checks = self.this_computer_may_be_used(cx);
+        // First, while nothing else has used this computer: nothing else has started the watch for Esc twice.
+        checks.extend(self.approval_first(cx).await);
+        checks.extend(self.frames_of_show(cx).await);
         checks.extend(self.indicator_and_question(cx).await);
         checks.extend(self.question_buttons(cx).await);
         checks.extend(self.escape_twice(cx).await);
@@ -227,12 +237,66 @@ impl Desk {
         checks
     }
 
+    /// The person is at the screen (the runner's own session, unlocked) and the overlay is complete, so the app does
+    /// not block viewers and agents: what blocks them on a real computer must not block them here.
+    fn this_computer_may_be_used(&self, cx: &mut AsyncApp) -> Vec<Check> {
+        let console = console::current();
+        let on_screen = self.overlay.read_with(cx, |overlay, _| overlay.on_screen());
+        vec![
+            Check::new("this computer sees the person at its screen, unlocked", console == Console::Ours, || format!("it reads {console:?}")),
+            Check::new("the overlay counts all its windows as open", on_screen, || "fewer windows than it has".into()),
+        ]
+    }
+
+    /// An agent's approval question, through the device crate as the server sends it, as the very first thing: no
+    /// session is open. Esc twice must refuse it.
+    async fn approval_first(&self, cx: &mut AsyncApp) -> Vec<Check> {
+        let (host, cancel) = (self.host.clone(), CancelToken::new());
+        let (answered, answer) = async_channel::bounded(1);
+        let call_cancel = cancel.clone();
+        std::thread::spawn(move || {
+            let approve = Call::Approve { agent: "Overlay live test".into(), task: "Check that Esc twice refuses this".into() };
+            let _ = answered.send_blocking(host.call(approve, call_cancel));
+        });
+        let asked = self.question_armed(cx).await;
+        os::press_escape();
+        os::press_escape();
+        let answer = answer.recv().with_timeout(SETTLE * 3, cx.background_executor()).await;
+        // A call Esc twice did not end would wait for the server's two minutes; end it here.
+        cancel.cancel();
+        let open = self.overlay.read_with(cx, |overlay, _| overlay.questions.current().is_some());
+        let refused = matches!(answer, Ok(Ok(Ok(CallAnswer::Approval(false)) | Err(_))));
+        vec![
+            Check::new("an agent's approval question, the first thing on this computer, appears", asked, || "no question within 5 s".into()),
+            Check::new("Esc twice refuses that first approval question while nothing else uses this computer", refused && !open, || {
+                format!("the call ended with {answer:?}; the question is still open: {open}")
+            }),
+        ]
+    }
+
+    /// Waits until a question is open and its buttons take clicks; false when none appears in time.
+    async fn question_armed(&self, cx: &mut AsyncApp) -> bool {
+        let deadline = Instant::now() + QUESTION_WAIT;
+        while Instant::now() < deadline {
+            let armed_at = self.overlay.read_with(cx, |overlay, _| overlay.questions.armed_at());
+            if armed_at.is_some_and(|at| Instant::now() >= at + ARM_MARGIN) {
+                return true;
+            }
+            cx.background_executor().timer(POLL).await;
+        }
+        false
+    }
+
     async fn frames_of_show(&self, cx: &mut AsyncApp) -> Vec<Check> {
         let mark = self.os_rect(self.places.mark);
         self.overlay.update(cx, |overlay, cx| overlay.show("Overlay live test".into(), vec![mark], cx));
         self.bring_target_to_front(cx).await;
         let edge = self.places.mark_edge();
-        let mut checks = vec![self.expect_top(cx, "the system sends a click on a frame of show to the window below", edge, Expected::Target)];
+        let top = point(self.places.display.center().x, self.places.display.origin.y + px(TOP_EDGE));
+        let mut checks = vec![
+            self.expect_top(cx, "the system sends a click on a frame of show to the window below", edge, Expected::Target),
+            self.expect_top(cx, "the frames of show leave the top edge of the display (the menu bar on macOS) clickable", top, Expected::NotOverlay),
+        ];
         let clicks = self.target_state(cx, |target| target.clicks);
         os::click(edge, self.scale);
         cx.background_executor().timer(SETTLE).await;
@@ -258,12 +322,12 @@ impl Desk {
         });
         self.bring_target_to_front(cx).await;
         let places = &self.places;
-        let mut checks = vec![
-            self.overlay_windows_in_place(cx),
+        let mut checks = self.overlay_windows_in_place(cx);
+        checks.extend([
             self.expect_top(cx, "the question stays above the window in front", places.question_middle, Expected::Overlay),
             self.expect_top(cx, "the indicator stays above the window in front", places.indicator_middle, Expected::Overlay),
             self.keyboard_stays(cx, "showing the question and the indicator leaves the keyboard with the window in front"),
-        ];
+        ]);
         let keys = self.target_state(cx, |target| target.keys.len());
         os::click(places.question_title, self.scale);
         os::click(places.indicator_middle, self.scale);
@@ -292,6 +356,9 @@ impl Desk {
         let mut checks = Vec::new();
         for button in [Button::Refuse, Button::Allow] {
             let answer = self.open_question(cx).await;
+            if matches!(button, Button::Refuse) {
+                checks.push(self.buttons_inside_question(cx));
+            }
             let Some(buttons) = self.overlay.read_with(cx, |overlay, _| overlay.question_buttons) else {
                 checks.push(Check { name: button.answers(), outcome: Err("the question's buttons were never laid out".into()) });
                 continue;
@@ -318,24 +385,49 @@ impl Desk {
         checks
     }
 
-    /// Every overlay window stands where it should on the display, at its size. Called while no other window of this
-    /// app but the test window is open.
-    fn overlay_windows_in_place(&self, cx: &mut AsyncApp) -> Check {
-        let places = OverlayPlaces::on(self.places.display);
+    /// The overlay windows' bounds as gpui has them, and as the system reports them. Read while no other window of
+    /// this app but the test window is open.
+    fn overlay_window_bounds(&self, cx: &mut AsyncApp) -> Vec<(Bounds<Pixels>, Option<Bounds<Pixels>>)> {
         let target: AnyWindowHandle = self.target.into();
-        let found: Vec<Bounds<Pixels>> = cx.update(|cx| {
+        let primary_height = self.places.display.size.height;
+        cx.update(|cx| {
             cx.windows()
                 .into_iter()
                 .filter(|&window| window != target)
-                .filter_map(|window| window.update(cx, |_, window, _| window.bounds()).ok())
+                .filter_map(|window| window.update(cx, |_, window, _| (window.bounds(), os::system_bounds(window, primary_height))).ok())
                 .collect()
-        });
-        println!("overlay windows at {found:?}; they should be at {places:?}");
-        let missing: Vec<Bounds<Pixels>> =
-            [places.marks, places.indicator, places.question].into_iter().filter(|wanted| !found.iter().any(|b| same_place(b, wanted))).collect();
-        Check::new("every overlay window stands at its place on the display", missing.is_empty() && found.len() == 3, || {
-            format!("no window at {missing:?}; the overlay windows are at {found:?}")
         })
+    }
+
+    /// Every overlay window stands where it should on the display, at its size, and gpui has the bounds the system
+    /// reports, so it lays the window out for its real size.
+    fn overlay_windows_in_place(&self, cx: &mut AsyncApp) -> Vec<Check> {
+        let places = OverlayPlaces::on(self.places.display);
+        let found = self.overlay_window_bounds(cx);
+        println!("overlay windows (gpui, system) at {found:?}; they should be at {places:?}");
+        let missing: Vec<Bounds<Pixels>> = [places.marks, places.indicator, places.question]
+            .into_iter()
+            .filter(|wanted| !found.iter().any(|(gpui, _)| same_place(gpui, wanted)))
+            .collect();
+        let differing: Vec<_> = found.iter().filter(|(gpui, system)| system.is_none_or(|system| !same_place(gpui, &system))).collect();
+        vec![
+            Check::new("every overlay window stands at its place on the display", missing.is_empty() && found.len() == 3, || {
+                format!("no window at {missing:?}; the overlay windows are at {found:?}")
+            }),
+            Check::new("gpui has the bounds the system reports for every overlay window", differing.is_empty(), || {
+                format!("(gpui, system): {differing:?}")
+            }),
+        ]
+    }
+
+    /// Both buttons lie entirely inside the question window, so both can be clicked.
+    fn buttons_inside_question(&self, cx: &mut AsyncApp) -> Check {
+        let name = "both buttons of the question lie inside its window";
+        let Some(buttons) = self.overlay.read_with(cx, |overlay, _| overlay.question_buttons) else {
+            return Check { name, outcome: Err("the question's buttons were never laid out".into()) };
+        };
+        let inside = |b: &Bounds<Pixels>| buttons.window.contains(&b.origin) && buttons.window.contains(&b.bottom_right());
+        Check::new(name, inside(&buttons.allow) && inside(&buttons.refuse), || format!("{buttons:?}"))
     }
 
     /// Esc pressed twice while a question is open and another device controls this computer.
@@ -441,6 +533,7 @@ impl Desk {
         let passed = match (expected, top) {
             (Expected::Target, Some(top)) => Some(top.id) == target,
             (Expected::Overlay, Some(TopWindow { id, own })) => own && Some(id) != target,
+            (Expected::NotOverlay, Some(TopWindow { id, own })) => !own || Some(id) == target,
             (_, None) => false,
         };
         Check::new(name, passed, || format!("at {at:?} the system names {top:?}; the test window is {target:?}"))
@@ -546,6 +639,9 @@ enum Expected {
     Target,
     /// One of the overlay's windows, above the test window.
     Overlay,
+    /// Whatever the system has there without the overlay (the menu bar on macOS, the test window on Windows): the
+    /// overlay lets the click through.
+    NotOverlay,
 }
 
 /// The answer a click gave the question.
@@ -596,7 +692,7 @@ struct OverlayUnderTest {
 fn open_overlay(data_dir: &std::path::Path, cx: &mut App) -> Result<OverlayUnderTest, String> {
     let overlay = cx.new(|_| OverlayState::default());
     let numbers: WindowNumbers = Arc::default();
-    overlay_windows::open(&overlay, &numbers, Arc::new(|_: &mut App| {}), cx);
+    overlay_windows::open(&overlay, &numbers, Arc::new(|_: &mut App| {}), cx).map_err(|e| e.to_string())?;
     let device = DeviceInfo {
         id: THIS_ID.into(),
         name: "Overlay live test".into(),

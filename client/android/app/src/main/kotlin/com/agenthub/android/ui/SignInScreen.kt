@@ -93,6 +93,9 @@ fun SignInScreen(onSignedIn: () -> Unit) {
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
                 supportingText = { Text("https:// is used; plain http:// only for an address in your own network.") },
             )
+            ServerAddress.plainHttpWarning(form.server)?.let { warning ->
+                Text(warning, color = MaterialTheme.colorScheme.error, modifier = Modifier.testTag("plain-http-warning"))
+            }
             OutlinedTextField(
                 form.username, { form = form.copy(username = it) }, Modifier.fillMaxWidth().testTag("username"),
                 label = { Text("Username") }, singleLine = true,

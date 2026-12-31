@@ -23,7 +23,6 @@ object Notifications {
     const val CHANNEL_PROMPTS = "prompts"
 
     const val ID_CONNECTION = 1
-    const val ID_PROMPT = 2
 
     /** The extra on MainActivity's intent: a website path such as `/p/<project>/c/<conversation>`. */
     const val EXTRA_PATH = "path"

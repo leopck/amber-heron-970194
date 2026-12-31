@@ -21,6 +21,9 @@ use crate::theme::{Theme, size as text_size, theme};
 const ALLOW_CONTROL_EXPLANATION: &str =
     "Your other devices may watch this screen, and use its mouse and keyboard. A bar at the top of the screen shows who is connected.";
 
+/// Beside both switches while they are off, on every platform.
+const WHO_CAN_USE: &str = "Whoever controls your AgentHub server, or your login, can use this computer while this is on.";
+
 const SERVER_SWITCHED_OFF: &str =
     "Device control is turned off on this server (DEVICE_CONTROL), so no device can be watched, controlled or used by agents.";
 
@@ -97,6 +100,8 @@ impl DevicesPage {
 
     fn this_computer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx).clone();
+        let settings = self.state.read(cx).settings.clone();
+        let warning = |t: &Theme| div().pl(px(44.)).text_size(px(text_size::SMALL)).text_color(t.warn).child(WHO_CAN_USE);
         let [allow_control, allow_agents] = self.switches(cx);
         card(&t)
             .child(heading("This computer", &t))
@@ -110,8 +115,10 @@ impl DevicesPage {
             )
             .child(allow_control)
             .child(muted(ALLOW_CONTROL_EXPLANATION, &t).pl(px(44.)))
+            .children((!settings.allow_control).then(|| warning(&t)))
             .child(allow_agents)
             .child(muted(ALLOW_AGENTS_EXPLANATION, &t).pl(px(44.)))
+            .children((!settings.allow_agents).then(|| warning(&t)))
             .child(self.permissions(cx))
             .child(self.in_use(cx))
             .child(self.shortcut.clone())
@@ -172,6 +179,9 @@ impl DevicesPage {
                 })
         });
         let nobody = sessions.is_empty().then(|| muted("Nobody is watching or using this computer.", &t));
+        let blocked = self.state.read(cx).hosting_block.map(|reason| {
+            div().text_color(t.warn).child(format!("{reason}, so nobody can watch or use it now."))
+        });
         div()
             .flex()
             .flex_col()
@@ -186,6 +196,7 @@ impl DevicesPage {
                     .child(div().flex_1())
                     .child(button("stop-all", "Stop everything", ButtonKind::Danger, stop, cx).debug_selector(|| "stop-all".into())),
             )
+            .children(blocked)
             .children(rows)
             .children(nobody)
     }

@@ -24,13 +24,15 @@ use objc2_core_video::{
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol, NSString};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCDisplay, SCFrameStatus, SCScreenshotManager, SCShareableContent, SCStream,
-    SCStreamConfiguration, SCStreamFrameInfoDirtyRects, SCStreamFrameInfoDisplayTime,
-    SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType, SCWindow,
+    SCStreamConfiguration, SCStreamDelegate, SCStreamErrorCode, SCStreamFrameInfoDirtyRects,
+    SCStreamFrameInfoDisplayTime, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
+    SCWindow,
 };
 
+use super::stall::{CallbackClock, StallWatch};
 use crate::error::{DeviceError, Result};
 use crate::geometry::Display;
-use crate::platform::{CaptureMethod, CaptureStream, CapturedFrame, FrameReceiver};
+use crate::platform::{CaptureMethod, CaptureStream, CapturedFrame, FrameReceiver, StreamEnd};
 
 /// Frames ScreenCaptureKit may have out at once: the newest one kept by the shared part, one with core's encoder,
 /// and room to keep capturing meanwhile.
@@ -51,16 +53,42 @@ const COMPLETION_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) struct MacCapture {
     stream: Retained<SCStream>,
-    /// The stream's filter and configuration, for pictures taken apart from it.
-    filter: Retained<SCContentFilter>,
-    config: Retained<SCStreamConfiguration>,
-    small_config: Retained<SCStreamConfiguration>,
+    pictures: Arc<Pictures>,
+    _stall: Option<StallWatch>,
     _output: Retained<FrameOutput>,
 }
 
-// SAFETY: SCStream may be started and stopped from any thread, the filter and configuration are not changed after
-// the start, and the output object is only used by the stream's own queue after it was added.
+// SAFETY: SCStream may be started and stopped from any thread, and the output object is only used by the stream's
+// own queue after it was added.
 unsafe impl Send for MacCapture {}
+
+/// The stream's content filter and configuration, and a smaller one, for pictures taken apart from the stream.
+struct Pictures {
+    filter: Retained<SCContentFilter>,
+    full: Retained<SCStreamConfiguration>,
+    small: Retained<SCStreamConfiguration>,
+}
+
+// SAFETY: none of these objects is changed after the start; SCScreenshotManager only reads them, on any thread.
+unsafe impl Send for Pictures {}
+unsafe impl Sync for Pictures {}
+
+/// Pictures taken apart from the stream in this process, for the live tests to report.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(super) struct PictureCounts {
+    pub full: std::sync::atomic::AtomicU32,
+    pub small: std::sync::atomic::AtomicU32,
+    /// Stalls of the stream's callbacks reported to the receiver.
+    pub stalls: std::sync::atomic::AtomicU32,
+}
+
+#[cfg(test)]
+pub(super) static PICTURES_TAKEN: PictureCounts = PictureCounts {
+    full: std::sync::atomic::AtomicU32::new(0),
+    small: std::sync::atomic::AtomicU32::new(0),
+    stalls: std::sync::atomic::AtomicU32::new(0),
+};
 
 impl CaptureStream for MacCapture {
     fn method(&self) -> CaptureMethod {
@@ -71,17 +99,21 @@ impl CaptureStream for MacCapture {
     /// half of the changes after a pause on a CI Mac, whatever the queue depth, frame limit or cursor setting).
     /// SCScreenshotManager's picture showed every one of those changes. macOS 13 lacks it.
     fn picture_now(&self) -> Result<Option<Arc<dyn CapturedFrame>>> {
-        if !objc2::available!(macos = 14.0) {
+        if !has_screenshots() {
             return Ok(None);
         }
-        Ok(Some(Arc::new(self.screenshot(&self.config)?)))
+        #[cfg(test)]
+        PICTURES_TAKEN.full.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(Arc::new(self.pictures.take(&self.pictures.full)?)))
     }
 
     fn small_picture(&self) -> Result<Option<Arc<dyn CapturedFrame>>> {
-        if !objc2::available!(macos = 14.0) {
+        if !has_screenshots() {
             return Ok(None);
         }
-        Ok(Some(Arc::new(self.screenshot(&self.small_config)?)))
+        #[cfg(test)]
+        PICTURES_TAKEN.small.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(Arc::new(self.pictures.take(&self.pictures.small)?)))
     }
 }
 
@@ -120,6 +152,7 @@ impl MacCapture {
         minimum_interval: CMTime,
     ) -> Result<Self> {
         let Handed(content) = shareable_content(excluded)?;
+        let callbacks = Arc::new(CallbackClock::default());
         // SAFETY: plain ScreenCaptureKit object construction with valid arguments.
         let (stream, filter, config, output) = unsafe {
             let filter = SCContentFilter::initWithDisplay_excludingWindows(
@@ -128,13 +161,14 @@ impl MacCapture {
                 &content.excluded,
             );
             let config = configuration(display, minimum_interval);
+            let output = FrameOutput::new(Arc::clone(&frames), Arc::clone(&callbacks));
+            // The stream keeps its delegate weakly; `_output` keeps it alive as long as the stream.
             let stream = SCStream::initWithFilter_configuration_delegate(
                 SCStream::alloc(),
                 &filter,
                 &config,
-                None,
+                Some(ProtocolObject::from_ref(&*output)),
             );
-            let output = FrameOutput::new(frames);
             let queue = DispatchQueue::new("agenthub.capture", None);
             stream
                 .addStreamOutput_type_sampleHandlerQueue_error(
@@ -151,18 +185,37 @@ impl MacCapture {
         wait_for_completion("SCStream.startCapture", |done| unsafe {
             stream.startCaptureWithCompletionHandler(Some(done))
         })?;
-        let small_config = small_configuration(display);
+        let pictures = Arc::new(Pictures {
+            filter,
+            full: config,
+            small: small_configuration(display),
+        });
         Ok(Self {
             stream,
-            filter,
-            config,
-            small_config,
+            _stall: has_screenshots().then(|| report_stalls(callbacks, frames)),
+            pictures,
             _output: output,
         })
     }
+}
 
+/// Whether SCScreenshotManager exists here: macOS 13 lacks it.
+fn has_screenshots() -> bool {
+    objc2::available!(macos = 14.0)
+}
+
+/// Tells `frames` whenever the stream's callbacks stall.
+fn report_stalls(callbacks: Arc<CallbackClock>, frames: Arc<dyn FrameReceiver>) -> StallWatch {
+    StallWatch::start(callbacks, move || {
+        #[cfg(test)]
+        PICTURES_TAKEN.stalls.fetch_add(1, Ordering::Relaxed);
+        frames.stalled();
+    })
+}
+
+impl Pictures {
     /// A picture of what the stream shows, as `config` says, taken apart from it by SCScreenshotManager (macOS 14).
-    fn screenshot(&self, config: &SCStreamConfiguration) -> Result<MacFrame> {
+    fn take(&self, config: &SCStreamConfiguration) -> Result<MacFrame> {
         const CALL: &str = "SCScreenshotManager.captureSampleBuffer";
         let (send, receive) = mpsc::channel();
         let block = RcBlock::new(move |sample: *mut CMSampleBuffer, error: *mut NSError| {
@@ -327,6 +380,7 @@ fn wait_for_completion(
 
 struct OutputState {
     frames: Arc<dyn FrameReceiver>,
+    callbacks: Arc<CallbackClock>,
     /// The first frame is the whole screen; only later ones are changes.
     had_first: AtomicBool,
     /// What ScreenCaptureKit delivered, for the live tests to report.
@@ -366,12 +420,29 @@ define_class!(
             }
         }
     }
+
+    unsafe impl SCStreamDelegate for FrameOutput {
+        #[unsafe(method(stream:didStopWithError:))]
+        fn stream_did_stop(&self, _stream: &SCStream, error: &NSError) {
+            self.ivars().frames.stream_ended(stream_end(error));
+        }
+    }
 );
 
+/// Why the stream stopped: the person's Stop Sharing (`SCStreamErrorUserStopped`), or anything else.
+fn stream_end(error: &NSError) -> StreamEnd {
+    if error.code() == SCStreamErrorCode::UserStopped.0 {
+        StreamEnd::StoppedByPerson
+    } else {
+        StreamEnd::Failed(error.localizedDescription().to_string())
+    }
+}
+
 impl FrameOutput {
-    fn new(frames: Arc<dyn FrameReceiver>) -> Retained<Self> {
+    fn new(frames: Arc<dyn FrameReceiver>, callbacks: Arc<CallbackClock>) -> Retained<Self> {
         let this = Self::alloc().set_ivars(OutputState {
             frames,
+            callbacks,
             had_first: AtomicBool::new(false),
             #[cfg(test)]
             counts: FrameCounts::default(),
@@ -381,6 +452,7 @@ impl FrameOutput {
     }
 
     fn on_sample(&self, sample: &CMSampleBuffer) {
+        self.ivars().callbacks.record(Instant::now());
         // SAFETY: `sample` is a valid sample buffer for the duration of this callback.
         let Some(info) = (unsafe { frame_info(sample) }) else {
             return;

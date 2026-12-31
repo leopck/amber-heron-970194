@@ -4,6 +4,35 @@ import com.agenthub.kit.HardwareKey
 
 class UnsupportedKeyException(keys: String) : Exception("This phone has no key \"$keys\"")
 
+/**
+ * An agent's `type` holds a control character, which a terminal takes as a key (Ctrl+C, an Esc sequence, Ctrl+O)
+ * that the questions before keys would not see. Same text as client/crates/device's `DeviceError::ControlCharacter`.
+ */
+class ControlCharacterException(character: Char) :
+    Exception("cannot type the control character ${rustDebug(character)}: only text, line breaks and tabs can be typed; send keys with `key`") {
+    private companion object {
+        /** The character as Rust's `{:?}` writes a control character: `'\0'`, otherwise `'\u{1b}'`. */
+        fun rustDebug(character: Char): String =
+            if (character == '\u0000') "'\\0'" else "'\\u{${character.code.toString(16)}}'"
+    }
+}
+
+/** Keys that run what is typed or put text into a terminal, by the rules of client/crates/device/src/plan.rs. */
+enum class SubmitKey {
+    /** Enter with any modifiers, and exactly Ctrl+M or Ctrl+J, the control characters Enter sends. */
+    Enter,
+
+    /** Exactly Ctrl+O or Ctrl+X: they run the typed line in a terminal's shell but are ordinary keys elsewhere. */
+    RunLine,
+
+    /** V with Ctrl or Meta held, Shift+Insert. In a terminal the pasted text may hold a line break, which runs it. */
+    Paste,
+    ;
+
+    /** Whether the key ends the line, so the text typed so far is what runs. */
+    val endsLine: Boolean get() = this == Enter || this == RunLine
+}
+
 /** Keys as agents name them (`enter`, `back`, `ctrl+a`) and as viewers send them (`KeyboardEvent.code`). */
 object KeyPlans {
     private val GLOBAL_BY_NAME = mapOf(
@@ -27,7 +56,7 @@ object KeyPlans {
         "shift" to Meta.SHIFT, "alt" to Meta.ALT, "option" to Meta.ALT, "meta" to Meta.META, "win" to Meta.META,
     )
 
-    private val ENTER_NAMES = setOf("enter", "return")
+    private val ENTER_NAMES = setOf("enter", "return", "numpadenter")
     private val LINE_BREAK = Regex("\r\n|\r|\n")
 
     /** An agent's key combination: the key's name and the `KeyEvent.META_*` flags of its modifiers. */
@@ -41,23 +70,35 @@ object KeyPlans {
     }
 
     /**
-     * Whether an agent's `key` presses Enter: with or without modifiers (Ctrl+Enter sends in many apps), and Ctrl+M or
-     * Ctrl+J, which terminals and many text fields take as Enter. False for a key this phone does not have.
+     * What an agent's `key` may do that needs the person (see [SubmitKey]); null for other keys and for a key this
+     * phone does not have. "cmd" is Ctrl here, so cmd+o sends Ctrl+O and counts as one.
      */
-    fun isEnter(keys: String): Boolean {
-        val combo = try {
+    fun submitKey(keys: String): SubmitKey? {
+        val (name, meta) = try {
             parse(keys)
         } catch (_: UnsupportedKeyException) {
-            return false
+            return null
         }
-        return combo.name in ENTER_NAMES || (combo.meta == Meta.CTRL && (combo.name == "m" || combo.name == "j"))
+        return when {
+            name in ENTER_NAMES -> SubmitKey.Enter
+            meta == Meta.CTRL && (name == "m" || name == "j") -> SubmitKey.Enter
+            meta == Meta.CTRL && (name == "o" || name == "x") -> SubmitKey.RunLine
+            name == "v" && meta and (Meta.CTRL or Meta.META) != 0 -> SubmitKey.Paste
+            name == "insert" && meta and Meta.SHIFT != 0 -> SubmitKey.Paste
+            else -> null
+        }
     }
 
-    fun hasLineBreak(text: String): Boolean = text.contains('\n') || text.contains('\r')
+    /** The lines of a typed text: one more than it has line breaks (`\r\n`, `\r` or `\n`). */
+    fun lines(text: String): List<String> = text.split(LINE_BREAK)
 
-    /** An agent's `type`: the text, with every line break pressed as the keyboard's Enter, as on the desktops. */
+    /**
+     * An agent's `type`: the text, with every line break pressed as the keyboard's Enter, as on the desktops. Throws
+     * [ControlCharacterException] for a control character other than a line break or a tab.
+     */
     fun typing(text: String): List<DeviceStep> = buildList {
-        text.split(LINE_BREAK).forEachIndexed { index, line ->
+        text.firstOrNull { Character.isISOControl(it) && it != '\n' && it != '\r' && it != '\t' }?.let { throw ControlCharacterException(it) }
+        lines(text).forEachIndexed { index, line ->
             if (index > 0) add(DeviceStep.ImeEnter)
             if (line.isNotEmpty()) add(DeviceStep.TypeText(line))
         }

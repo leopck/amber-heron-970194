@@ -1,7 +1,8 @@
 //! The call flow of [`DesktopHost`] against a fake platform and a fake overlay: what runs, in which order, and
 //! what stops it.
+use std::mem;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,7 @@ use crate::overlay::{ConfirmReply, Overlay, Question};
 use crate::plan::Pauses;
 use crate::platform::{
     CaptureMethod, CaptureStream, CapturedFrame, Focus, Foreground, FrameReceiver, KeyKind,
-    OpenTarget, OsInput, Permission, Permissions, PersonInput, PersonWatch, Platform,
+    OpenTarget, OsInput, Permission, Permissions, PersonInput, PersonWatch, Platform, StreamEnd,
 };
 
 const DISPLAY: Display = Display {
@@ -72,6 +73,10 @@ struct FakeState {
     person: Option<Arc<dyn Fn(PersonInput) + Send + Sync>>,
     /// Called with each injected event, to play the screen or the person reacting to it.
     on_inject: Option<InputReaction>,
+    /// Makes the next start of a capture wait until something is sent, as macOS's permission dialog would.
+    start_gate: Option<mpsc::Receiver<()>>,
+    /// Makes the next start of a capture fail.
+    fail_next_start: bool,
 }
 
 struct FakePlatform {
@@ -80,6 +85,8 @@ struct FakePlatform {
     /// What foreground() lists and element_at() finds; tests change it to make buttons appear.
     elements: Mutex<Vec<RawElement>>,
     focus: Mutex<Focus>,
+    /// The shared display, which tests change as a new monitor or resolution would.
+    display: Mutex<Display>,
     /// Makes focus() or element_at() fail, as when an app does not answer in time.
     blind: Mutex<Option<Blind>>,
     /// The value of every pixel the screen shows, whether the capture reported it or not.
@@ -88,6 +95,9 @@ struct FakePlatform {
     pictures: AtomicUsize,
     /// How many small ones.
     small_pictures: AtomicUsize,
+    /// Whether taking a picture makes the capture deliver a frame and then stall, as ScreenCaptureKit's stream does
+    /// on a still screen.
+    stalls_after_pictures: std::sync::atomic::AtomicBool,
 }
 
 /// The pixel value of the fake screen before anything changes it.
@@ -115,9 +125,11 @@ impl FakePlatform {
                 app: Some("Mail".into()),
                 ..Focus::default()
             }),
+            display: Mutex::new(DISPLAY),
             screen: Mutex::new(FIRST_SCREEN),
             pictures: AtomicUsize::new(0),
             small_pictures: AtomicUsize::new(0),
+            stalls_after_pictures: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -178,6 +190,29 @@ impl FakePlatform {
         }
     }
 
+    /// The capture's stream ends by itself.
+    fn end_stream(&self, end: StreamEnd) {
+        let receiver = self.lock().receiver.clone();
+        if let Some(receiver) = receiver {
+            receiver.stream_ended(end);
+        }
+    }
+
+    fn starts(&self) -> usize {
+        self.did()
+            .iter()
+            .filter(|d| **d == Did::StartCapture)
+            .count()
+    }
+
+    /// The stream went quiet, as ScreenCaptureKit's does when it missed a change.
+    fn stall(&self) {
+        let receiver = self.lock().receiver.clone();
+        if let Some(receiver) = receiver {
+            receiver.stalled();
+        }
+    }
+
     /// The person's own input, as the platform's watch would report it.
     fn person(&self, input: PersonInput) {
         let report = self.lock().person.clone();
@@ -195,7 +230,8 @@ impl FakePlatform {
     }
 }
 
-struct FakeCapture(Arc<FakePlatform>);
+/// A running fake capture, with the receiver it delivers to.
+struct FakeCapture(Arc<FakePlatform>, Arc<dyn FrameReceiver>);
 
 impl CaptureStream for FakeCapture {
     fn method(&self) -> CaptureMethod {
@@ -209,6 +245,10 @@ impl CaptureStream for FakeCapture {
 
     fn small_picture(&self) -> Result<Option<Arc<dyn CapturedFrame>>> {
         self.0.small_pictures.fetch_add(1, Ordering::SeqCst);
+        if self.0.stalls_after_pictures.load(Ordering::SeqCst) {
+            self.0.change_screen_at(Some(Vec::new()));
+            self.0.stall();
+        }
         Ok(Some(Arc::new(FakeFrame::filled(self.0.screen(), None))))
     }
 }
@@ -216,7 +256,14 @@ impl CaptureStream for FakeCapture {
 impl Drop for FakeCapture {
     fn drop(&mut self) {
         let mut state = self.0.lock();
-        state.receiver = None;
+        // A capture started meanwhile, to replace this one, keeps its receiver.
+        if state
+            .receiver
+            .as_ref()
+            .is_some_and(|receiver| Arc::ptr_eq(receiver, &self.1))
+        {
+            state.receiver = None;
+        }
         state.did.push(Did::StopCapture);
     }
 }
@@ -244,7 +291,7 @@ impl Platform for Shared {
     }
 
     fn display(&self) -> Result<Display> {
-        Ok(DISPLAY)
+        Ok(*self.0.display.lock().unwrap())
     }
 
     fn start_capture(
@@ -252,13 +299,20 @@ impl Platform for Shared {
         _: &Display,
         frames: Arc<dyn FrameReceiver>,
     ) -> Result<Box<dyn CaptureStream>> {
+        let gate = self.0.lock().start_gate.take();
+        if let Some(gate) = gate {
+            gate.recv().ok();
+        }
         {
             let mut state = self.0.lock();
+            if mem::take(&mut state.fail_next_start) {
+                return Err(DeviceError::os("SCStream.startCapture", "refused"));
+            }
             state.receiver = Some(Arc::clone(&frames));
             state.did.push(Did::StartCapture);
         }
         frames.receive(Arc::new(FakeFrame::filled(self.0.screen(), None)));
-        Ok(Box::new(FakeCapture(Arc::clone(&self.0))))
+        Ok(Box::new(FakeCapture(Arc::clone(&self.0), frames)))
     }
 
     fn inject(&self, events: &[OsInput]) -> Result<()> {
@@ -1531,6 +1585,30 @@ fn approval_is_refused_when_the_person_refuses_or_the_call_is_withdrawn() {
     assert_eq!(unanswered.overlay.withdrawn.load(Ordering::SeqCst), 1);
 }
 
+#[test]
+fn escape_twice_refuses_a_first_approval_question_without_any_session() {
+    let setup = setup(Answer::Never);
+    let (_, call) = setup.call_in_background(Call::Approve {
+        agent: "a".into(),
+        task: "t".into(),
+    });
+    wait_until("the person is asked", || {
+        !setup.overlay.questions().is_empty()
+    });
+    assert!(
+        setup.platform.is_watching(),
+        "Esc twice is listened for while the question is open"
+    );
+    setup.platform.person(PersonInput::KeyDown(KeyKind::Escape));
+    setup.platform.person(PersonInput::KeyDown(KeyKind::Escape));
+    assert_eq!(call.join().unwrap().unwrap(), CallAnswer::Approval(false));
+    assert_eq!(setup.overlay.stopped(), vec![StopReason::EscapeTwice]);
+    assert!(
+        !setup.platform.is_watching(),
+        "nothing is watched once no call runs"
+    );
+}
+
 // ---------------------------------------------------------------- permissions, show, capture
 
 #[test]
@@ -1944,7 +2022,7 @@ fn input_in_quick_succession_is_checked_once_the_screen_is_still() {
 // ---------------------------------------------------------------- glances while a viewer watches
 
 #[test]
-fn a_change_the_capture_missed_on_a_still_screen_reaches_a_watching_viewer() {
+fn a_change_the_capture_missed_reaches_a_watching_viewer_soon_after_a_stall() {
     let setup = setup(Answer::Allow);
     let (sink, seen) = picture_sink();
     setup.host.start_capture(sink).unwrap();
@@ -1952,9 +2030,15 @@ fn a_change_the_capture_missed_on_a_still_screen_reaches_a_watching_viewer() {
         setup.platform.small_pictures() == 1
     });
     setup.platform.change_screen_unreported(50);
+    setup.platform.stall();
+    let stalled = Instant::now();
     wait_until("the viewer got the changed screen", || {
         seen.lock().unwrap().contains(&(50, false))
     });
+    assert!(
+        stalled.elapsed() < Duration::from_secs(1),
+        "well before the 3 s without stalls"
+    );
     assert_eq!(
         setup.platform.pictures(),
         1,
@@ -1963,23 +2047,17 @@ fn a_change_the_capture_missed_on_a_still_screen_reaches_a_watching_viewer() {
 }
 
 #[test]
-fn a_still_screen_with_a_viewer_gets_two_small_pictures_and_then_one_a_second() {
+fn a_still_screen_that_never_stalls_gets_one_small_picture_and_no_full_one() {
     let setup = setup(Answer::Allow);
     let (sink, _) = picture_sink();
     setup.host.start_capture(sink).unwrap();
-    thread::sleep(Duration::from_millis(600));
-    assert_eq!(setup.platform.small_pictures(), 2, "at 100 and 300 ms");
-    thread::sleep(Duration::from_millis(900));
+    thread::sleep(Duration::from_millis(1000));
     assert_eq!(
         setup.platform.small_pictures(),
-        3,
-        "and a second after the last one"
+        1,
+        "the next one only after 3 s"
     );
-    assert_eq!(
-        setup.platform.pictures(),
-        0,
-        "no full picture of a still screen"
-    );
+    assert_eq!(setup.platform.pictures(), 0);
 }
 
 #[test]
@@ -1990,9 +2068,10 @@ fn changes_the_capture_reported_take_no_full_picture() {
     for value in [10, 20, 10, 30] {
         thread::sleep(Duration::from_millis(250));
         setup.platform.repaint_screen(value);
+        setup.platform.stall();
     }
     thread::sleep(AFTER_THE_CHECK);
-    assert!(setup.platform.small_pictures() > 0);
+    assert!(setup.platform.small_pictures() > 1);
     assert_eq!(setup.platform.pictures(), 0);
 }
 
@@ -2006,6 +2085,256 @@ fn nothing_is_glanced_at_without_a_viewer() {
     // A picture already being taken when the viewer left may still finish.
     thread::sleep(Duration::from_millis(150));
     let after_viewer = setup.platform.small_pictures();
+    setup.platform.stall();
     thread::sleep(Duration::from_millis(500));
     assert_eq!(setup.platform.small_pictures(), after_viewer);
+}
+
+#[test]
+fn a_stream_that_stalls_after_every_picture_gets_ever_fewer_pictures() {
+    let setup = setup(Answer::Allow);
+    setup
+        .platform
+        .stalls_after_pictures
+        .store(true, Ordering::SeqCst);
+    let (sink, _) = picture_sink();
+    setup.host.start_capture(sink).unwrap();
+    setup.platform.stall();
+    thread::sleep(Duration::from_millis(1500));
+    // Pictures at about 0, 300, 700 and 1500 ms: each one finds nothing, so the next waits twice as long.
+    assert!(
+        (3..=4).contains(&setup.platform.small_pictures()),
+        "{} small pictures",
+        setup.platform.small_pictures()
+    );
+    assert_eq!(setup.platform.pictures(), 0);
+}
+
+// ---------------------------------------------------------------- a capture that is slow to start
+
+impl FakePlatform {
+    /// Makes the next capture start wait until the returned sender sends.
+    fn hold_next_start(&self) -> mpsc::Sender<()> {
+        let (release, gate) = mpsc::channel();
+        self.lock().start_gate = Some(gate);
+        release
+    }
+
+    fn is_capturing(&self) -> bool {
+        self.lock().receiver.is_some()
+    }
+}
+
+/// Waits until a thread is inside the held capture start.
+fn wait_until_starting(platform: &FakePlatform) {
+    wait_until("the capture is starting", || {
+        platform.lock().start_gate.is_none()
+    });
+}
+
+#[test]
+fn a_viewer_who_leaves_while_the_capture_starts_leaves_nothing_running() {
+    let setup = setup(Answer::Allow);
+    let release = setup.platform.hold_next_start();
+    let host = Arc::clone(&setup.host);
+    let starting = thread::spawn(move || host.start_capture(picture_sink().0));
+    wait_until_starting(&setup.platform);
+    let host = Arc::clone(&setup.host);
+    let stopping = thread::spawn(move || host.stop_capture());
+    thread::sleep(Duration::from_millis(50));
+    release.send(()).unwrap();
+    starting.join().unwrap().unwrap();
+    stopping.join().unwrap();
+    assert!(!setup.platform.is_capturing(), "the capture stopped");
+    // A call's capture afterwards must not be glanced at for the viewer who left. A picture taken in the moment the
+    // viewer was there may still finish first.
+    thread::sleep(Duration::from_millis(150));
+    let while_watched = setup.platform.small_pictures();
+    setup.look();
+    setup.platform.stall();
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(setup.platform.small_pictures(), while_watched);
+    wait_until("the call's capture stopped", || {
+        !setup.platform.is_capturing()
+    });
+}
+
+#[test]
+fn a_call_cancelled_while_the_capture_starts_leaves_nothing_running() {
+    let setup = setup(Answer::Allow);
+    let release = setup.platform.hold_next_start();
+    let (cancel, call) = setup.call_in_background(Call::Look { edge: 32 });
+    wait_until_starting(&setup.platform);
+    cancel.cancel();
+    release.send(()).unwrap();
+    assert!(call.join().unwrap().is_err(), "the cancelled call fails");
+    wait_until("the capture stopped", || !setup.platform.is_capturing());
+}
+
+#[test]
+fn a_second_call_waiting_while_the_first_starts_the_capture_leaves_nothing_running() {
+    let setup = setup(Answer::Allow);
+    let release = setup.platform.hold_next_start();
+    let (cancel_first, first) = setup.call_in_background(Call::Look { edge: 32 });
+    wait_until_starting(&setup.platform);
+    let (_, second) = setup.call_in_background(Call::Look { edge: 32 });
+    cancel_first.cancel();
+    release.send(()).unwrap();
+    assert!(first.join().unwrap().is_err(), "the cancelled call fails");
+    assert!(second.join().unwrap().is_ok(), "the second call answers");
+    wait_until("the capture stopped", || !setup.platform.is_capturing());
+}
+
+#[test]
+fn a_viewer_whose_capture_failed_to_start_keeps_no_later_capture_running() {
+    let setup = setup(Answer::Allow);
+    setup.platform.lock().fail_next_start = true;
+    assert!(setup.host.start_capture(picture_sink().0).is_err());
+    setup.look();
+    wait_until("the call's capture stopped", || {
+        !setup.platform.is_capturing()
+    });
+}
+
+// ---------------------------------------------------------------- the stream ends, the display changes
+
+#[test]
+fn the_persons_stop_sharing_ends_viewing_and_stops_the_agents() {
+    let setup = setup(Answer::Never);
+    let (sink, seen) = picture_sink();
+    setup.host.start_capture(sink).unwrap();
+    let (_, call) = setup.call_in_background(Call::Approve {
+        agent: "Agent".into(),
+        task: "Tidy the inbox".into(),
+    });
+    wait_until("the question is open", || {
+        !setup.overlay.questions().is_empty()
+    });
+    setup.platform.end_stream(StreamEnd::StoppedByPerson);
+    wait_until("the agents were stopped", || {
+        setup.overlay.stopped() == vec![StopReason::SharingStopped]
+    });
+    assert_eq!(
+        call.join().unwrap().unwrap(),
+        CallAnswer::Approval(false),
+        "the open question counts as refused"
+    );
+    wait_until("the capture stopped", || !setup.platform.is_capturing());
+    let frames_seen = seen.lock().unwrap().len();
+    setup.platform.stall();
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        frames_seen,
+        "nothing more reaches the viewer"
+    );
+    assert_eq!(setup.platform.starts(), 1, "not started again by itself");
+}
+
+#[test]
+fn nothing_is_glanced_at_after_the_persons_stop_sharing() {
+    let setup = setup(Answer::Allow);
+    setup.host.start_capture(picture_sink().0).unwrap();
+    setup.platform.end_stream(StreamEnd::StoppedByPerson);
+    wait_until("the capture stopped", || !setup.platform.is_capturing());
+    // A picture already being taken in that moment may still finish.
+    thread::sleep(Duration::from_millis(150));
+    let before = setup.platform.small_pictures();
+    setup.look();
+    setup.platform.stall();
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(setup.platform.small_pictures(), before);
+}
+
+#[test]
+fn a_failed_stream_is_started_again_once() {
+    let setup = setup(Answer::Allow);
+    setup.host.start_capture(picture_sink().0).unwrap();
+    setup
+        .platform
+        .end_stream(StreamEnd::Failed("the display went away".into()));
+    wait_until("the capture started again", || setup.platform.starts() == 2);
+    assert!(setup.platform.is_capturing());
+    setup.platform.end_stream(StreamEnd::Failed("again".into()));
+    wait_until("the capture is gone", || !setup.platform.is_capturing());
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        setup.platform.starts(),
+        2,
+        "a second failure is not retried"
+    );
+    assert!(
+        setup.overlay.stopped().is_empty(),
+        "a failure stops no agent"
+    );
+}
+
+fn other_display() -> Display {
+    Display {
+        size: PxSize {
+            width: 128,
+            height: 80,
+        },
+        ..DISPLAY
+    }
+}
+
+#[test]
+fn viewer_input_after_a_display_change_waits_for_the_new_picture() {
+    use agenthub_core::host::InputEvent;
+    let setup = setup(Answer::Allow);
+    let (sink, _) = picture_sink();
+    setup.host.start_capture(sink).unwrap();
+    *setup.platform.display.lock().unwrap() = other_display();
+    let click = [InputEvent::Move { x: 100, y: 60 }];
+    assert!(
+        setup.host.input(&click).is_err(),
+        "refused until the new picture"
+    );
+    assert_eq!(
+        setup.platform.starts(),
+        2,
+        "the capture started again on the new display"
+    );
+    assert!(setup.platform.injected().is_empty());
+    setup.host.input(&click).unwrap();
+    assert_eq!(
+        setup.platform.injected(),
+        vec![OsInput::Move(OsPoint { x: 50.0, y: 30.0 })]
+    );
+}
+
+#[test]
+fn act_after_a_display_change_asks_the_agent_to_look_again() {
+    let setup = setup(Answer::Allow);
+    setup.look();
+    *setup.platform.display.lock().unwrap() = other_display();
+    let error = setup
+        .act(vec![click(Target::Point { x: 10, y: 10 })])
+        .unwrap_err();
+    assert!(error.to_string().contains("look again"), "{error}");
+    assert!(setup.platform.injected().is_empty());
+    let answer = setup.look();
+    assert_eq!((answer.screen.width, answer.screen.height), (128, 80));
+    screen(
+        setup
+            .act(vec![click(Target::Point { x: 10, y: 10 })])
+            .expect("act works after looking again"),
+    );
+}
+
+#[test]
+fn a_viewer_who_reconnects_before_the_old_stop_arrives_keeps_getting_pictures() {
+    let setup = setup(Answer::Allow);
+    setup.host.start_capture(picture_sink().0).unwrap();
+    let (second, seen) = picture_sink();
+    setup.host.start_capture(second).unwrap();
+    setup.host.stop_capture();
+    setup.platform.repaint_screen(70);
+    assert!(
+        seen.lock().unwrap().contains(&(70, false)),
+        "the new viewer still gets frames"
+    );
+    setup.host.stop_capture();
+    wait_until("the capture stopped", || !setup.platform.is_capturing());
 }

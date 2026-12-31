@@ -29,7 +29,7 @@ use objc2_core_graphics::{
 };
 use serde_json::Value;
 
-use super::capture::{FrameCounts, MacCapture};
+use super::capture::{FrameCounts, MacCapture, PICTURES_TAKEN};
 use super::display::main_display;
 use super::elements::{element_at, focus, foreground, system_wide_focus};
 use super::input::Injector;
@@ -41,7 +41,7 @@ use crate::compare::changed_tiles;
 use crate::elements::Role;
 use crate::error::DeviceError;
 use crate::feed::{ScreenFeed, SettleRule};
-use crate::geometry::{Display, OsPoint, OsRect, PxRect};
+use crate::geometry::{Display, OsPoint, OsRect, PxPoint, PxRect};
 use crate::interrupt::Interrupt;
 use crate::keys::KeyCode;
 use crate::platform::{
@@ -84,8 +84,9 @@ fn milliseconds(durations: &mut [Duration]) -> String {
     durations.sort();
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
     format!(
-        "median {:.1} ms, max {:.1} ms over {}",
+        "median {:.1} ms, 90th percentile {:.1} ms, max {:.1} ms over {}",
         ms(durations[durations.len() / 2]),
+        ms(durations[durations.len() * 9 / 10]),
         ms(durations[durations.len() - 1]),
         durations.len()
     )
@@ -430,7 +431,7 @@ fn changed_rectangles_are_frame_pixels_around_the_change_and_capture_stops_when_
 #[ignore = "needs a disposable Mac desktop; see the module documentation"]
 fn changed_rectangles_are_frame_pixels_at_double_scale() {
     require_disposable_mac();
-    let Some(_scaled) = DoubleScale::switch() else {
+    let Some(_scaled) = OtherMode::double_scale() else {
         report("no mode with two pixels per point on this display: Retina scaling could not be tested here".into());
         return;
     };
@@ -652,12 +653,31 @@ fn parse_ps_time(time: &str) -> Duration {
     })
 }
 
-/// The main display in a mode with two pixels per point, for this process only; macOS restores the mode when the
-/// process ends, and dropping this restores it at once.
-struct DoubleScale;
+/// The main display in another mode, for this process only; macOS restores the mode when the process ends, and
+/// dropping this restores it at once.
+struct OtherMode;
 
-impl DoubleScale {
-    fn switch() -> Option<Self> {
+impl OtherMode {
+    /// The largest mode with two pixels per point.
+    fn double_scale() -> Option<Self> {
+        Self::switch(|mode| {
+            CGDisplayMode::pixel_width(Some(mode)) == 2 * CGDisplayMode::width(Some(mode))
+        })
+    }
+
+    /// The largest mode whose pixel size differs from the current one.
+    fn other_size() -> Option<Self> {
+        let current = CGDisplayCopyDisplayMode(CGMainDisplayID())?;
+        let size = |mode: &CGDisplayMode| {
+            (
+                CGDisplayMode::pixel_width(Some(mode)),
+                CGDisplayMode::pixel_height(Some(mode)),
+            )
+        };
+        Self::switch(|mode| size(mode) != size(&current))
+    }
+
+    fn switch(wanted: impl Fn(&CGDisplayMode) -> bool) -> Option<Self> {
         let display = CGMainDisplayID();
         // SAFETY: the options dictionary holds a CFString key and a CFBoolean, as the call expects.
         let modes = unsafe {
@@ -671,8 +691,7 @@ impl DoubleScale {
             .filter_map(|i| {
                 // SAFETY: the array holds CGDisplayModes.
                 let mode = unsafe { modes.value_at_index(i).cast::<CGDisplayMode>().as_ref() }?;
-                (CGDisplayMode::pixel_width(Some(mode)) == 2 * CGDisplayMode::width(Some(mode)))
-                    .then_some(mode)
+                wanted(mode).then_some(mode)
             })
             .max_by_key(|mode| CGDisplayMode::pixel_width(Some(mode)))?;
         report(format!(
@@ -700,7 +719,7 @@ impl DoubleScale {
     }
 }
 
-impl Drop for DoubleScale {
+impl Drop for OtherMode {
     fn drop(&mut self) {
         CGRestorePermanentDisplayConfiguration();
     }
@@ -826,13 +845,126 @@ fn the_capture_ends_after_the_idle_time_following_a_call() {
             .expect("a frame arrives");
     }
     thread::sleep(Duration::from_millis(1600));
-    window.command("flash");
-    window.next("flashed");
+    assert_nothing_runs_or_captures(&feed, &mut window, "after the idle time following a call");
     let after_idle = feed.current_frame(Duration::from_millis(700), &interrupt);
     assert!(
         matches!(after_idle, Err(DeviceError::NoPicture(_))),
         "the capture still ran after the idle time"
     );
+    feed.start_viewer(FrameSink::from_fn(|_| {}))
+        .expect("the capture starts");
+    thread::sleep(Duration::from_secs(1));
+    feed.stop_viewer();
+    thread::sleep(Duration::from_millis(300));
+    assert_nothing_runs_or_captures(&feed, &mut window, "after the last viewer left");
+}
+
+/// Over 3 s in which the screen changes: no frame arrives, no picture is taken, no background thread of this crate
+/// runs.
+fn assert_nothing_runs_or_captures(feed: &ScreenFeed, window: &mut TestWindow, when: &str) {
+    let (frames, pictures) = (feed.frames_received(), pictures_taken());
+    for _ in 0..3 {
+        window.command("flash");
+        window.next("flashed");
+        thread::sleep(Duration::from_secs(1));
+    }
+    let [full, small, stalls] = pictures_taken();
+    assert_eq!(
+        (
+            feed.frames_received() - frames,
+            full - pictures[0],
+            small - pictures[1],
+            stalls - pictures[2]
+        ),
+        (0, 0, 0, 0),
+        "{when}: frames, full and small pictures, and stalls reported in 3 s"
+    );
+    assert_eq!(
+        crate::background::Running::count(),
+        0,
+        "{when}: background threads still running"
+    );
+}
+
+/// After the display changes size, a viewer's input is refused until a picture of the new size is out, and then lands
+/// in the new picture's pixels.
+#[test]
+#[ignore = "needs a disposable Mac desktop; see the module documentation"]
+fn viewer_input_waits_for_the_picture_of_a_changed_display() {
+    require_disposable_mac();
+    let window = TestWindow::open();
+    let platform: Arc<dyn Platform> =
+        Arc::new(MacPlatform::new(Box::new(Vec::new), Box::new(Vec::new)));
+    let feed = ScreenFeed::new(Arc::clone(&platform));
+    let sizes = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&sizes);
+    feed.start_viewer(FrameSink::from_fn(move |frame| {
+        seen.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((frame.width, frame.height));
+    }))
+    .expect("the capture starts");
+    let before = main_display().expect("the main display").size;
+    let Some(_other) = OtherMode::other_size() else {
+        report(
+            "no display mode of another size here: the display change could not be tested".into(),
+        );
+        feed.stop_viewer();
+        return;
+    };
+    let after = main_display().expect("the main display").size;
+    report(format!(
+        "display changed from {before:?} to {after:?} pixels"
+    ));
+    assert!(
+        matches!(feed.display_for_input(), Err(DeviceError::DisplayChanged)),
+        "input is refused right after the change"
+    );
+    let deadline = Instant::now() + WAIT;
+    let new_size = (after.width, after.height);
+    while !sizes
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&new_size)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "no picture of the new size reached the viewer"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let display = feed
+        .display_for_input()
+        .expect("input is let through once the new picture is out");
+    assert_eq!(display.size, after);
+    let pad_os = window.frame("pad");
+    let pad = display
+        .rect_to_px(pad_os)
+        .expect("the pad is on the main display");
+    let at = PxPoint {
+        x: pad.x + pad.w as i32 / 2,
+        y: pad.y + pad.h as i32 / 2,
+    };
+    platform
+        .inject(&[OsInput::Button {
+            at: display.to_os(at),
+            button: MouseButton::Left,
+            down: true,
+            clicks: 1,
+        }])
+        .expect("the press is posted");
+    platform
+        .inject(&[OsInput::Button {
+            at: display.to_os(at),
+            button: MouseButton::Left,
+            down: false,
+            clicks: 1,
+        }])
+        .expect("the release is posted");
+    let down = window.next("down");
+    assert_near(&down["x"], pad_os.w / 2.0, "click x in the pad");
+    assert_near(&down["y"], pad_os.h / 2.0, "click y in the pad");
+    feed.stop_viewer();
 }
 
 // ---------------------------------------------------------------- input
@@ -1009,10 +1141,15 @@ fn injected_input_arrives_in_the_window_and_never_counts_as_the_persons() {
 
 /// How long a click's effect may take to reach the viewer before it counts as missed; the median is about 15 ms.
 const CLICK_DEADLINE: Duration = Duration::from_millis(300);
-/// How long a change without input may take: `ScreenFeed` glances at a still screen once a second.
-const CHANGE_DEADLINE: Duration = Duration::from_millis(1500);
+/// How long a change without input may take: `ScreenFeed` takes a small picture at least every `glance::MAX_GAP`,
+/// which makes the stream deliver what it missed.
+const CHANGE_DEADLINE: Duration = Duration::from_millis(3500);
 /// The pause after each change, in turn: quick changes, and ones after a still screen.
 const TOGGLE_GAPS_MS: [u64; 8] = [16, 40, 120, 300, 600, 16, 900, 250];
+
+/// Stillness after which `ScreenFeed` glances at the screen least often.
+const LONG_STILLNESS: Duration = Duration::from_secs(12);
+const LONG_STILL_CHANGES: usize = 4;
 
 /// The pad state a BGRA pixel shows, by its strongest channel: 0 blue, 1 red, 2 green.
 pub(super) fn pad_state_of(pixel: [u8; 4]) -> usize {
@@ -1181,6 +1318,8 @@ struct CheckTally {
     /// Agent answers, after the screen settled, that showed the pad as it was before the change.
     stale_answers: usize,
     answers: usize,
+    /// Pictures taken apart from the stream, full and small, and stalls the stream reported.
+    pictures: [u32; 3],
     own: Duration,
     server: Duration,
     seconds: f64,
@@ -1200,7 +1339,7 @@ impl CheckTally {
              of {all_new_quick} after a short pause and {new_paused} of {all_new_paused} after 300 ms or more, back \
              to the colour two changes earlier {back_quick} of {all_back_quick} and {back_paused} of \
              {all_back_paused}; {} of {} agent answers showed the pad before the change; this process {:.1} % of a \
-             core, WindowServer {:.1} %",
+             core, WindowServer {:.1} %; pictures taken apart from the stream: {} full, {} small; {} stalls reported",
             self.clicks_missed,
             self.clicks,
             CLICK_DEADLINE.as_millis(),
@@ -1214,6 +1353,9 @@ impl CheckTally {
             self.answers,
             share(self.own, self.seconds),
             share(self.server, self.seconds),
+            self.pictures[0],
+            self.pictures[1],
+            self.pictures[2],
         )
     }
 }
@@ -1259,6 +1401,22 @@ impl PadRounds {
             }
             pause(index);
         }
+    }
+
+    /// Changes the window makes by itself after [`LONG_STILLNESS`], when `ScreenFeed` glances only every few seconds:
+    /// how long each took to reach the viewer, `None` for longer than [`WAIT`].
+    fn changes_after_long_stillness(&mut self, trace: &ViewerTrace) -> Vec<Option<Duration>> {
+        (0..LONG_STILL_CHANGES)
+            .map(|_| {
+                thread::sleep(LONG_STILLNESS);
+                let state = (self.states[0] + 1) % 3;
+                let sent = Instant::now();
+                self.window.command(&format!("pad {state}"));
+                self.window.next("painted");
+                self.changed_to(state);
+                trace.wait_for(sent, state, WAIT).map(|at| at - sent)
+            })
+            .collect()
     }
 
     /// `count` changes the window makes by itself, through all three colours, each also as an agent's answer.
@@ -1377,14 +1535,43 @@ fn separate_pictures_of_a_still_screen_match_the_stream() {
     );
 }
 
-/// The processor time of this process and of WindowServer, as shares of one core, over `seconds` of a still screen.
-fn still_screen_cost(seconds: u64) -> (f64, f64) {
-    let (own, server) = (own_processor_time(), processor_time_of("WindowServer"));
+/// The pictures taken apart from the stream so far, full and small, and the stalls reported.
+pub(super) fn pictures_taken() -> [u32; 3] {
+    [
+        &PICTURES_TAKEN.full,
+        &PICTURES_TAKEN.small,
+        &PICTURES_TAKEN.stalls,
+    ]
+    .map(|n| n.load(Ordering::Relaxed))
+}
+
+/// Pictures taken apart from the stream since `before`, per second over `seconds`.
+fn pictures_per_second(before: [u32; 3], seconds: f64) -> String {
+    let [full, small, stalls] = pictures_taken();
+    let rate = |now: u32, then: u32| f64::from(now - then) / seconds;
+    format!(
+        "per second: {:.2} full pictures, {:.2} small ones, {:.2} stalls reported",
+        rate(full, before[0]),
+        rate(small, before[1]),
+        rate(stalls, before[2])
+    )
+}
+
+/// The processor time of this process and of WindowServer, as shares of one core, and the pictures taken, over
+/// `seconds` of a still screen.
+fn still_screen_cost(seconds: u64) -> String {
+    let (own, server, pictures) = (
+        own_processor_time(),
+        processor_time_of("WindowServer"),
+        pictures_taken(),
+    );
     thread::sleep(Duration::from_secs(seconds));
     let share = |time: Duration| 100.0 * time.as_secs_f64() / seconds as f64;
-    (
+    format!(
+        "this process {:.2} % of a core, WindowServer {:.2} %; {}",
         share(own_processor_time() - own),
         share(processor_time_of("WindowServer") - server),
+        pictures_per_second(pictures, seconds as f64)
     )
 }
 
@@ -1397,7 +1584,7 @@ fn still_screen_cost(seconds: u64) -> (f64, f64) {
 fn every_change_reaches_the_viewer_and_the_agent() {
     const ROUNDS: usize = 4;
     const PER_ROUND: usize = 25;
-    const STILL_SECONDS: u64 = 5;
+    const STILL_SECONDS: u64 = 20;
     require_disposable_mac();
     let display = main_display().expect("the main display");
     let window = TestWindow::open();
@@ -1423,35 +1610,50 @@ fn every_change_reaches_the_viewer_and_the_agent() {
         (Capturing::Checked, CheckTally::default()),
     ];
     let mut still = Vec::new();
+    let mut long_still = Vec::new();
     for round in 0..ROUNDS {
         for (capturing, tally) in &mut tallies {
             let trace = ViewerTrace::new(probe);
             let running = Running::start(*capturing, &display, &trace);
-            let (own, server, started) = (
+            let (own, server, started, pictures) = (
                 own_processor_time(),
                 processor_time_of("WindowServer"),
                 Instant::now(),
+                pictures_taken(),
             );
             rounds.clicks(&running, &trace, PER_ROUND, tally);
             rounds.changes(&running, &trace, PER_ROUND, tally);
+            for (sum, (now, then)) in tally
+                .pictures
+                .iter_mut()
+                .zip(pictures_taken().into_iter().zip(pictures))
+            {
+                *sum += now - then;
+            }
             tally.own += own_processor_time() - own;
             tally.server += processor_time_of("WindowServer") - server;
             tally.seconds += started.elapsed().as_secs_f64();
             if round == 0 {
                 still.push((*capturing, still_screen_cost(STILL_SECONDS)));
+                if *capturing == Capturing::Checked {
+                    long_still.extend(rounds.changes_after_long_stillness(&trace));
+                }
             }
             running.stop();
         }
     }
-    for (capturing, (own, server)) in still {
+    for (capturing, cost) in still {
         report(format!(
-            "{capturing:?}, still screen with a viewer for {STILL_SECONDS} s: this process {own:.2} % of a core, \
-             WindowServer {server:.2} %"
+            "{capturing:?}, still screen with a viewer for {STILL_SECONDS} s: {cost}"
         ));
     }
     for (capturing, tally) in &mut tallies {
         report(tally.describe(*capturing));
     }
+    report(format!(
+        "Checked, changes without input after {} s of stillness: change to frame {long_still:?}",
+        LONG_STILLNESS.as_secs()
+    ));
     let checked = &tallies[1].1;
     assert_eq!(
         (

@@ -200,11 +200,34 @@ fn build(spec: &WebWindowSpec, sender: async_channel::Sender<Request>, window: &
         })
         .with_bounds(full_window(window.viewport_size()));
     let webview = with_profile(builder, spec.profile).build_as_child(window)?;
+    // Without the handler the page could be clicked past a certificate error: then the page is not opened at all.
+    #[cfg(windows)]
+    refuse_certificate_errors(&webview).map_err(|e| wry::Error::WebView2Error(webview2_com::Error::WindowsError(e)))?;
     for cookie in &spec.cookies {
         webview.set_cookie(&to_wry_cookie(cookie))?;
     }
     webview.load_url(spec.url.as_str())?;
     Ok(webview)
+}
+
+/// Edge's page for a certificate error lets the person continue to the site anyway; the web windows refuse instead,
+/// as WKWebView does on macOS.
+#[cfg(windows)]
+fn refuse_certificate_errors(webview: &WebView) -> windows::core::Result<()> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL, ICoreWebView2_14};
+    use webview2_com::ServerCertificateErrorDetectedEventHandler;
+    use windows::core::Interface;
+    use wry::WebViewExtWindows;
+    let core: ICoreWebView2_14 = webview.webview().cast()?;
+    let handler = ServerCertificateErrorDetectedEventHandler::create(Box::new(|_, args| match args {
+        // SAFETY: the event's own arguments, on the web view's thread while the event runs.
+        Some(args) => unsafe { args.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL) },
+        None => Ok(()),
+    }));
+    // The handler lives as long as the web view, so its token is never needed to remove it.
+    let mut token = 0i64;
+    // SAFETY: registering a handler on a live web view, on its own thread.
+    unsafe { core.add_ServerCertificateErrorDetected(&handler, &mut token) }
 }
 
 #[cfg(windows)]

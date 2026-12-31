@@ -120,6 +120,18 @@ struct ServerAddressTests {
         #expect(ServerAddress.linkTarget(try #require(URL(string: "file:///etc/hosts")), server: server) == nil)
     }
 
+    @Test func loginPagesLoadOverHTTPSOrOnPrivateNetworksOnly() throws {
+        #expect(ServerAddress.mayLoad(try #require(URL(string: "https://team.cloudflareaccess.com/login"))))
+        #expect(ServerAddress.mayLoad(try #require(URL(string: "http://192.168.1.20:3000/"))))
+        #expect(!ServerAddress.mayLoad(try #require(URL(string: "http://accounts.example.invalid/login"))))
+        #expect(!ServerAddress.mayLoad(try #require(URL(string: "javascript:alert(1)"))))
+    }
+
+    @Test func plainHTTPIsMarkedUnencrypted() throws {
+        #expect(ServerAddress.isUnencrypted(try ServerAddress.parse("http://192.168.1.20:3000")))
+        #expect(!ServerAddress.isUnencrypted(try ServerAddress.parse("hub.example.invalid")))
+    }
+
     @Test func sameOriginComparesSchemeHostAndPort() throws {
         let server = try #require(URL(string: "https://hub.example.invalid/"))
         #expect(ServerAddress.isSameOrigin(try #require(URL(string: "https://hub.example.invalid:443/house/")), as: server))

@@ -65,6 +65,17 @@ class ActRisksTest {
         assertEquals(listOf(Prompts.touchNoControl("Chat")), risks(AgentAction.Click(Target.Point(x, y), MouseButton.Left, 1), on = emptyList()))
     }
 
+    /** Review round 6, finding 1: a small harmless link under a wide "Buy now" must not hide it, for a tap or a drag. */
+    @Test
+    fun `a harmless link under a wide Buy now button does not hide it`() {
+        val buy = ScreenElement(1, 0, "button", "Buy now", null, false, PixelRect(0, 1000, 1080, 1200))
+        val terms = ScreenElement(2, 1, "link", "Terms", null, false, PixelRect(400, 1050, 600, 1150))
+        val (x, y) = geometry.toCapture(terms.bounds.centre)
+        val expected = listOf(Prompts.pressButton("Buy now", "Chat"))
+        assertEquals(expected, risks(AgentAction.Click(Target.Point(x, y), MouseButton.Left, 1), on = listOf(buy, terms)))
+        assertEquals(expected, risks(AgentAction.Drag(Target.Point(x, y), x, y), on = listOf(buy, terms)))
+    }
+
     @Test
     fun `controls that are not pressable and harmless buttons need nobody`() {
         assertEquals(emptyList(), risks(tap(field)))

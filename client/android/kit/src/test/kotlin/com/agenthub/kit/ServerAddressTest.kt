@@ -13,6 +13,24 @@ class ServerAddressTest {
     }
 
     @Test
+    fun `a plain http address in the own network shows the desktop's warning while it is typed`() {
+        assertEquals(ServerAddress.PLAIN_HTTP_WARNING, ServerAddress.plainHttpWarning("http://192.168.1.20:8787"))
+        assertEquals(ServerAddress.PLAIN_HTTP_WARNING, ServerAddress.plainHttpWarning("nas.local"))
+        assertEquals(null, ServerAddress.plainHttpWarning("https://192.168.1.20"))
+        assertEquals(null, ServerAddress.plainHttpWarning("agenthub.example.invalid"))
+        assertEquals(null, ServerAddress.plainHttpWarning("http://"))
+    }
+
+    @Test
+    fun `the Access login names the site shown and loads plain http only in the own network`() {
+        assertEquals("Sign in · team.cloudflareaccess.com", AccessLogin.title("https://team.cloudflareaccess.com/cdn-cgi/access/login"))
+        assertTrue(AccessLogin.mayOpen("https://team.cloudflareaccess.com/login"))
+        assertTrue(AccessLogin.mayOpen("http://192.168.1.20:8787/"))
+        assertFalse(AccessLogin.mayOpen("http://login.example.invalid/"), "a password could be read along on the way")
+        assertFalse(AccessLogin.mayOpen("javascript:alert(1)"))
+    }
+
+    @Test
     fun `plain http is refused for a public address`() {
         val error = assertFailsWith<ServerAddressException> { ServerAddress.parse("http://agenthub.example.invalid") }
         assertEquals(ServerAddressException.Reason.PlainHttpOnPublicAddress, error.reason)

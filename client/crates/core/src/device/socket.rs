@@ -144,6 +144,10 @@ impl DeviceSocket {
         self.shared.end_viewer_sessions();
     }
 
+    pub(crate) fn set_hosting_blocked(&self, reason: Option<String>) {
+        self.shared.hosting.set_blocked(reason);
+    }
+
     pub(crate) fn hosted_sessions(&self) -> Vec<crate::host::SessionInfo> {
         self.shared.hosting.sessions()
     }

@@ -94,6 +94,8 @@ interface CoreApi {
      * approved on this phone for good (`agents.stop`).
      */
     fun stopAgents()
+    /** While set, viewers and agents are refused with `reason` and those using the phone now are ended; null lifts it. */
+    fun setHostingBlocked(reason: String?)
     fun hostedSessions(): List<SessionInfo>
     /** The server allows viewing, agents' calls and the assistant (DEVICE_CONTROL); false until it said so. */
     fun serverAllowsDeviceControl(): Boolean

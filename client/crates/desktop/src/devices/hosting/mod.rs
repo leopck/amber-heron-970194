@@ -61,9 +61,9 @@ impl Overlay for DesktopOverlay {
 
     fn agents_stopped(&self, reason: StopReason) {
         // At once on this thread, even while the UI thread is busy: the server withdraws the agents' approvals, and
-        // Esc twice also ends the viewers' control.
+        // Esc twice and macOS's Stop Sharing also end the viewers' sessions.
         match reason {
-            StopReason::EscapeTwice => self.stopper.stop_everything(),
+            StopReason::EscapeTwice | StopReason::SharingStopped => self.stopper.stop_everything(),
             _ => self.stopper.stop(),
         }
         self.send(OverlayRequest::Stopped(reason));
@@ -97,14 +97,19 @@ pub struct OverlayState {
     pub sessions: Vec<SessionInfo>,
     /// Said for a moment after the person stopped everything.
     pub notice: Option<&'static str>,
-    /// Where the open question's buttons were last laid out, in display coordinates: the live test clicks them there.
+    /// Where the open question and its buttons were last laid out, in display coordinates: the live test checks that
+    /// the buttons lie inside the window and clicks them there.
     pub question_buttons: Option<QuestionButtons>,
     /// Counts `show`s, so an old one's timeout leaves a newer one alone.
     shown_generation: u64,
+    /// Overlay windows open and in place.
+    windows_open: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QuestionButtons {
+    /// The question window, as gpui has it.
+    pub window: gpui::Bounds<gpui::Pixels>,
     pub allow: gpui::Bounds<gpui::Pixels>,
     pub refuse: gpui::Bounds<gpui::Pixels>,
 }
@@ -171,6 +176,29 @@ impl OverlayState {
         cx.notify();
     }
 
+    /// One more overlay window is open and in place.
+    pub fn window_opened(&mut self, cx: &mut Context<Self>) {
+        self.windows_open += 1;
+        cx.notify();
+    }
+
+    /// Every overlay window is open, so the person sees what happens: until then nothing may watch or use this
+    /// computer.
+    pub fn on_screen(&self) -> bool {
+        self.windows_open >= windows::OVERLAY_WINDOWS
+    }
+
+    /// The sign-in that fed the overlay ended: nothing it showed may stay, and its open question is refused.
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.questions.refuse_open();
+        self.question_buttons = None;
+        self.shown_text.clear();
+        self.marks.clear();
+        self.sessions.clear();
+        self.notice = None;
+        cx.notify();
+    }
+
     pub fn set_sessions(&mut self, sessions: Vec<SessionInfo>, cx: &mut Context<Self>) {
         self.sessions = sessions;
         cx.notify();
@@ -196,12 +224,15 @@ impl OverlayState {
 }
 
 const TOOK_OVER_NOTICE: &str = "You took over, so the agent stopped. It must ask again before it uses this computer.";
+const SHARING_STOPPED_NOTICE: &str =
+    "You stopped sharing the screen, so everyone watching was disconnected and the agents stopped. They must ask again.";
 
 /// What the indicator says after the device stopped the agents for `reason`.
 pub fn stopped_notice(reason: StopReason) -> &'static str {
     match reason {
         StopReason::PersonMoved | StopReason::PersonTyped => TOOK_OVER_NOTICE,
         StopReason::EscapeTwice | StopReason::Cancelled => STOPPED_NOTICE,
+        StopReason::SharingStopped => SHARING_STOPPED_NOTICE,
     }
 }
 
@@ -216,4 +247,42 @@ pub fn forward_requests(received: async_channel::Receiver<OverlayRequest>, state
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use agenthub_core::SessionKind;
+    use gpui::{AppContext, TestAppContext};
+
+    use super::*;
+    use crate::devices::e2e::Recorded;
+
+    #[gpui::test]
+    fn clearing_refuses_the_open_question_and_removes_everything_shown(cx: &mut TestAppContext) {
+        let overlay = cx.new(|_| OverlayState::default());
+        let answers = Recorded::default();
+        let question = Question::Act { device_sees: vec!["Press Send".into()], agent_says: None, steps_ran: false };
+        overlay.update(cx, |overlay, cx| {
+            overlay.ask(&question, Box::new(answers.clone()), cx);
+            overlay.show("Here".into(), vec![OsRect { x: 1., y: 2., w: 3., h: 4. }], cx);
+            overlay.set_sessions(vec![SessionInfo { id: 1, from: "Office PC".into(), kind: SessionKind::Control }], cx);
+            overlay.clear(cx);
+        });
+        assert_eq!(answers.given(), [false]);
+        overlay.read_with(cx, |overlay, _| {
+            assert!(overlay.questions.current().is_none());
+            assert!(overlay.marks.is_empty() && overlay.shown_text.is_empty() && overlay.sessions.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn the_overlay_is_on_screen_only_once_all_its_windows_are_open(cx: &mut TestAppContext) {
+        let overlay = cx.new(|_| OverlayState::default());
+        for _ in 1..windows::OVERLAY_WINDOWS {
+            overlay.update(cx, |overlay, cx| overlay.window_opened(cx));
+        }
+        assert!(!overlay.read_with(cx, |overlay, _| overlay.on_screen()));
+        overlay.update(cx, |overlay, cx| overlay.window_opened(cx));
+        assert!(overlay.read_with(cx, |overlay, _| overlay.on_screen()));
+    }
 }

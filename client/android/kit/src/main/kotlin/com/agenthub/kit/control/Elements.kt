@@ -158,7 +158,7 @@ object ElementFilter {
         else -> null
     }
 
-    /** The element a touch at `point` reaches: the smallest one there, or null where the phone sees no control. */
-    fun elementAt(elements: List<ScreenElement>, point: DisplayPoint): ScreenElement? =
-        elements.filter { point in it.bounds }.minByOrNull { it.bounds.width.toLong() * it.bounds.height }
+    /** The elements under `point`, smallest first: the first is the one a touch most likely reaches. */
+    fun elementsAt(elements: List<ScreenElement>, point: DisplayPoint): List<ScreenElement> =
+        elements.filter { point in it.bounds }.sortedBy { it.bounds.width.toLong() * it.bounds.height }
 }

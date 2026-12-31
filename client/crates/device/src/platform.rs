@@ -69,6 +69,33 @@ pub(crate) trait CapturedFrame: Send + Sync {
 
 pub(crate) trait FrameReceiver: Send + Sync {
     fn receive(&self, frame: Arc<dyn CapturedFrame>);
+
+    /// The stream went quiet in the way that, with ScreenCaptureKit, shows a missed change: the next picture taken
+    /// apart from it should come soon.
+    #[cfg_attr(
+        all(not(target_os = "macos"), not(test)),
+        expect(dead_code, reason = "only ScreenCaptureKit's stream stalls this way")
+    )]
+    fn stalled(&self) {}
+
+    /// The stream ended by itself; no frame follows.
+    #[cfg_attr(
+        all(not(target_os = "macos"), not(test)),
+        expect(dead_code, reason = "Windows reopens its capture itself")
+    )]
+    fn stream_ended(&self, _end: StreamEnd) {}
+}
+
+/// Why a capture's stream ended by itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    all(not(target_os = "macos"), not(test)),
+    expect(dead_code, reason = "Windows reopens its capture itself")
+)]
+pub(crate) enum StreamEnd {
+    /// The person stopped it with the system's own control (macOS's Stop Sharing).
+    StoppedByPerson,
+    Failed(String),
 }
 
 /// A running capture; dropping it stops the capture.

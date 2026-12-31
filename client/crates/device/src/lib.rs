@@ -5,6 +5,8 @@
 //! The shared part (this crate's top level) runs calls, waits for the screen to settle, checks labels and watches
 //! for the person; each operating system implements the `Platform` trait in `mac` or `windows`.
 
+#[cfg(test)]
+mod background;
 mod calls;
 mod clock;
 mod compare;
