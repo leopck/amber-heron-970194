@@ -15,25 +15,14 @@ final class ScreenshotTests: XCTestCase {
         }
         app = XCUIApplication()
         app.launchArguments = ["-AgentHubResetLogin", "YES", "-AgentHubFrameLog", "YES"]
-        // After signing in, iOS offers to save the password and asks to allow notifications, at any moment and over
-        // the app: decline the first, allow the second.
-        addUIInterruptionMonitor(withDescription: "system alerts after signing in") { alert in
-            for answer in ["Not Now", "Allow"] where alert.buttons[answer].exists {
-                alert.buttons[answer].tap()
-                return true
-            }
-            return false
-        }
         app.launch()
         signIn(server: server, username: username, password: password)
     }
 
     func testScreens() throws {
-        let projects = element("projects")
-        XCTAssertTrue(projects.waitForExistence(timeout: 20), "the projects list appears after signing in")
         snapshot("1-projects")
 
-        tapRow("Demo", opens: "Welcome")
+        tapRow("Demo")
         tapRow("Welcome")
         XCTAssertTrue(element("question-card").waitForExistence(timeout: 30),
                       "the conversation with a question shows the question card")
@@ -93,8 +82,7 @@ final class ScreenshotTests: XCTestCase {
     /// Flicks through the long conversation and records frame times and hitches (Xcode's scrolling metric). On a
     /// simulator the numbers show the app's own work per frame, not what a real iPhone's display would show.
     func testScrollingALongConversation() throws {
-        XCTAssertTrue(element("projects").waitForExistence(timeout: 20))
-        tapRow("Demo", opens: "Long conversation")
+        tapRow("Demo")
         tapRow("Long conversation")
         let chat = app.collectionViews["chat"]
         XCTAssertTrue(chat.waitForExistence(timeout: 15))
@@ -116,7 +104,8 @@ final class ScreenshotTests: XCTestCase {
         fillSignIn(server: server, username: username, password: password)
         snapshot("0-sign-in")
         app.buttons["sign-in"].tap()
-        allowNotifications()
+        XCTAssertTrue(element("projects").waitForExistence(timeout: 20), "the projects list appears after signing in")
+        answerQuestionsAfterSigningIn()
     }
 
     private func fillSignIn(server: String, username: String, password: String) {
@@ -130,11 +119,25 @@ final class ScreenshotTests: XCTestCase {
         app.secureTextFields["password"].typeText(password)
     }
 
-    /// After signing in the app asks to send notifications; the system's alert belongs to SpringBoard.
-    private func allowNotifications() {
-        let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow"]
-        if allow.waitForExistence(timeout: 10) { allow.tap() }
+    /// After signing in, iOS asks to allow the app's notifications (SpringBoard's alert) and offers to save the
+    /// password (a sheet in the app's own window, which XCUITest's interruption monitors do not see). Each comes once,
+    /// seconds later, over the app, and swallows the next tap; so both are answered before the test goes on. A
+    /// simulator that already answered one does not show it again, hence the deadline.
+    private func answerQuestionsAfterSigningIn() {
+        let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.buttons["Allow"]
+        let notNow = app.sheets["Save Password?"].buttons["Not Now"]
+        var pending = [allow, notNow]
+        let deadline = Date().addingTimeInterval(Self.systemQuestionsDeadline)
+        while !pending.isEmpty, Date() < deadline {
+            if let shown = pending.firstIndex(where: \.exists) {
+                pending.remove(at: shown).tap()
+            } else {
+                Thread.sleep(forTimeInterval: 0.25)
+            }
+        }
     }
+
+    private static let systemQuestionsDeadline: TimeInterval = 12
 
     /// iPhone: back to the list. iPad in portrait: the conversation fills the screen, the sidebar button brings
     /// the lists back.
@@ -150,13 +153,9 @@ final class ScreenshotTests: XCTestCase {
 
     /// Taps the middle of a list row. XCUITest's own hit check can refuse a row while the list is still settling after
     /// a navigation; a tap on its middle is what a person does.
-    /// A system alert answered by the interruption monitor swallows the tap that triggered it, so a tap whose
-    /// result (`opens`) does not appear is tried once more.
-    private func tapRow(_ identifier: String, opens next: String? = nil) {
+    private func tapRow(_ identifier: String) {
         let row = element(identifier)
         XCTAssertTrue(row.waitForExistence(timeout: 15), "\(identifier) is listed")
-        row.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-        guard let next, !element(next).waitForExistence(timeout: 5), row.exists else { return }
         row.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
     }
 

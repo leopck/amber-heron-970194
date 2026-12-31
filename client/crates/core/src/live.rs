@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use reqwest::Method;
 use serde_json::Value;
 use tokio::time::Instant;
@@ -12,7 +11,7 @@ use tokio::time::Instant;
 use crate::api::Turn;
 use crate::error::{Error, Result};
 use crate::event::{Event, TurnChange};
-use crate::net::http::{EventSink, Http};
+use crate::net::http::{EventSink, Http, next_chunk};
 use crate::store::Store;
 use crate::sync::lock;
 use crate::turns::{LiveTurn, PendingChange};
@@ -22,7 +21,8 @@ const FRAME: Duration = Duration::from_millis(16);
 const CHALLENGE_RETRY: Duration = Duration::from_secs(60);
 const FIRST_RETRY: Duration = Duration::from_millis(250);
 const MAX_RETRY: Duration = Duration::from_secs(30);
-/// The server sends a comment every 15 s; nothing for this long means the stream is dead.
+/// The server sends `: ping` every 15 s on a live turn's stream (`/api/turns/:id/stream`); two missed pings and some
+/// slack mean the connection is dead, and it is opened again where it stopped.
 const SILENCE_LIMIT: Duration = Duration::from_secs(40);
 
 /// One server-sent event.
@@ -234,17 +234,15 @@ impl Follower<'_> {
         if let Some(id) = &self.last_id {
             request = request.header("Last-Event-ID", id);
         }
-        let mut body = http.send(request).await?.bytes_stream();
+        let mut body = http.open(request).await?.bytes_stream();
         let mut parser = SseParser::default();
         let mut deadline: Option<Instant> = None;
         loop {
             let flush_at = deadline;
             tokio::select! {
-                chunk = tokio::time::timeout(SILENCE_LIMIT, body.next()) => match chunk {
-                    Err(_) => return Err(Error::Network("the live turn went silent".into())),
-                    Ok(None) => break,
-                    Ok(Some(Err(e))) => return Err(e.into()),
-                    Ok(Some(Ok(bytes))) => {
+                chunk = next_chunk(&mut body, SILENCE_LIMIT) => match chunk? {
+                    None => break,
+                    Some(bytes) => {
                         for event in parser.feed(&bytes) {
                             self.on_event(event)?;
                         }

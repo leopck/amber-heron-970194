@@ -381,7 +381,13 @@ class EndToEndTest {
         signOut()
         try {
             signIn(keyed)
-            find(By.res("app-key"), timeoutMs = 20_000)
+            // A sign-in whose answer never comes ends after 20 s with a message, and Sign in tries again.
+            if (device.wait(Until.findObject(By.res("app-key")), 25_000) == null) {
+                find(By.textContains("did not answer in time"))
+                screenshot("21-sign-in-timed-out")
+                pressSignIn()
+            }
+            find(By.res("app-key"), timeoutMs = 25_000)
             find(By.textContains("asks for a browser check, which an app cannot pass"))
             screenshot("21-app-key-asked")
             find(By.res("app-key")).text = "not-the-key"
