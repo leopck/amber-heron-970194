@@ -69,6 +69,14 @@ pub(crate) trait CapturedFrame: Send + Sync {
 
 pub(crate) trait FrameReceiver: Send + Sync {
     fn receive(&self, frame: Arc<dyn CapturedFrame>);
+
+    /// The stream went quiet in the way that, with ScreenCaptureKit, shows a missed change: the next picture taken
+    /// apart from it should come soon.
+    #[cfg_attr(
+        all(not(target_os = "macos"), not(test)),
+        expect(dead_code, reason = "only ScreenCaptureKit's stream stalls this way")
+    )]
+    fn stalled(&self) {}
 }
 
 /// A running capture; dropping it stops the capture.

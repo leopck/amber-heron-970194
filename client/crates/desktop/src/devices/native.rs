@@ -157,7 +157,7 @@ mod imp {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetForegroundWindow, GetWindowInfo, GetWindowLongPtrW, LWA_ALPHA, MA_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+        GWL_EXSTYLE, GetForegroundWindow, GetWindowInfo, GetWindowLongPtrW, LWA_ALPHA, MA_NOACTIVATE, HWND_TOPMOST, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
         SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
         ShowWindow, WDA_EXCLUDEFROMCAPTURE, WINDOWINFO, WM_MOUSEACTIVATE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
     };
@@ -253,8 +253,17 @@ mod imp {
 
     pub fn set_shown(window: &Window, shown: bool) {
         let Some(hwnd) = hwnd(window) else { return };
-        // SAFETY: showing or hiding a live window without activating it.
-        unsafe { ShowWindow(hwnd, if shown { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
+        if !shown {
+            // SAFETY: hiding a live window.
+            unsafe { ShowWindow(hwnd, SW_HIDE) };
+            return;
+        }
+        // Raised above every other always-on-top window each time it appears, without taking the keyboard.
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        // SAFETY: showing a live window owned by this thread.
+        if unsafe { SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags) } == 0 {
+            log::warn!("an overlay window could not be raised");
+        }
     }
 
     /// Windows leaves these windows out of captures by itself (`WDA_EXCLUDEFROMCAPTURE`).

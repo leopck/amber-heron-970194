@@ -172,6 +172,9 @@ impl DevicesPage {
                 })
         });
         let nobody = sessions.is_empty().then(|| muted("Nobody is watching or using this computer.", &t));
+        let blocked = self.state.read(cx).hosting_block.map(|reason| {
+            div().text_color(t.warn).child(format!("{reason}, so nobody can watch or use it now."))
+        });
         div()
             .flex()
             .flex_col()
@@ -186,6 +189,7 @@ impl DevicesPage {
                     .child(div().flex_1())
                     .child(button("stop-all", "Stop everything", ButtonKind::Danger, stop, cx).debug_selector(|| "stop-all".into())),
             )
+            .children(blocked)
             .children(rows)
             .children(nobody)
     }

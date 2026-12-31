@@ -91,6 +91,15 @@ class InjectionGateTest {
         assertFailsWith<InjectionRefusedException> { gate.checkViewer() }
     }
 
+    /** Review round 6, finding 4: an agent's `show` text cannot stand beside a question, AgentHub's or Android's. */
+    @Test
+    fun `nothing an agent shows appears while a question is open`() {
+        val gate = InjectionGate()
+        gate.asking { assertFailsWith<InjectionRefusedException> { gate.checkShow() } }
+        gate.shareScreen(askConsent = { assertFailsWith<InjectionRefusedException> { gate.checkShow() } }, startCapture = { })
+        gate.checkShow()
+    }
+
     @Test
     fun `refused or failed consent never lets a viewer in`() {
         val gate = InjectionGate()
@@ -112,16 +121,27 @@ class InjectionGateTest {
     fun `touches and typing never reach permission dialogs or AgentHub's settings pages`() {
         val gate = InjectionGate()
         val screen = PixelRect(0, 0, 1080, 2400)
-        fun kind(pkg: String, namesAgentHub: Boolean = false) = WindowKinds.of(pkg, isAccessibilityOverlay = false, ownPackage = "com.agenthub.android") { namesAgentHub }
+        // A maker's own settings app, as Android names it on that phone.
+        val kinds = WindowKinds(ownPackage = "com.agenthub.android", settingsPackage = "com.maker.settings")
+        fun kind(pkg: String, namesAgentHub: Boolean = false, hasDialogButton: Boolean = false) =
+            kinds.of(pkg, isAccessibilityOverlay = false, namesAgentHub = { namesAgentHub }, hasDialogButton = { hasDialogButton })
 
-        for (dialog in listOf(kind("com.google.android.permissioncontroller"), kind("com.android.packageinstaller"), kind("com.android.settings", namesAgentHub = true))) {
+        val guarded = listOf(
+            kind("com.google.android.permissioncontroller"),
+            kind("com.android.packageinstaller"),
+            kind("com.maker.settings", namesAgentHub = true),
+            // Review round 6: another app's screen-recording consent and the USB debugging question.
+            kind("com.android.systemui", hasDialogButton = true),
+        )
+        assertEquals(WindowKind.Ordinary, kind("com.android.systemui"), "the notification shade stays usable")
+        for (dialog in guarded) {
             assertEquals(WindowKind.Guarded, dialog)
             assertFailsWith<InjectionRefusedException> { gate.check(listOf(allowPoint), windows = listOf(ScreenWindow(screen, dialog))) }
             assertFailsWith<InjectionRefusedException> { gate.check(emptyList(), windows = emptyList(), focus = dialog) }
         }
         assertEquals(WindowKind.AgentHub, kind("com.agenthub.android"))
-        assertEquals(WindowKind.Ordinary, kind("com.android.settings"), "other settings pages stay usable")
-        val wifi = ScreenWindow(screen, kind("com.android.settings"))
+        assertEquals(WindowKind.Ordinary, kind("com.maker.settings"), "other settings pages stay usable")
+        val wifi = ScreenWindow(screen, kind("com.maker.settings"))
         gate.check(listOf(allowPoint), windows = listOf(wifi), focus = wifi.kind)
     }
 

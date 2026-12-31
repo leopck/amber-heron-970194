@@ -121,6 +121,7 @@ class AgentWork(private val context: Context) {
     }
 
     private fun show(call: Call.Show, geometry: CaptureGeometry): CallAnswer {
+        Gates.injection.checkShow()
         val service = ControlService.require()
         val known = elements
         val rects = call.marks.map { mark ->

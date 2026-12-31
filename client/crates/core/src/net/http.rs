@@ -26,6 +26,38 @@ pub(crate) struct Http {
     events: EventSink,
 }
 
+const MAX_REDIRECTS: usize = 5;
+
+/// A redirect to another address was not followed: the request (with a password, perhaps) stays with its server.
+#[derive(Debug)]
+struct LeftTheServer(String);
+
+impl std::fmt::Display for LeftTheServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the server sent the request on to {}; it was not followed", self.0)
+    }
+}
+
+impl std::error::Error for LeftTheServer {}
+
+/// A redirect stays with the server the request went to: the same scheme, host and port, or from http to https on
+/// the same host.
+fn stays_with(started: &Url, target: &Url) -> bool {
+    let upgraded = started.scheme() == "http" && target.scheme() == "https" && started.host_str() == target.host_str();
+    started.origin() == target.origin() || upgraded
+}
+
+fn sent_elsewhere_or_network(error: reqwest::Error) -> Error {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    while let Some(cause) = source {
+        if let Some(left) = cause.downcast_ref::<LeftTheServer>() {
+            return Error::Refused(left.to_string());
+        }
+        source = cause.source();
+    }
+    error.into()
+}
+
 /// A redirect to Cloudflare Access is not followed: it means a login in a web view is needed.
 fn is_access_login(url: &Url) -> bool {
     url.host_str().is_some_and(|host| host.ends_with(ACCESS_HOST_SUFFIX))
@@ -34,10 +66,17 @@ fn is_access_login(url: &Url) -> bool {
 impl Http {
     pub(crate) fn new(server: Url, credentials: Arc<Credentials>, events: EventSink) -> Result<Self> {
         let redirects = reqwest::redirect::Policy::custom(|attempt| {
-            if is_access_login(attempt.url()) || attempt.previous().len() >= 5 {
-                attempt.stop()
-            } else {
-                attempt.follow()
+            let started = attempt.previous().first().cloned();
+            if is_access_login(attempt.url()) {
+                return attempt.stop();
+            }
+            let target = attempt.url().host_str().unwrap_or("another address").to_string();
+            if attempt.previous().len() >= MAX_REDIRECTS {
+                return attempt.error(LeftTheServer(format!("{target} (too many redirects)")));
+            }
+            match started {
+                Some(started) if stays_with(&started, attempt.url()) => attempt.follow(),
+                _ => attempt.error(LeftTheServer(target)),
             }
         });
         let client = reqwest::Client::builder()
@@ -77,7 +116,7 @@ impl Http {
 
     /// Sends a request and turns redirects to Access, a lost login and error answers into errors.
     pub(crate) async fn send(&self, builder: RequestBuilder) -> Result<reqwest::Response> {
-        let response = builder.send().await?;
+        let response = builder.send().await.map_err(sent_elsewhere_or_network)?;
         self.check(response).await
     }
 
@@ -146,5 +185,21 @@ async fn error_message(response: reqwest::Response) -> String {
         Some(message) => message,
         None if text.trim().is_empty() => status.to_string(),
         None => text.chars().take(300).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stays_with;
+
+    #[test]
+    fn redirects_stay_with_the_server() {
+        let server: url::Url = "http://hub.example:3000/api/auth/login".parse().unwrap();
+        assert!(stays_with(&server, &"http://hub.example:3000/elsewhere".parse().unwrap()));
+        assert!(stays_with(&server, &"https://hub.example/api/auth/login".parse().unwrap()));
+        assert!(!stays_with(&server, &"http://evil.example:3000/".parse().unwrap()));
+        assert!(!stays_with(&server, &"http://hub.example:4000/".parse().unwrap()));
+        let secure: url::Url = "https://hub.example/".parse().unwrap();
+        assert!(!stays_with(&secure, &"http://hub.example/".parse().unwrap()), "never down to http");
     }
 }

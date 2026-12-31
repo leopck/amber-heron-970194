@@ -84,8 +84,9 @@ fn milliseconds(durations: &mut [Duration]) -> String {
     durations.sort();
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
     format!(
-        "median {:.1} ms, max {:.1} ms over {}",
+        "median {:.1} ms, 90th percentile {:.1} ms, max {:.1} ms over {}",
         ms(durations[durations.len() / 2]),
+        ms(durations[durations.len() * 9 / 10]),
         ms(durations[durations.len() - 1]),
         durations.len()
     )
@@ -826,12 +827,44 @@ fn the_capture_ends_after_the_idle_time_following_a_call() {
             .expect("a frame arrives");
     }
     thread::sleep(Duration::from_millis(1600));
-    window.command("flash");
-    window.next("flashed");
+    assert_nothing_runs_or_captures(&feed, &mut window, "after the idle time following a call");
     let after_idle = feed.current_frame(Duration::from_millis(700), &interrupt);
     assert!(
         matches!(after_idle, Err(DeviceError::NoPicture(_))),
         "the capture still ran after the idle time"
+    );
+    feed.start_viewer(FrameSink::from_fn(|_| {}))
+        .expect("the capture starts");
+    thread::sleep(Duration::from_secs(1));
+    feed.stop_viewer();
+    thread::sleep(Duration::from_millis(300));
+    assert_nothing_runs_or_captures(&feed, &mut window, "after the last viewer left");
+}
+
+/// Over 3 s in which the screen changes: no frame arrives, no picture is taken, no background thread of this crate
+/// runs.
+fn assert_nothing_runs_or_captures(feed: &ScreenFeed, window: &mut TestWindow, when: &str) {
+    let (frames, pictures) = (feed.frames_received(), pictures_taken());
+    for _ in 0..3 {
+        window.command("flash");
+        window.next("flashed");
+        thread::sleep(Duration::from_secs(1));
+    }
+    let [full, small, stalls] = pictures_taken();
+    assert_eq!(
+        (
+            feed.frames_received() - frames,
+            full - pictures[0],
+            small - pictures[1],
+            stalls - pictures[2]
+        ),
+        (0, 0, 0, 0),
+        "{when}: frames, full and small pictures, and stalls reported in 3 s"
+    );
+    assert_eq!(
+        crate::background::Running::count(),
+        0,
+        "{when}: background threads still running"
     );
 }
 
@@ -1009,8 +1042,9 @@ fn injected_input_arrives_in_the_window_and_never_counts_as_the_persons() {
 
 /// How long a click's effect may take to reach the viewer before it counts as missed; the median is about 15 ms.
 const CLICK_DEADLINE: Duration = Duration::from_millis(300);
-/// How long a change without input may take: `ScreenFeed` glances at a still screen once a second.
-const CHANGE_DEADLINE: Duration = Duration::from_millis(1500);
+/// How long a change without input may take: `ScreenFeed` takes a small picture at least every `glance::MAX_GAP`,
+/// which makes the stream deliver what it missed.
+const CHANGE_DEADLINE: Duration = Duration::from_millis(3500);
 /// The pause after each change, in turn: quick changes, and ones after a still screen.
 const TOGGLE_GAPS_MS: [u64; 8] = [16, 40, 120, 300, 600, 16, 900, 250];
 
@@ -1185,7 +1219,7 @@ struct CheckTally {
     /// Agent answers, after the screen settled, that showed the pad as it was before the change.
     stale_answers: usize,
     answers: usize,
-    /// Pictures taken apart from the stream: full, small, small after a stall.
+    /// Pictures taken apart from the stream, full and small, and stalls the stream reported.
     pictures: [u32; 3],
     own: Duration,
     server: Duration,
@@ -1206,7 +1240,7 @@ impl CheckTally {
              of {all_new_quick} after a short pause and {new_paused} of {all_new_paused} after 300 ms or more, back \
              to the colour two changes earlier {back_quick} of {all_back_quick} and {back_paused} of \
              {all_back_paused}; {} of {} agent answers showed the pad before the change; this process {:.1} % of a \
-             core, WindowServer {:.1} %; pictures taken apart from the stream: {} full, {} small, {} after a stall",
+             core, WindowServer {:.1} %; pictures taken apart from the stream: {} full, {} small; {} stalls reported",
             self.clicks_missed,
             self.clicks,
             CLICK_DEADLINE.as_millis(),
@@ -1402,26 +1436,25 @@ fn separate_pictures_of_a_still_screen_match_the_stream() {
     );
 }
 
-/// The processor time of this process and of WindowServer, as shares of one core, over `seconds` of a still screen.
-/// The pictures taken apart from the stream so far: full, small, and small ones after a stall.
+/// The pictures taken apart from the stream so far, full and small, and the stalls reported.
 fn pictures_taken() -> [u32; 3] {
     [
         &PICTURES_TAKEN.full,
         &PICTURES_TAKEN.small,
-        &PICTURES_TAKEN.after_stall,
+        &PICTURES_TAKEN.stalls,
     ]
     .map(|n| n.load(Ordering::Relaxed))
 }
 
 /// Pictures taken apart from the stream since `before`, per second over `seconds`.
 fn pictures_per_second(before: [u32; 3], seconds: f64) -> String {
-    let [full, small, after_stall] = pictures_taken();
+    let [full, small, stalls] = pictures_taken();
     let rate = |now: u32, then: u32| f64::from(now - then) / seconds;
     format!(
-        "pictures per second: {:.2} full, {:.2} small, {:.2} after a stall",
+        "per second: {:.2} full pictures, {:.2} small ones, {:.2} stalls reported",
         rate(full, before[0]),
         rate(small, before[1]),
-        rate(after_stall, before[2])
+        rate(stalls, before[2])
     )
 }
 

@@ -75,7 +75,7 @@ class ControlOverlay(private val service: AccessibilityService, private val onOu
         })
         row.addView(Button(service).apply {
             text = "Stop"
-            setOnClickListener { PromptAnswerReceiver.stopAll(service) }
+            setOnClickListener { StopAllReceiver.stopAll(service) }
         })
         row.setOnTouchListener { _, event ->
             if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) onOutsideTouch(event.eventTime)
@@ -84,8 +84,12 @@ class ControlOverlay(private val service: AccessibilityService, private val onOu
         return row
     }
 
-    /** Frames around what an agent points at, with its text, for a few seconds. Touches pass through. */
+    /**
+     * Frames around what an agent points at, with its text under "The agent shows (not checked)", for a few seconds.
+     * Touches pass through.
+     */
     fun showMarks(text: String, rects: List<PixelRect>) {
+        if (prompt != null) return
         marks?.let(windows::removeView)
         val view = MarksView(service, Prompts.oneLine(text, SHOW_MAX_CHARS), rects)
         windows.addView(view, params(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, touchable = false, gravity = Gravity.TOP or Gravity.START))
@@ -93,9 +97,16 @@ class ControlOverlay(private val service: AccessibilityService, private val onOu
         handler.postDelayed({ if (marks === view) { windows.removeView(view); marks = null } }, SHOW_MS)
     }
 
-    /** A question over all apps. A new question closes the previous one unanswered. */
+    /** Removes what an agent shows, so none of its text stands beside a question. */
+    fun clearMarks() {
+        marks?.let(windows::removeView)
+        marks = null
+    }
+
+    /** A question over all apps. A new question closes the previous one unanswered; what an agent showed goes. */
     fun ask(content: PromptContent, onAnswer: (Boolean?) -> Unit) {
         closePrompt()
+        clearMarks()
         val colors = if (isNight()) PromptColors.DARK else PromptColors.LIGHT
         val card = LinearLayout(service).apply {
             orientation = LinearLayout.VERTICAL
@@ -187,6 +198,7 @@ class ControlOverlay(private val service: AccessibilityService, private val onOu
         private val frame = Paint().apply { style = Paint.Style.STROKE; strokeWidth = 6f; color = Color.rgb(255, 170, 0) }
         private val bubble = Paint().apply { color = Color.argb(230, 30, 30, 30) }
         private val words = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 42f }
+        private val heading = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(255, 170, 0); textSize = 32f }
         private val location = IntArray(2)
 
         override fun onDraw(canvas: Canvas) {
@@ -194,8 +206,9 @@ class ControlOverlay(private val service: AccessibilityService, private val onOu
             for (r in rects) canvas.drawRect((r.left - location[0]).toFloat(), (r.top - location[1]).toFloat(), (r.right - location[0]).toFloat(), (r.bottom - location[1]).toFloat(), frame)
             if (text.isEmpty()) return
             val top = height * 0.78f
-            canvas.drawRect(0f, top, width.toFloat(), top + 120f, bubble)
-            canvas.drawText(text, 0, text.length, 32f, top + 75f, words)
+            canvas.drawRect(0f, top, width.toFloat(), top + 170f, bubble)
+            canvas.drawText(Prompts.AGENT_SHOWS_HEADING, 32f, top + 55f, heading)
+            canvas.drawText(text, 0, text.length, 32f, top + 125f, words)
         }
     }
 

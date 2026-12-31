@@ -630,6 +630,14 @@ impl Client {
         self.inner.shared.socket.set_host(host);
     }
 
+    /// Sync. `Some(reason)` while this device cannot be shown or used safely (another person at the screen, it is
+    /// locked, the overlay is missing): viewers are refused with the reason, calls answer it as their error (an
+    /// approval question as "not allowed"), input is dropped, and what runs ends now. Runs are not refused for good:
+    /// `None` lifts it.
+    pub fn set_hosting_blocked(&self, reason: Option<String>) {
+        self.inner.shared.socket.set_hosting_blocked(reason);
+    }
+
     /// Sync. Who uses this device now.
     pub fn hosted_sessions(&self) -> Vec<SessionInfo> {
         self.inner.shared.socket.hosted_sessions()
