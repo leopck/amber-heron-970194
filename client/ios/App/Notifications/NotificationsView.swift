@@ -25,6 +25,7 @@ struct NotificationsView: View {
                                        description: Text("Questions from your agents appear here."))
             }
         }
+        .hubListStyle()
         .refreshable { await model.reload() }
         .navigationTitle("Notifications")
     }

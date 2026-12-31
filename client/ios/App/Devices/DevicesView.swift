@@ -47,6 +47,7 @@ struct DevicesView: View {
                 Section { Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary) }
             }
         }
+        .hubListStyle()
         .navigationTitle("Devices")
         .refreshable { await model.reload() }
         .onAppear {

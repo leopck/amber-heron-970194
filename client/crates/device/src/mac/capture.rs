@@ -196,7 +196,8 @@ impl MacCapture {
         let Handed(found) = receive
             .recv_timeout(COMPLETION_TIMEOUT)
             .map_err(|e| DeviceError::os(CALL, e))?;
-        MacFrame::lock(found?, None, None).ok_or_else(|| DeviceError::os(CALL, "unreadable picture"))
+        MacFrame::lock(found?, None, None)
+            .ok_or_else(|| DeviceError::os(CALL, "unreadable picture"))
     }
 }
 

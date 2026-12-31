@@ -76,7 +76,7 @@ struct ComposerView: View {
                     .focused($focused)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
-                    .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .background(.hubPanelRaised, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .accessibilityIdentifier("composer")
                 if model.isRunning && model.draft.isEmpty {
                     Button("Stop", systemImage: "stop.circle.fill") { Task { await model.stop() } }
@@ -94,6 +94,7 @@ struct ComposerView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
+        .background(.hubPanel)
         .photosPicker(isPresented: $choosingPhotos, selection: $photos, maxSelectionCount: AttachmentTray.limit)
         .fileImporter(isPresented: $choosingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { for url in urls { attachScoped(url) } }

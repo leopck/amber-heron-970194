@@ -59,6 +59,7 @@ private struct ProjectsList: View {
             }
         }
         .accessibilityIdentifier("projects")
+        .hubListStyle()
         .overlay { if let problem = browse.problem, browse.projects.isEmpty { ProblemView(text: problem) } }
         .searchable(text: $browse.query, prompt: "Search conversations")
         .task(id: browse.query) {
@@ -99,6 +100,7 @@ private struct ConversationsList: View {
                 ContentUnavailableView("Choose a project", systemImage: "folder")
             }
         }
+        .hubListStyle()
         .refreshable { await browse.loadConversations() }
         .navigationTitle(browse.project?.name ?? "")
         .toolbar {

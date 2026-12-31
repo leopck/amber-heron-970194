@@ -1098,6 +1098,317 @@ fn time_from_injected_click_to_changed_frame() {
     assert!(misses.is_empty(), "{misses:#?}");
 }
 
+// ---------------------------------------------------------------- changes back to an earlier picture
+
+/// How long a change's frame may take before it counts as missed; the median is about 15 ms.
+const MISS_AFTER: Duration = Duration::from_millis(300);
+/// The pause after each change's frame arrived, in turn: quick changes, and ones after a still screen.
+const TOGGLE_GAPS_MS: [u64; 8] = [16, 40, 120, 300, 600, 16, 900, 250];
+const TOGGLES_PER_WAY: usize = 50;
+
+/// How the test changes the pad's colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToggleWay {
+    /// Injected clicks on the pad, blue and red in turn.
+    Click,
+    /// Commands to the window, blue and red in turn, with the pointer resting on the pad.
+    CommandUnderPointer,
+    /// Commands to the window through blue, red and green, the pointer away from the window.
+    ThreeColours,
+    /// Commands to the window, blue and red in turn, while a second window changes with every refresh.
+    WhileAnotherWindowAnimates,
+}
+
+impl ToggleWay {
+    const ALL: [ToggleWay; 4] = [
+        ToggleWay::Click,
+        ToggleWay::CommandUnderPointer,
+        ToggleWay::ThreeColours,
+        ToggleWay::WhileAnotherWindowAnimates,
+    ];
+
+    /// The pad state the `index`th change of this way goes to from `state`.
+    fn next_state(self, state: usize, index: usize) -> usize {
+        match self {
+            // As the window's own click handling: red after anything but red.
+            ToggleWay::Click
+            | ToggleWay::CommandUnderPointer
+            | ToggleWay::WhileAnotherWindowAnimates => usize::from(state != 1),
+            // Steps of +1, +1, +2, +2, …: both cycles and returns to the colour two changes earlier.
+            ToggleWay::ThreeColours => (state + 1 + index / 2 % 2) % 3,
+        }
+    }
+}
+
+/// The pad state a BGRA pixel shows, by its strongest channel: 0 blue, 1 red, 2 green.
+fn pad_state_of(pixel: [u8; 4]) -> usize {
+    let [blue, green, red, _] = pixel;
+    if blue >= green && blue >= red {
+        0
+    } else if red >= green {
+        1
+    } else {
+        2
+    }
+}
+
+fn statuses(counts: &FrameCounts) -> [u32; 6] {
+    counts
+        .by_status
+        .each_ref()
+        .map(|n| n.load(Ordering::Relaxed))
+}
+
+/// Complete and idle sample buffers since `before`.
+fn statuses_since(counts: &FrameCounts, before: [u32; 6]) -> String {
+    let now = statuses(counts);
+    format!(
+        "{} complete, {} idle",
+        now[0] - before[0],
+        now[1] - before[1]
+    )
+}
+
+/// One way's outcome.
+#[derive(Default)]
+struct Tally {
+    latencies: Vec<Duration>,
+    misses: Vec<String>,
+}
+
+/// Where the pad is and what the test knows about the capture, for the toggle loop.
+struct PadProbe<'a> {
+    display: &'a Display,
+    capture: &'a MacCapture,
+    recorder: &'a Recorder,
+    probe: (u32, u32),
+}
+
+impl PadProbe<'_> {
+    /// Waits for the frame that shows `state`; when none comes in time, finds out what happened.
+    fn check(
+        &self,
+        state: usize,
+        sent: Instant,
+        before: usize,
+        counts: [u32; 6],
+        tally: &mut Tally,
+    ) {
+        let shows = |a: &Arrival| a.probe.map(pad_state_of) == Some(state);
+        if let Some(arrival) = self.recorder.wait_for_within(before, MISS_AFTER, shows) {
+            tally.latencies.push(arrival.at - sent);
+            return;
+        }
+        let in_time = statuses_since(self.capture.counts(), counts);
+        let late = self
+            .recorder
+            .wait_for_within(before, Duration::from_secs(1), shows)
+            .map(|a| a.at - sent);
+        let mut found = format!(
+            "pad state {state}: no frame within {} ms ({in_time}); late: {late:?}",
+            MISS_AFTER.as_millis()
+        );
+        if late.is_none() {
+            found += &self.recover(state);
+        }
+        tally.misses.push(found);
+    }
+
+    /// What a separate screenshot shows, whether it brought the frame along, and whether `refresh` does.
+    fn recover(&self, state: usize) -> String {
+        let shows = |a: &Arrival| a.probe.map(pad_state_of) == Some(state);
+        let (x, y) = self.probe;
+        let before = self.recorder.count();
+        let shooting = Instant::now();
+        let screenshot = self
+            .capture
+            .screenshot(self.display)
+            .map(|frame| pad_state_of(pixel(&frame, x, y)));
+        let took = shooting.elapsed();
+        let after_screenshot = self
+            .recorder
+            .wait_for_within(before, Duration::from_millis(200), shows)
+            .is_some();
+        let before = self.recorder.count();
+        let counts = statuses(self.capture.counts());
+        let refreshing = Instant::now();
+        let refreshed = self.capture.refresh();
+        let after_refresh = self
+            .recorder
+            .wait_for_within(before, Duration::from_millis(500), shows)
+            .map(|a| a.at - refreshing);
+        format!(
+            "; screenshot shows state {screenshot:?} after {took:?}, the frame came with it: {after_screenshot}; \
+             refresh {refreshed:?}, then {} and the frame after {after_refresh:?}; frames since the refresh: {:?}",
+            statuses_since(self.capture.counts(), counts),
+            self.recorder
+                .probes_since(before)
+                .iter()
+                .map(|(probe, _)| probe.map(pad_state_of))
+                .collect::<Vec<_>>()
+        )
+    }
+}
+
+/// Changes the pad's colour [`TOGGLES_PER_WAY`] times in each [`ToggleWay`], quickly and after pauses, and asserts
+/// that every change reached a frame within [`MISS_AFTER`].
+fn count_missed_changes(variant: &str, settings: StreamSettings, holding: Holding) {
+    require_disposable_mac();
+    let display = main_display().expect("the main display");
+    let mut window = TestWindow::open();
+    let recorder = Arc::new(Recorder::holding(holding));
+    let pad = window.frame("pad");
+    let pad_px = display
+        .rect_to_px(pad)
+        .expect("the pad is on the main display");
+    let probe = (pad_px.x as u32 + 10, pad_px.y as u32 + 10);
+    recorder.set_probe(probe.0, probe.1);
+    let capture = MacCapture::start_with(&display, &[], Arc::clone(&recorder) as _, settings)
+        .expect("the capture starts");
+    recorder.wait_for(0, |_| true).expect("a first frame");
+    let checker = PadProbe {
+        display: &display,
+        capture: &capture,
+        recorder: &recorder,
+        probe,
+    };
+    let away = OsPoint {
+        x: display.origin.x + 5.0,
+        y: display.origin.y + f64::from(display.size.height) / display.scale - 5.0,
+    };
+    let mut injector = Injector::default();
+    let mut state = 0;
+    let mut all_misses = Vec::new();
+    for way in ToggleWay::ALL {
+        let resting = match way {
+            ToggleWay::Click | ToggleWay::CommandUnderPointer => centre(pad),
+            ToggleWay::ThreeColours | ToggleWay::WhileAnotherWindowAnimates => away,
+        };
+        injector
+            .inject(&OsInput::Move(resting))
+            .expect("the pointer moves");
+        if way == ToggleWay::WhileAnotherWindowAnimates {
+            window.command("animate-other");
+            window.next("animating");
+        }
+        thread::sleep(Duration::from_millis(300));
+        let (own, server, started) = (
+            own_processor_time(),
+            processor_time_of("WindowServer"),
+            Instant::now(),
+        );
+        let mut tally = Tally::default();
+        for index in 0..TOGGLES_PER_WAY {
+            let next = way.next_state(state, index);
+            let (before, counts) = (recorder.count(), statuses(capture.counts()));
+            let sent = Instant::now();
+            if way == ToggleWay::Click {
+                click(&mut injector, resting, MouseButton::Left, 1);
+                assert_eq!(
+                    window.next("down")["state"],
+                    next,
+                    "the click toggled the pad"
+                );
+            } else {
+                window.command(&format!("pad {next}"));
+                window.next("painted");
+            }
+            state = next;
+            checker.check(state, sent, before, counts, &mut tally);
+            thread::sleep(Duration::from_millis(
+                TOGGLE_GAPS_MS[index % TOGGLE_GAPS_MS.len()],
+            ));
+        }
+        let seconds = started.elapsed().as_secs_f64();
+        let share = |time: Duration| 100.0 * time.as_secs_f64() / seconds;
+        let (own, server) = (
+            own_processor_time() - own,
+            processor_time_of("WindowServer") - server,
+        );
+        if way == ToggleWay::WhileAnotherWindowAnimates {
+            window.command("still");
+            window.next("still");
+        }
+        report(format!(
+            "{variant}, {way:?}: {} of {TOGGLES_PER_WAY} changes missed; change to frame {}; this process {:.1} % of a \
+             core, WindowServer {:.1} %",
+            tally.misses.len(),
+            if tally.latencies.is_empty() {
+                "never".to_owned()
+            } else {
+                milliseconds(&mut tally.latencies)
+            },
+            share(own),
+            share(server)
+        ));
+        for miss in &tally.misses {
+            report(format!("{variant}, {way:?}: {miss}"));
+        }
+        all_misses.extend(tally.misses);
+    }
+    report(format!(
+        "{variant}: ScreenCaptureKit {}",
+        describe_counts(capture.counts())
+    ));
+    assert!(all_misses.is_empty(), "{variant}: {all_misses:#?}");
+}
+
+#[test]
+#[ignore = "needs a disposable Mac desktop; see the module documentation"]
+fn changes_back_to_an_earlier_colour_reach_a_frame() {
+    count_missed_changes("standard stream", StreamSettings::STANDARD, Holding::Newest);
+}
+
+#[test]
+#[ignore = "needs a disposable Mac desktop; see the module documentation"]
+fn changes_back_to_an_earlier_colour_reach_a_frame_with_buffers_released_at_once() {
+    count_missed_changes(
+        "buffers released at once",
+        StreamSettings::STANDARD,
+        Holding::Nothing,
+    );
+}
+
+#[test]
+#[ignore = "needs a disposable Mac desktop; see the module documentation"]
+fn changes_back_to_an_earlier_colour_reach_a_frame_with_queue_depth_3() {
+    let settings = StreamSettings {
+        queue_depth: 3,
+        ..StreamSettings::STANDARD
+    };
+    count_missed_changes("queue depth 3", settings, Holding::Newest);
+}
+
+#[test]
+#[ignore = "needs a disposable Mac desktop; see the module documentation"]
+fn changes_back_to_an_earlier_colour_reach_a_frame_with_queue_depth_8() {
+    let settings = StreamSettings {
+        queue_depth: 8,
+        ..StreamSettings::STANDARD
+    };
+    count_missed_changes("queue depth 8", settings, Holding::Newest);
+}
+
+#[test]
+#[ignore = "needs a disposable Mac desktop; see the module documentation"]
+fn changes_back_to_an_earlier_colour_reach_a_frame_at_most_60_per_second() {
+    let settings = StreamSettings {
+        frame_limit: Some(60),
+        ..StreamSettings::STANDARD
+    };
+    count_missed_changes("at most 60 frames/s", settings, Holding::Newest);
+}
+
+#[test]
+#[ignore = "needs a disposable Mac desktop; see the module documentation"]
+fn changes_back_to_an_earlier_colour_reach_a_frame_without_the_cursor() {
+    let settings = StreamSettings {
+        shows_cursor: false,
+        ..StreamSettings::STANDARD
+    };
+    count_missed_changes("without the cursor", settings, Holding::Newest);
+}
+
 #[test]
 #[ignore = "needs a disposable Mac desktop; see the module documentation"]
 fn a_panel_can_have_the_keyboard_while_another_app_is_in_front() {
