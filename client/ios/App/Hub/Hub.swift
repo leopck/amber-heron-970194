@@ -52,12 +52,7 @@ final class Hub {
         // Leaves the "not reachable" screen at once, so its Try again button cannot start a second client.
         phase = .starting
         #if DEBUG
-        // UI tests start from the sign-in screen with nothing kept from an earlier test, such as a saved app key
-        // (UITests/ScreenshotTests.swift).
-        if UserDefaults.standard.bool(forKey: "AgentHubResetLogin") {
-            settings.server = nil
-            try? Keychain(accessGroup: settings.keychainGroup).removeAll()
-        }
+        if await followUITestLaunchOptions() { return }
         #endif
         guard let server = settings.server else { phase = .signedOut; return }
         do {
@@ -73,6 +68,29 @@ final class Hub {
             phase = .unreachable(message: error.userMessage)
         }
     }
+
+    #if DEBUG
+    /// UI tests (UITests/ScreenshotTests.swift) start with nothing kept from an earlier test, such as a saved app key,
+    /// and may pass a login to use without the sign-in form. After a sign-in through the form iOS offers to save the
+    /// password, and its sheet arrives at an unforeseeable moment over the app and takes the next tap.
+    /// Returns true when the launch options signed in (or failed to), so `start` has nothing left to do.
+    private func followUITestLaunchOptions() async -> Bool {
+        let options = UserDefaults.standard
+        if options.bool(forKey: "AgentHubResetLogin") {
+            settings.server = nil
+            try? Keychain(accessGroup: settings.keychainGroup).removeAll()
+        }
+        guard let server = options.string(forKey: "AgentHubTestServer").flatMap(URL.init(string:)),
+              let username = options.string(forKey: "AgentHubTestUsername"),
+              let password = options.string(forKey: "AgentHubTestPassword") else { return false }
+        do {
+            try await signIn(server: server, username: username, password: password, appKey: nil)
+        } catch {
+            phase = .unreachable(message: error.userMessage)
+        }
+        return true
+    }
+    #endif
 
     /// `appKey`: for Cloudflare's browser check; nil keeps the one the core holds.
     func signIn(server: URL, username: String, password: String, appKey: String?) async throws {

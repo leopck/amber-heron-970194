@@ -14,10 +14,23 @@ final class ScreenshotTests: XCTestCase {
             throw XCTSkip("Set TEST_RUNNER_AGENTHUB_SERVER, TEST_RUNNER_AGENTHUB_USERNAME and TEST_RUNNER_AGENTHUB_PASSWORD")
         }
         app = XCUIApplication()
-        app.launchArguments = ["-AgentHubResetLogin", "YES", "-AgentHubFrameLog", "YES"]
+        // The app signs in with this login itself (debug builds only): after a sign-in through the form, iOS's
+        // "Save Password?" sheet arrives at an unforeseeable moment, and before it shows, its empty window already
+        // takes the next tap. The form has its own test, testSigningInPastCloudflaresBrowserCheck.
+        app.launchArguments = Self.freshStart + [
+            "-AgentHubTestServer", server, "-AgentHubTestUsername", username, "-AgentHubTestPassword", password,
+        ]
+        // iOS asks once per simulator to allow notifications; XCUITest looks for such alerts before every tap.
+        addUIInterruptionMonitor(withDescription: "allow notifications") { alert in
+            guard alert.buttons["Allow"].exists else { return false }
+            alert.buttons["Allow"].tap()
+            return true
+        }
         app.launch()
-        signIn(server: server, username: username, password: password)
+        XCTAssertTrue(element("projects").waitForExistence(timeout: 30), "the app signs in and lists the projects")
     }
+
+    private static let freshStart = ["-AgentHubResetLogin", "YES", "-AgentHubFrameLog", "YES"]
 
     func testScreens() throws {
         snapshot("1-projects")
@@ -64,9 +77,11 @@ final class ScreenshotTests: XCTestCase {
             throw XCTSkip("Set TEST_RUNNER_AGENTHUB_KEYED_SERVER and TEST_RUNNER_AGENTHUB_APP_KEY")
         }
         app.terminate()
+        app.launchArguments = Self.freshStart
         app.launch()
         let username = environment["AGENTHUB_USERNAME"] ?? "", password = environment["AGENTHUB_PASSWORD"] ?? ""
         fillSignIn(server: keyedServer, username: username, password: password)
+        snapshot("0-sign-in")
         app.buttons["sign-in"].tap()
         let keyField = app.secureTextFields["app-key"]
         XCTAssertTrue(keyField.waitForExistence(timeout: 20), "the app asks for the app key")
@@ -78,6 +93,26 @@ final class ScreenshotTests: XCTestCase {
         XCTAssertTrue(element("projects").waitForExistence(timeout: 20), "signing in works with the key")
         snapshot("8-signed-in-with-app-key")
     }
+
+    /// A person who taps a project the moment the list appears after signing in gets its conversations, every time.
+    /// Fifteen fresh launches in one run give a rate rather than one sample; light appearance only, to spare CI time.
+    func testTappingAProjectRightAfterSigningIn() throws {
+        guard ProcessInfo.processInfo.environment["AGENTHUB_APPEARANCE"] ?? "light" == "light" else {
+            throw XCTSkip("Runs once per device, in light appearance")
+        }
+        var lost: [Int] = []
+        for attempt in 1...Self.signInTapAttempts {
+            if attempt > 1 {
+                app.terminate()
+                app.launch()
+            }
+            tapRow("Demo")
+            if !element("Welcome").waitForExistence(timeout: 15) { lost.append(attempt) }
+        }
+        XCTAssertEqual(lost, [], "taps on a project right after signing in that opened nothing, of \(Self.signInTapAttempts)")
+    }
+
+    private static let signInTapAttempts = 15
 
     /// Flicks through the long conversation and records frame times and hitches (Xcode's scrolling metric). On a
     /// simulator the numbers show the app's own work per frame, not what a real iPhone's display would show.
@@ -100,14 +135,6 @@ final class ScreenshotTests: XCTestCase {
         snapshot("6-long-conversation-after-flicks")
     }
 
-    private func signIn(server: String, username: String, password: String) {
-        fillSignIn(server: server, username: username, password: password)
-        snapshot("0-sign-in")
-        app.buttons["sign-in"].tap()
-        XCTAssertTrue(element("projects").waitForExistence(timeout: 20), "the projects list appears after signing in")
-        answerQuestionsAfterSigningIn()
-    }
-
     private func fillSignIn(server: String, username: String, password: String) {
         let serverField = app.textFields["server"]
         XCTAssertTrue(serverField.waitForExistence(timeout: 20), "the sign-in screen appears")
@@ -118,26 +145,6 @@ final class ScreenshotTests: XCTestCase {
         app.secureTextFields["password"].tap()
         app.secureTextFields["password"].typeText(password)
     }
-
-    /// After signing in, iOS asks to allow the app's notifications (SpringBoard's alert) and offers to save the
-    /// password (a sheet in the app's own window, which XCUITest's interruption monitors do not see). Each comes once,
-    /// seconds later, over the app, and swallows the next tap; so both are answered before the test goes on. A
-    /// simulator that already answered one does not show it again, hence the deadline.
-    private func answerQuestionsAfterSigningIn() {
-        let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.buttons["Allow"]
-        let notNow = app.sheets["Save Password?"].buttons["Not Now"]
-        var pending = [allow, notNow]
-        let deadline = Date().addingTimeInterval(Self.systemQuestionsDeadline)
-        while !pending.isEmpty, Date() < deadline {
-            if let shown = pending.firstIndex(where: { $0.exists }) {
-                pending.remove(at: shown).tap()
-            } else {
-                Thread.sleep(forTimeInterval: 0.25)
-            }
-        }
-    }
-
-    private static let systemQuestionsDeadline: TimeInterval = 12
 
     /// iPhone: back to the list. iPad in portrait: the conversation fills the screen, the sidebar button brings
     /// the lists back.
