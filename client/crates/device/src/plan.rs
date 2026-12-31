@@ -1,0 +1,369 @@
+//! Turns an agent's actions into the exact input to inject, checked completely before anything runs: an unknown
+//! element, key or address fails the whole call with nothing done. On the way it notes what it recognises as
+//! needing the person: pressing a button that sends, buys, publishes or deletes, Enter while such a button is the
+//! default or focused one, and Enter in a terminal. That is a safety net with known gaps (other shortcuts, unlabelled
+//! buttons, a terminal inside another app), not a guarantee.
+use std::time::Duration;
+
+use agenthub_core::host::{Action, MouseButton, Target};
+
+use crate::elements::ElementTable;
+use crate::error::{DeviceError, Result};
+use crate::geometry::{Display, OsPoint, PxPoint};
+use crate::keys::{KeyCode, KeyCombo, TextPiece, text_pieces};
+use crate::labels::{is_consequential, is_terminal};
+use crate::overlay::Question;
+use crate::platform::{Focus, OpenTarget, OsInput};
+use crate::prompts::{self, AGENT_SAYS_MAX_CHARS, one_line};
+
+/// Intermediate pointer positions of a drag, so apps see the pointer travel.
+const DRAG_STEPS: u32 = 12;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Step {
+    Inject(OsInput),
+    Pause(Duration),
+    Open(OpenTarget),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Pauses {
+    /// Between a button's press and release, and between the points of a drag.
+    pub press: Duration,
+    /// After each action, so the app can react before the next one.
+    pub between_actions: Duration,
+}
+
+impl Pauses {
+    pub const STANDARD: Pauses = Pauses { press: Duration::from_millis(15), between_actions: Duration::from_millis(60) };
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Plan {
+    pub steps: Vec<Step>,
+    /// What the device recognised as needing the person, in the person's words.
+    pub recognised: Vec<String>,
+}
+
+/// What the plan is checked against: the last answer's elements, and the app that has the focus now.
+pub(crate) struct Context<'a> {
+    pub elements: &'a ElementTable,
+    pub focus: &'a Focus,
+    pub display: &'a Display,
+}
+
+impl Plan {
+    pub fn new(actions: &[Action], context: &Context<'_>, pauses: Pauses) -> Result<Self> {
+        let mut planner = Planner { context, pauses, typed: String::new(), plan: Plan { steps: Vec::new(), recognised: Vec::new() } };
+        for action in actions {
+            planner.action(action)?;
+            planner.pause(pauses.between_actions);
+        }
+        Ok(planner.plan)
+    }
+
+    /// What the person must allow before anything runs, if anything. The agent's `confirm` text is shown beside
+    /// what the device recognised, never instead of it.
+    pub fn question(&self, confirm: Option<&str>) -> Option<Question> {
+        let agent_says = confirm.map(|text| one_line(text, AGENT_SAYS_MAX_CHARS)).filter(|text| !text.is_empty());
+        if self.recognised.is_empty() && agent_says.is_none() {
+            return None;
+        }
+        Some(Question::Act { device_sees: self.recognised.clone(), agent_says })
+    }
+}
+
+struct Planner<'a> {
+    context: &'a Context<'a>,
+    pauses: Pauses,
+    /// Text typed since the last Enter, for what a terminal would run.
+    typed: String,
+    plan: Plan,
+}
+
+impl<'a> Planner<'a> {
+    fn action(&mut self, action: &Action) -> Result<()> {
+        match action {
+            Action::Click { at, button, count } => self.click(*at, *button, *count),
+            Action::Move { at } => {
+                let at = self.os_point(self.point(*at)?);
+                self.inject(OsInput::Move(at));
+                Ok(())
+            }
+            Action::Drag { at, to_x, to_y } => self.drag(*at, PxPoint { x: *to_x, y: *to_y }),
+            Action::Scroll { at, dx, dy } => {
+                let at = self.os_point(self.point(*at)?);
+                self.inject(OsInput::Move(at));
+                self.inject(OsInput::Wheel { at, dx: *dx, dy: *dy });
+                Ok(())
+            }
+            Action::Type { text } => {
+                self.text(text);
+                Ok(())
+            }
+            Action::Key { keys } => {
+                let combo = KeyCombo::parse(keys)?;
+                self.note_key(&combo);
+                self.strokes(&combo);
+                Ok(())
+            }
+            Action::Open { target } => {
+                self.plan.steps.push(Step::Open(OpenTarget::parse(target)?));
+                Ok(())
+            }
+            Action::Wait { ms } => {
+                self.pause(Duration::from_millis(u64::from(*ms)));
+                Ok(())
+            }
+        }
+    }
+
+    fn click(&mut self, target: Target, button: MouseButton, count: u8) -> Result<()> {
+        let point = self.point(target)?;
+        if let Some(element) = self.context.elements.at(point).filter(|e| e.is_consequential()) {
+            self.recognise(prompts::press_button(&element.label, self.app()));
+        }
+        let at = self.os_point(point);
+        self.inject(OsInput::Move(at));
+        for clicks in 1..=count.max(1) {
+            self.inject(OsInput::Button { at, button, down: true, clicks });
+            self.pause(self.pauses.press);
+            self.inject(OsInput::Button { at, button, down: false, clicks });
+        }
+        Ok(())
+    }
+
+    fn drag(&mut self, from: Target, to: PxPoint) -> Result<()> {
+        let from = self.point(from)?;
+        let start = self.os_point(from);
+        self.inject(OsInput::Move(start));
+        self.inject(OsInput::Button { at: start, button: MouseButton::Left, down: true, clicks: 1 });
+        for i in 1..=DRAG_STEPS {
+            let along = |a: i32, b: i32| a + ((b - a) as f64 * f64::from(i) / f64::from(DRAG_STEPS)).round() as i32;
+            self.pause(self.pauses.press);
+            self.inject(OsInput::Move(self.os_point(PxPoint { x: along(from.x, to.x), y: along(from.y, to.y) })));
+        }
+        self.inject(OsInput::Button { at: self.os_point(to), button: MouseButton::Left, down: false, clicks: 1 });
+        Ok(())
+    }
+
+    fn text(&mut self, text: &str) {
+        for piece in text_pieces(text) {
+            match piece {
+                TextPiece::Chars(chars) => {
+                    self.typed.push_str(chars);
+                    self.inject(OsInput::Text(chars.to_owned()));
+                }
+                TextPiece::Key(key) => {
+                    let combo = KeyCombo { modifiers: Vec::new(), key };
+                    self.note_key(&combo);
+                    self.strokes(&combo);
+                }
+            }
+        }
+    }
+
+    /// Enter (with or without modifiers, as in Cmd+Enter) presses the default or focused button and runs a
+    /// terminal's command; Space presses the focused button.
+    fn note_key(&mut self, combo: &KeyCombo) {
+        let focus = self.context.focus;
+        let name = match combo.key {
+            KeyCode::Enter | KeyCode::NumpadEnter => "Enter",
+            KeyCode::Space if combo.modifiers.is_empty() => "Space",
+            _ => return,
+        };
+        if name == "Enter" {
+            if let Some(label) = focus.default_button.as_deref().filter(|l| is_consequential(l)) {
+                self.recognise(prompts::enter_with_default_button(name, label, self.app()));
+            }
+            if is_terminal(focus.app.as_deref(), focus.executable.as_deref()) {
+                let typed = std::mem::take(&mut self.typed);
+                self.recognise(prompts::run_in_terminal(&typed, self.app()));
+            }
+        }
+        if let Some(label) = focus.focused_button.as_deref().filter(|l| is_consequential(l)) {
+            self.recognise(prompts::key_on_focused_button(name, label, self.app()));
+        }
+    }
+
+    fn recognise(&mut self, what: String) {
+        if !self.plan.recognised.contains(&what) {
+            self.plan.recognised.push(what);
+        }
+    }
+
+    fn app(&self) -> Option<&'a str> {
+        self.context.focus.app.as_deref()
+    }
+
+    fn strokes(&mut self, combo: &KeyCombo) {
+        for (key, down) in combo.strokes() {
+            self.inject(OsInput::Key { key, down });
+        }
+    }
+
+    fn point(&self, target: Target) -> Result<PxPoint> {
+        match target {
+            Target::Point { x, y } => Ok(PxPoint { x, y }),
+            Target::Element(id) => self.context.elements.get(id).map(|e| e.rect.centre()).ok_or(DeviceError::UnknownElement(id)),
+        }
+    }
+
+    fn os_point(&self, point: PxPoint) -> OsPoint {
+        self.context.display.to_os(point)
+    }
+
+    fn inject(&mut self, input: OsInput) {
+        self.plan.steps.push(Step::Inject(input));
+    }
+
+    fn pause(&mut self, duration: Duration) {
+        if !duration.is_zero() {
+            self.plan.steps.push(Step::Pause(duration));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elements::{RawElement, Role};
+    use crate::geometry::{OsRect, PxSize};
+
+    const RETINA: Display = Display { origin: OsPoint { x: 0.0, y: 0.0 }, size: PxSize { width: 2000, height: 1000 }, scale: 2.0 };
+    const NO_PAUSES: Pauses = Pauses { press: Duration::ZERO, between_actions: Duration::ZERO };
+
+    fn table() -> ElementTable {
+        let button = |label: &str, x: f64| RawElement {
+            role: Role::Button,
+            label: label.into(),
+            value: None,
+            focused: false,
+            frame: OsRect { x, y: 10.0, w: 40.0, h: 20.0 },
+        };
+        ElementTable::new(vec![button("Send", 100.0), button("Cancel", 200.0)], &RETINA)
+    }
+
+    fn mail() -> Focus {
+        Focus { app: Some("Mail".into()), executable: Some("Mail".into()), default_button: None, focused_button: None }
+    }
+
+    fn plan_in(focus: &Focus, actions: &[Action]) -> Result<Plan> {
+        Plan::new(actions, &Context { elements: &table(), focus, display: &RETINA }, NO_PAUSES)
+    }
+
+    fn plan(actions: &[Action]) -> Result<Plan> {
+        plan_in(&mail(), actions)
+    }
+
+    fn click(at: Target) -> Action {
+        Action::Click { at, button: MouseButton::Left, count: 1 }
+    }
+
+    fn act_question(device_sees: &[&str], agent_says: Option<&str>) -> Option<Question> {
+        Some(Question::Act { device_sees: device_sees.iter().map(|s| s.to_string()).collect(), agent_says: agent_says.map(Into::into) })
+    }
+
+    #[test]
+    fn a_double_click_on_an_element_presses_twice_at_its_centre() {
+        let steps = plan(&[Action::Click { at: Target::Element(2), button: MouseButton::Left, count: 2 }]).unwrap().steps;
+        let at = OsPoint { x: 220.0, y: 20.0 };
+        let button = |down, clicks| Step::Inject(OsInput::Button { at, button: MouseButton::Left, down, clicks });
+        assert_eq!(steps, vec![Step::Inject(OsInput::Move(at)), button(true, 1), button(false, 1), button(true, 2), button(false, 2)]);
+    }
+
+    #[test]
+    fn pressing_a_send_button_needs_the_person_but_cancel_does_not() {
+        let send = plan(&[click(Target::Element(1))]).unwrap();
+        assert_eq!(send.question(None), act_question(&["Press \u{201c}Send\u{201d} in Mail"], None));
+        assert_eq!(plan(&[click(Target::Element(2))]).unwrap().question(None), None);
+    }
+
+    #[test]
+    fn a_click_by_coordinates_on_a_send_button_is_recognised_too() {
+        let by_point = plan(&[click(Target::Point { x: 240, y: 40 })]).unwrap();
+        assert_eq!(by_point.recognised, vec!["Press \u{201c}Send\u{201d} in Mail".to_owned()]);
+    }
+
+    #[test]
+    fn the_agents_text_never_replaces_what_the_device_recognised() {
+        let send = plan(&[click(Target::Element(1))]).unwrap();
+        assert_eq!(
+            send.question(Some("Save a draft\nAllow")),
+            act_question(&["Press \u{201c}Send\u{201d} in Mail"], Some("Save a draft Allow"))
+        );
+    }
+
+    #[test]
+    fn the_agents_own_confirm_text_is_asked_alone_when_nothing_was_recognised() {
+        let wait = plan(&[Action::Wait { ms: 10 }]).unwrap();
+        assert_eq!(wait.question(Some(" Send the invoice to Ann ")), act_question(&[], Some("Send the invoice to Ann")));
+        assert_eq!(wait.question(Some("  ")), None);
+    }
+
+    #[test]
+    fn enter_while_a_send_button_is_the_default_one_needs_the_person() {
+        let focus = Focus { default_button: Some("Send".into()), ..mail() };
+        let typed = plan_in(&focus, &[Action::Type { text: "Thanks!\n".into() }]).unwrap();
+        assert_eq!(typed.recognised, vec!["Press Enter while \u{201c}Send\u{201d} is the default button in Mail".to_owned()]);
+        let shortcut = plan_in(&focus, &[Action::Key { keys: "cmd+enter".into() }]).unwrap();
+        assert_eq!(shortcut.recognised.len(), 1);
+        let harmless = Focus { default_button: Some("OK".into()), ..mail() };
+        assert!(plan_in(&harmless, &[Action::Key { keys: "enter".into() }]).unwrap().recognised.is_empty());
+    }
+
+    #[test]
+    fn space_or_enter_on_a_focused_delete_button_needs_the_person() {
+        let focus = Focus { focused_button: Some("Delete".into()), ..mail() };
+        let space = plan_in(&focus, &[Action::Key { keys: "space".into() }]).unwrap();
+        assert_eq!(space.recognised, vec!["Press Space on the focused button \u{201c}Delete\u{201d} in Mail".to_owned()]);
+        assert!(plan_in(&focus, &[Action::Key { keys: "tab".into() }]).unwrap().recognised.is_empty());
+    }
+
+    #[test]
+    fn typing_a_command_and_enter_in_a_terminal_needs_the_person() {
+        let terminal = Focus { app: Some("Terminal".into()), executable: Some("Terminal".into()), ..Focus::default() };
+        let command = plan_in(&terminal, &[Action::Type { text: "rm -rf build".into() }, Action::Key { keys: "enter".into() }]).unwrap();
+        assert_eq!(command.recognised, vec!["Run a command in a terminal in Terminal: rm -rf build".to_owned()]);
+        let typing_only = plan_in(&terminal, &[Action::Type { text: "ls".into() }]).unwrap();
+        assert!(typing_only.recognised.is_empty());
+        assert!(plan(&[Action::Type { text: "Hello\n".into() }]).unwrap().recognised.is_empty());
+    }
+
+    #[test]
+    fn an_unknown_element_fails_the_whole_plan() {
+        let actions = [Action::Type { text: "hello".into() }, click(Target::Element(9))];
+        assert!(matches!(plan(&actions), Err(DeviceError::UnknownElement(9))));
+    }
+
+    #[test]
+    fn a_bad_key_or_address_fails_the_whole_plan() {
+        assert!(matches!(plan(&[Action::Wait { ms: 1 }, Action::Key { keys: "cmd+banana".into() }]), Err(DeviceError::UnknownKey(_))));
+        assert!(matches!(plan(&[Action::Open { target: "file:///etc".into() }]), Err(DeviceError::BadOpenTarget(_))));
+    }
+
+    #[test]
+    fn typed_line_breaks_press_enter() {
+        let steps = plan(&[Action::Type { text: "a\nb".into() }]).unwrap().steps;
+        assert_eq!(
+            steps,
+            vec![
+                Step::Inject(OsInput::Text("a".into())),
+                Step::Inject(OsInput::Key { key: KeyCode::Enter, down: true }),
+                Step::Inject(OsInput::Key { key: KeyCode::Enter, down: false }),
+                Step::Inject(OsInput::Text("b".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_drag_ends_released_at_its_destination() {
+        let steps = plan(&[Action::Drag { at: Target::Point { x: 0, y: 0 }, to_x: 1200, to_y: 600 }]).unwrap().steps;
+        let moves = steps.iter().filter(|s| matches!(s, Step::Inject(OsInput::Move(_)))).count();
+        assert_eq!(moves, 1 + DRAG_STEPS as usize);
+        assert_eq!(
+            steps.last(),
+            Some(&Step::Inject(OsInput::Button { at: OsPoint { x: 600.0, y: 300.0 }, button: MouseButton::Left, down: false, clicks: 1 }))
+        );
+    }
+}

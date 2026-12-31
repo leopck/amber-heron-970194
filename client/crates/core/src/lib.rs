@@ -1,0 +1,34 @@
+//! AgentHub's client core: everything the Mac, Windows, iPhone and Android apps share. No UI and no OS APIs.
+pub mod api;
+mod client;
+pub mod config;
+mod device;
+pub mod error;
+pub mod event;
+pub mod host;
+mod images;
+mod live;
+pub mod markdown;
+mod net;
+pub mod screen;
+pub mod secret;
+mod store;
+mod sync;
+mod turns;
+mod upload;
+mod wire;
+
+#[cfg(feature = "bindings")]
+mod bindings;
+
+pub use client::Client;
+pub use config::{Capability, ClientConfig, DeviceInfo, Platform, PushRegistration, PushTarget};
+pub use device::{DeviceLink, RemoteScreen};
+pub use error::{Error, Result};
+pub use event::{AssistEvent, ConnectionState, ConversationChange, Event, PartRef, SessionEvent, TurnChange};
+pub use host::{
+    APPROVAL_TIMEOUT, Action, Call, CallAnswer, CancelToken, DeviceHost, Element, FrameSink, InputEvent, Mark, MouseButton,
+    Picture, ScreenAnswer, ScreenSize, SessionInfo, SessionKind, Target,
+};
+pub use net::credentials::WebCookie;
+pub use secret::{FileSecretStore, SecretStore};

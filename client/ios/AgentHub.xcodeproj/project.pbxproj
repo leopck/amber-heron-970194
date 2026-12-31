@@ -1,0 +1,524 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+		073C34A79D8CA96E4892A560 = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			name = "Embed Foundation Extensions";
+			files = (
+				55F7FC5B284F3AAAFCE0D58D,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		07DFC4BBED7B2A3CB19DD9DF = {
+			isa = PBXBuildFile;
+			fileRef = 73FF1F7624C74644543C81B8;
+		};
+		08D3EA06785F6C6E03494767 = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.entitlements;
+			path = Support/Broadcast.entitlements;
+			sourceTree = "<group>";
+		};
+		157DB4E6B8B2D30A10713AE0 = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = E8022523849191781EF07182;
+			buildSettings = {
+
+			};
+			name = Release;
+		};
+		183D9BBAD8D45372987D149E = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				07DFC4BBED7B2A3CB19DD9DF,
+				B852A179B15C4FC9C5B69EEF,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		184B519F8E1416CCE38CFFD7 = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 8E0205CD89BF271E3726B26F;
+			buildSettings = {
+
+			};
+			name = Debug;
+		};
+		1E72342EF5FEED24ED965995 = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.cfbundle;
+			includeInIndex = 0;
+			path = AgentHubUITests.xctest;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		23167C95226551008A8EC39E = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.xml;
+			path = "Support/App-Info.plist";
+			sourceTree = "<group>";
+		};
+		2429E5CD67376628F4A4D2AF = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.xml;
+			path = "Support/Broadcast-Info.plist";
+			sourceTree = "<group>";
+		};
+		244210E48437B6556980A702 = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2700;
+				LastUpgradeCheck = 2700;
+				TargetAttributes = {
+					5AE18D54CFEE67C090DFCF11 = {
+						TestTargetID = CFC31EBBB94D0ACF23DB258F;
+					};
+				};
+			};
+			buildConfigurationList = 9F6B1A7BCFF26D263B843F95;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = AA0596BBDB4DCC95D5D4F10C;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				944F6FB80BE1759B94EEA380,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 6F7199ED7B63CDA338A0FB82;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				CFC31EBBB94D0ACF23DB258F,
+				5ED4D23C1F1CD387A5BCFEB6,
+				5AE18D54CFEE67C090DFCF11,
+			);
+		};
+		255B8AB2F91CEDDBC620FFA4 = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = UITests;
+			sourceTree = "<group>";
+		};
+		2AE68F0E07C9804AA4755365 = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 244210E48437B6556980A702;
+			proxyType = 1;
+			remoteGlobalIDString = CFC31EBBB94D0ACF23DB258F;
+			remoteInfo = AgentHub;
+		};
+		2D05246EF525C7DB0393D770 = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		3493E5439C117FFBE7532BFC = {
+			isa = PBXBuildFile;
+			productRef = DD32510289DF6A2C8E938E60;
+		};
+		3F2C64F3A5F48F4544E02516 = {
+			isa = PBXTargetDependency;
+			target = CFC31EBBB94D0ACF23DB258F;
+			targetProxy = 2AE68F0E07C9804AA4755365;
+		};
+		4934A212E8613B377624DE4D = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		4A03C0C07885880309564B1F = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = FB0BEFB99389D97D61CA9565;
+			buildSettings = {
+
+			};
+			name = Release;
+		};
+		4CD6CFE31E0253D1FB85851F = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				502E83491B031F32B26562B6,
+				D1E2CCACE5F97800A59F7643,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		4D54DF9614ED681BEB852D84 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		502E83491B031F32B26562B6 = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 94EC159F4B2D84EEA0456E82;
+			buildSettings = {
+
+			};
+			name = Debug;
+		};
+		55F7FC5B284F3AAAFCE0D58D = {
+			isa = PBXBuildFile;
+			fileRef = 79F96F707A27907941F91E2C;
+			settings = {
+				ATTRIBUTES = (
+					RemoveHeadersOnCopy,
+				);
+			};
+		};
+		58AE8EBEB824F08D48D1A9FF = {
+			isa = PBXBuildFile;
+			fileRef = 73FF1F7624C74644543C81B8;
+		};
+		5AE18D54CFEE67C090DFCF11 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 4CD6CFE31E0253D1FB85851F;
+			buildPhases = (
+				A6E1A9C15430F38875A19D96,
+				2D05246EF525C7DB0393D770,
+				6417D0AE2BFA88D9DD699EEB,
+			);
+			buildRules = (
+
+			);
+			dependencies = (
+				3F2C64F3A5F48F4544E02516,
+			);
+			fileSystemSynchronizedGroups = (
+				255B8AB2F91CEDDBC620FFA4,
+			);
+			name = AgentHubUITests;
+			packageProductDependencies = (
+
+			);
+			productName = AgentHubUITests;
+			productReference = 1E72342EF5FEED24ED965995;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		5ED4D23C1F1CD387A5BCFEB6 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A97F545A917780B36936AB38;
+			buildPhases = (
+				4934A212E8613B377624DE4D,
+				183D9BBAD8D45372987D149E,
+				B68F141A3F7503B50EE07713,
+			);
+			buildRules = (
+
+			);
+			dependencies = (
+
+			);
+			fileSystemSynchronizedGroups = (
+				64B98B0E408DAE0BFBAA2E37,
+				C544766369CF431AA9162317,
+			);
+			name = AgentHubBroadcast;
+			packageProductDependencies = (
+				7C1041C8AF6A7747C283F9BF,
+			);
+			productName = AgentHubBroadcast;
+			productReference = 79F96F707A27907941F91E2C;
+			productType = "com.apple.product-type.app-extension";
+		};
+		61A3D92B83C290530E60356D = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = App;
+			sourceTree = "<group>";
+		};
+		6417D0AE2BFA88D9DD699EEB = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		64B98B0E408DAE0BFBAA2E37 = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Broadcast;
+			sourceTree = "<group>";
+		};
+		6F4C55B8E22F76F5257C5060 = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = FB0BEFB99389D97D61CA9565;
+			buildSettings = {
+
+			};
+			name = Debug;
+		};
+		6F7199ED7B63CDA338A0FB82 = {
+			isa = PBXGroup;
+			children = (
+				81F31879437340D5CD6ED968,
+				79F96F707A27907941F91E2C,
+				1E72342EF5FEED24ED965995,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		73FF1F7624C74644543C81B8 = {
+			isa = PBXFileReference;
+			lastKnownFileType = wrapper.xcframework;
+			path = Core/AgentHubCore.xcframework;
+			sourceTree = "<group>";
+		};
+		79F96F707A27907941F91E2C = {
+			isa = PBXFileReference;
+			explicitFileType = "wrapper.app-extension";
+			includeInIndex = 0;
+			path = AgentHubBroadcast.appex;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		7C1041C8AF6A7747C283F9BF = {
+			isa = XCSwiftPackageProductDependency;
+			productName = AgentHubKit;
+		};
+		81F31879437340D5CD6ED968 = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.application;
+			includeInIndex = 0;
+			path = AgentHub.app;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		824BAFC7B3DE1464DA7F36EC = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.entitlements;
+			path = Support/AppPush.entitlements;
+			sourceTree = "<group>";
+		};
+		862B9F719EA32B6069C47EC6 = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		8E0205CD89BF271E3726B26F = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.xcconfig;
+			path = Config/Base.xcconfig;
+			sourceTree = "<group>";
+		};
+		944F6FB80BE1759B94EEA380 = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = AgentHubKit;
+		};
+		94EC159F4B2D84EEA0456E82 = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.xcconfig;
+			path = Config/UITests.xcconfig;
+			sourceTree = "<group>";
+		};
+		99B2612622859F92D7197CBF = {
+			isa = PBXGroup;
+			children = (
+				73FF1F7624C74644543C81B8,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		99E7472B09655940E70C4DF4 = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				58AE8EBEB824F08D48D1A9FF,
+				3493E5439C117FFBE7532BFC,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		9B559F57AE78FD64C82512FA = {
+			isa = PBXGroup;
+			children = (
+				8E0205CD89BF271E3726B26F,
+				E8022523849191781EF07182,
+				FB0BEFB99389D97D61CA9565,
+				94EC159F4B2D84EEA0456E82,
+			);
+			name = Config;
+			sourceTree = "<group>";
+		};
+		9F6B1A7BCFF26D263B843F95 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				184B519F8E1416CCE38CFFD7,
+				A824290273A346217D9BE6F4,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A21181FFD10A7725DC16A588 = {
+			isa = PBXGroup;
+			children = (
+				23167C95226551008A8EC39E,
+				F4D0D51EC97A9F3B351EC5FA,
+				824BAFC7B3DE1464DA7F36EC,
+				2429E5CD67376628F4A4D2AF,
+				08D3EA06785F6C6E03494767,
+			);
+			name = Support;
+			sourceTree = "<group>";
+		};
+		A28710EED480996183E2BF80 = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 244210E48437B6556980A702;
+			proxyType = 1;
+			remoteGlobalIDString = 5ED4D23C1F1CD387A5BCFEB6;
+			remoteInfo = AgentHubBroadcast;
+		};
+		A6E1A9C15430F38875A19D96 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A824290273A346217D9BE6F4 = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 8E0205CD89BF271E3726B26F;
+			buildSettings = {
+
+			};
+			name = Release;
+		};
+		A97F545A917780B36936AB38 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				6F4C55B8E22F76F5257C5060,
+				4A03C0C07885880309564B1F,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AA0596BBDB4DCC95D5D4F10C = {
+			isa = PBXGroup;
+			children = (
+				61A3D92B83C290530E60356D,
+				64B98B0E408DAE0BFBAA2E37,
+				C544766369CF431AA9162317,
+				255B8AB2F91CEDDBC620FFA4,
+				9B559F57AE78FD64C82512FA,
+				A21181FFD10A7725DC16A588,
+				99B2612622859F92D7197CBF,
+				6F7199ED7B63CDA338A0FB82,
+			);
+			sourceTree = "<group>";
+		};
+		B68F141A3F7503B50EE07713 = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		B852A179B15C4FC9C5B69EEF = {
+			isa = PBXBuildFile;
+			productRef = 7C1041C8AF6A7747C283F9BF;
+		};
+		C544766369CF431AA9162317 = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Core/Swift;
+			sourceTree = "<group>";
+		};
+		C69B55549449F199D9782719 = {
+			isa = PBXTargetDependency;
+			target = 5ED4D23C1F1CD387A5BCFEB6;
+			targetProxy = A28710EED480996183E2BF80;
+		};
+		C95D39414FA627BC3350BEBF = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E99A29A253D7203E8A9ABD42,
+				157DB4E6B8B2D30A10713AE0,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		CFC31EBBB94D0ACF23DB258F = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C95D39414FA627BC3350BEBF;
+			buildPhases = (
+				4D54DF9614ED681BEB852D84,
+				99E7472B09655940E70C4DF4,
+				862B9F719EA32B6069C47EC6,
+				073C34A79D8CA96E4892A560,
+			);
+			buildRules = (
+
+			);
+			dependencies = (
+				C69B55549449F199D9782719,
+			);
+			fileSystemSynchronizedGroups = (
+				61A3D92B83C290530E60356D,
+				C544766369CF431AA9162317,
+			);
+			name = AgentHub;
+			packageProductDependencies = (
+				DD32510289DF6A2C8E938E60,
+			);
+			productName = AgentHub;
+			productReference = 81F31879437340D5CD6ED968;
+			productType = "com.apple.product-type.application";
+		};
+		D1E2CCACE5F97800A59F7643 = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 94EC159F4B2D84EEA0456E82;
+			buildSettings = {
+
+			};
+			name = Release;
+		};
+		DD32510289DF6A2C8E938E60 = {
+			isa = XCSwiftPackageProductDependency;
+			productName = AgentHubKit;
+		};
+		E8022523849191781EF07182 = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.xcconfig;
+			path = Config/App.xcconfig;
+			sourceTree = "<group>";
+		};
+		E99A29A253D7203E8A9ABD42 = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = E8022523849191781EF07182;
+			buildSettings = {
+
+			};
+			name = Debug;
+		};
+		F4D0D51EC97A9F3B351EC5FA = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.entitlements;
+			path = Support/App.entitlements;
+			sourceTree = "<group>";
+		};
+		FB0BEFB99389D97D61CA9565 = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.xcconfig;
+			path = Config/Broadcast.xcconfig;
+			sourceTree = "<group>";
+		};
+	};
+	rootObject = 244210E48437B6556980A702;
+}

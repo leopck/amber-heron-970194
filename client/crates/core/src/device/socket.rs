@@ -1,0 +1,492 @@
+//! The device socket (`GET /device/ws`): connects while signed in and enabled, says `hello`, routes frames, and
+//! reconnects with backoff except after the close codes that need a change first.
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use rand::Rng;
+use serde_json::json;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio::runtime::Handle;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::{COOKIE, LOCATION};
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::{self, Message};
+use url::Url;
+
+use super::hosting::Hosting;
+use super::outbox::Outbox;
+use super::protocol::{self, Incoming};
+use super::viewing::{RemoteScreen, Viewing};
+use crate::api::Device;
+use crate::config::{DeviceInfo, PushRegistration};
+use crate::error::{Error, Result};
+use crate::event::{AssistEvent, ConnectionState, Event};
+use crate::host::{DeviceHost, ScreenSize};
+use crate::net::credentials::Credentials;
+use crate::net::http::EventSink;
+use crate::net::tls;
+use crate::sync::lock;
+
+/// Silence for this long means the connection is dead (the server pings every 10 s).
+const SILENCE_LIMIT: Duration = Duration::from_secs(35);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const FIRST_RETRY: Duration = Duration::from_millis(500);
+const MAX_RETRY: Duration = Duration::from_secs(30);
+/// How long a viewer waits for the other device to accept.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+const ASSIST_START_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_FRAME_BYTES: usize = 16 << 20;
+
+/// Why a connection ended.
+#[derive(Debug)]
+enum Ended {
+    /// Try again after a pause.
+    Lost(String),
+    /// A close code after which the client waits for a change (docs/DEVICES.md "Connection").
+    Closed { code: u16, reason: String },
+}
+
+#[derive(Clone)]
+pub(crate) struct DeviceSocket {
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    server: Url,
+    credentials: Arc<Credentials>,
+    events: EventSink,
+    device: Arc<Mutex<DeviceInfo>>,
+    enabled: watch::Sender<bool>,
+    outbox: Outbox,
+    hosting: Hosting,
+    viewing: Viewing,
+    opens: Mutex<HashMap<u32, (String, oneshot::Sender<Result<RemoteScreen>>)>>,
+    assists: Mutex<HashMap<u32, oneshot::Sender<Result<String>>>>,
+    devices: Mutex<Vec<Device>>,
+    next_req: AtomicU32,
+}
+
+impl DeviceSocket {
+    /// Starts the connection loop on `runtime`.
+    pub(crate) fn start(server: Url, device: DeviceInfo, credentials: Arc<Credentials>, events: EventSink, runtime: Handle) -> Self {
+        let outbox = Outbox::default();
+        let device = Arc::new(Mutex::new(device));
+        let shared = Arc::new(Shared {
+            hosting: Hosting::new(outbox.clone(), events.clone(), runtime.clone(), device.clone()),
+            viewing: Viewing::new(outbox.clone(), events.clone(), runtime.clone()),
+            server,
+            credentials,
+            events,
+            device,
+            enabled: watch::Sender::new(true),
+            outbox,
+            opens: Mutex::default(),
+            assists: Mutex::default(),
+            devices: Mutex::default(),
+            next_req: AtomicU32::new(1),
+        });
+        runtime.spawn(run(shared.clone()));
+        Self { shared }
+    }
+
+    pub(crate) fn set_host(&self, host: Option<Arc<dyn DeviceHost>>) {
+        self.shared.hosting.set_host(host);
+    }
+
+    /// Changes this device's settings and says `hello` again.
+    pub(crate) fn update_device(&self, change: impl FnOnce(&mut DeviceInfo)) {
+        let hello = {
+            let mut device = lock(&self.shared.device);
+            change(&mut device);
+            let allow_control = device.allow_control;
+            let hello = protocol::hello(&device);
+            // The registration was said; later hellos keep it.
+            device.push = PushRegistration::Keep;
+            if !allow_control {
+                drop(device);
+                self.end_hosted_sessions();
+            }
+            hello
+        };
+        let _ = self.shared.outbox.send_json(&hello);
+    }
+
+    fn end_hosted_sessions(&self) {
+        for session in self.shared.hosting.sessions().iter().filter(|s| s.kind != crate::host::SessionKind::Agent) {
+            let _ = self.shared.hosting.end_session(session.id);
+        }
+    }
+
+    pub(crate) fn hosted_sessions(&self) -> Vec<crate::host::SessionInfo> {
+        self.shared.hosting.sessions()
+    }
+
+    /// Ends a session on this device (the indicator's "Stop").
+    pub(crate) fn end_session(&self, session: u32) -> Result<()> {
+        self.shared.hosting.end_session(session)
+    }
+
+    /// `false`: disconnect and stay away until `true` (another process owns this device id).
+    pub(crate) fn set_enabled(&self, enabled: bool) {
+        self.shared.enabled.send_replace(enabled);
+    }
+
+    pub(crate) fn devices(&self) -> Vec<Device> {
+        lock(&self.shared.devices).clone()
+    }
+
+    fn next_req(&self) -> u32 {
+        self.shared.next_req.fetch_add(1, Ordering::SeqCst)
+    }
+
+    pub(crate) async fn open(&self, device: &str, control: bool) -> Result<RemoteScreen> {
+        let req = self.next_req();
+        let (sender, answer) = oneshot::channel();
+        lock(&self.shared.opens).insert(req, (device.to_string(), sender));
+        let sent = self.shared.outbox.send_json(&json!({"t": "open", "req": req, "device": device, "control": control}));
+        let result = match sent {
+            Ok(()) => wait_answer(answer, OPEN_TIMEOUT).await,
+            Err(e) => Err(e),
+        };
+        lock(&self.shared.opens).remove(&req);
+        result
+    }
+
+    pub(crate) async fn assist_start(&self, device: &str, account: Option<&str>, model: Option<&str>, text: &str) -> Result<String> {
+        let req = self.next_req();
+        let (sender, answer) = oneshot::channel();
+        lock(&self.shared.assists).insert(req, sender);
+        let frame = json!({"t": "assist.start", "req": req, "device": device, "account": account, "model": model, "text": text});
+        let result = match self.shared.outbox.send_json(&frame) {
+            Ok(()) => wait_answer(answer, ASSIST_START_TIMEOUT).await,
+            Err(e) => Err(e),
+        };
+        lock(&self.shared.assists).remove(&req);
+        result
+    }
+
+    pub(crate) fn assist_say(&self, assist: &str, text: &str) -> Result<()> {
+        self.shared.outbox.send_json(&json!({"t": "assist.say", "assist": assist, "text": text}))
+    }
+
+    pub(crate) fn assist_stop(&self, assist: &str) -> Result<()> {
+        self.shared.outbox.send_json(&json!({"t": "assist.stop", "assist": assist}))
+    }
+
+    /// Asks the server to forget this device's push registration; best effort, before signing out.
+    pub(crate) async fn clear_push(&self, wait: Duration) {
+        let hello = {
+            let mut device = lock(&self.shared.device);
+            device.push = PushRegistration::Clear;
+            let hello = protocol::hello(&device);
+            device.push = PushRegistration::Keep;
+            hello
+        };
+        if self.shared.outbox.send_json(&hello).is_ok() {
+            // The frame is queued; give the writer a moment to put it on the wire.
+            tokio::time::sleep(wait).await;
+        }
+    }
+}
+
+async fn wait_answer<T>(answer: oneshot::Receiver<Result<T>>, limit: Duration) -> Result<T> {
+    match tokio::time::timeout(limit, answer).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err(Error::NotConnected),
+        Err(_) => Err(Error::Device("The device did not answer in time".into())),
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ connection loop
+
+async fn run(shared: Arc<Shared>) {
+    let mut signed_in = shared.credentials.watch_signed_in();
+    let mut enabled = shared.enabled.subscribe();
+    let mut failures = 0u32;
+    loop {
+        if !*enabled.borrow_and_update() || !*signed_in.borrow_and_update() {
+            emit(&shared, ConnectionState::Disabled);
+            tokio::select! {
+                _ = enabled.changed() => {}
+                _ = signed_in.changed() => {}
+            }
+            failures = 0;
+            continue;
+        }
+        emit(&shared, ConnectionState::Connecting);
+        let ended = tokio::select! {
+            ended = connect_and_serve(&shared, &mut failures) => ended,
+            _ = enabled.changed() => Ended::Lost("disabled".into()),
+            _ = signed_in.changed() => Ended::Lost("signed out".into()),
+        };
+        disconnected(&shared);
+        match ended {
+            Ended::Closed { code, reason } => {
+                if stay_away(&shared, code, reason) {
+                    continue;
+                }
+            }
+            Ended::Lost(reason) => {
+                if !*enabled.borrow() || !*signed_in.borrow() {
+                    continue;
+                }
+                emit(&shared, ConnectionState::Offline { reason });
+            }
+        }
+        let pause = backoff(failures);
+        failures = failures.saturating_add(1);
+        tokio::select! {
+            _ = tokio::time::sleep(pause) => {}
+            _ = enabled.changed() => {}
+            _ = signed_in.changed() => {}
+        }
+    }
+}
+
+/// Handles a close code after which the client does not reconnect by itself. Returns whether it was one.
+fn stay_away(shared: &Shared, code: u16, reason: String) -> bool {
+    match code {
+        4401 => {
+            if shared.credentials.set_session(None).unwrap_or(false) {
+                shared.events.as_ref()(Event::SignedOut);
+            }
+        }
+        4409 => {
+            shared.enabled.send_replace(false);
+            emit(shared, ConnectionState::Replaced);
+        }
+        4400 | 4403 | 4404 => {
+            shared.enabled.send_replace(false);
+            emit(shared, ConnectionState::Refused { reason });
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn backoff(failures: u32) -> Duration {
+    let base = FIRST_RETRY.saturating_mul(1u32 << failures.min(8)).min(MAX_RETRY);
+    base.mul_f64(rand::rng().random_range(0.8..1.2))
+}
+
+fn emit(shared: &Shared, state: ConnectionState) {
+    shared.events.as_ref()(Event::Connection(state));
+}
+
+fn disconnected(shared: &Shared) {
+    shared.outbox.disconnect();
+    shared.hosting.end_everything();
+    shared.viewing.close_all("The connection was lost");
+    for (_, (_, sender)) in lock(&shared.opens).drain() {
+        let _ = sender.send(Err(Error::NotConnected));
+    }
+    for (_, sender) in lock(&shared.assists).drain() {
+        let _ = sender.send(Err(Error::NotConnected));
+    }
+}
+
+trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+
+async fn open_stream(url: &Url) -> Result<Box<dyn Io>> {
+    let host = url.host_str().ok_or_else(|| Error::Protocol("the server address has no host".into()))?.to_string();
+    let port = url.port_or_known_default().unwrap_or(443);
+    let tcp = TcpStream::connect((host.as_str(), port)).await?;
+    tcp.set_nodelay(true)?;
+    if url.scheme() != "wss" {
+        return Ok(Box::new(tcp));
+    }
+    let name = rustls::pki_types::ServerName::try_from(host).map_err(|e| Error::Network(e.to_string()))?;
+    let tls = tokio_rustls::TlsConnector::from(tls::websocket_config()).connect(name, tcp).await?;
+    Ok(Box::new(tls))
+}
+
+fn socket_url(server: &Url) -> Result<Url> {
+    let mut url = server.join("/device/ws").map_err(|e| Error::Protocol(e.to_string()))?;
+    let scheme = if server.scheme() == "https" { "wss" } else { "ws" };
+    url.set_scheme(scheme).map_err(|()| Error::Protocol("cannot make a WebSocket address".into()))?;
+    Ok(url)
+}
+
+async fn handshake(shared: &Shared) -> Result<tokio_tungstenite::WebSocketStream<Box<dyn Io>>> {
+    let url = socket_url(&shared.server)?;
+    let stream = open_stream(&url).await?;
+    let mut request = url.as_str().into_client_request().map_err(|e| Error::Protocol(e.to_string()))?;
+    if let Some(cookie) = shared.credentials.header() {
+        request.headers_mut().insert(COOKIE, cookie.parse().map_err(|_| Error::Protocol("bad cookie".into()))?);
+    }
+    let config = tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(MAX_FRAME_BYTES));
+    match tokio_tungstenite::client_async_with_config(request, stream, Some(config)).await {
+        Ok((socket, _)) => Ok(socket),
+        Err(tungstenite::Error::Http(response)) => Err(refused_upgrade(shared, &url, &response)),
+        Err(e) => Err(Error::Network(e.to_string())),
+    }
+}
+
+fn refused_upgrade(shared: &Shared, url: &Url, response: &tungstenite::http::Response<Option<Vec<u8>>>) -> Error {
+    let status = response.status();
+    let location = response.headers().get(LOCATION).and_then(|v| v.to_str().ok()).and_then(|l| url.join(l).ok());
+    if let Some(target) = location.filter(|l| l.host_str().is_some_and(|h| h.ends_with(".cloudflareaccess.com"))) {
+        emit(shared, ConnectionState::NeedsAccessLogin { url: target.clone() });
+        return Error::NeedsAccessLogin(target);
+    }
+    if status.as_u16() == 401 {
+        return Error::SignedOut;
+    }
+    let body = response.body().as_deref().map(String::from_utf8_lossy).unwrap_or_default();
+    Error::Server { status: status.as_u16(), message: body.chars().take(200).collect() }
+}
+
+async fn connect_and_serve(shared: &Arc<Shared>, failures: &mut u32) -> Ended {
+    let socket = match tokio::time::timeout(CONNECT_TIMEOUT, handshake(shared)).await {
+        Err(_) => return Ended::Lost("the server did not answer".into()),
+        Ok(Err(Error::SignedOut)) => return Ended::Closed { code: 4401, reason: "sign in again".into() },
+        Ok(Err(e)) => return Ended::Lost(e.to_string()),
+        Ok(Ok(socket)) => socket,
+    };
+    let (mut sink, mut stream) = socket.split();
+    let (sender, mut outgoing) = mpsc::unbounded_channel::<Message>();
+    let hello = protocol::hello(&lock(&shared.device));
+    lock(&shared.device).push = PushRegistration::Keep;
+    if sender.send(Message::text(hello.to_string())).is_err() {
+        return Ended::Lost("closed".into());
+    }
+    shared.outbox.connect(sender);
+    let writer = async {
+        while let Some(message) = outgoing.recv().await {
+            if sink.send(message).await.is_err() {
+                break;
+            }
+        }
+    };
+    let reader = async {
+        loop {
+            let next = match tokio::time::timeout(SILENCE_LIMIT, stream.next()).await {
+                Err(_) => return Ended::Lost("the server went silent".into()),
+                Ok(None) => return Ended::Lost("the connection closed".into()),
+                Ok(Some(Err(e))) => return Ended::Lost(e.to_string()),
+                Ok(Some(Ok(message))) => message,
+            };
+            match next {
+                Message::Text(text) => {
+                    if on_text(shared, &text) {
+                        *failures = 0;
+                    }
+                }
+                Message::Binary(data) => on_binary(shared, data.to_vec()),
+                Message::Close(frame) => return closed(frame),
+                Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
+            }
+        }
+    };
+    tokio::select! {
+        ended = reader => ended,
+        () = writer => Ended::Lost("the connection closed".into()),
+    }
+}
+
+fn closed(frame: Option<CloseFrame>) -> Ended {
+    match frame {
+        Some(frame) => match frame.code {
+            CloseCode::Library(code) => Ended::Closed { code, reason: frame.reason.to_string() },
+            other => Ended::Lost(format!("closed ({})", u16::from(other))),
+        },
+        None => Ended::Lost("closed".into()),
+    }
+}
+
+/// Returns true for `welcome`.
+fn on_text(shared: &Shared, text: &str) -> bool {
+    let events = &shared.events;
+    match protocol::parse_incoming(text) {
+        Incoming::Welcome { devices } => {
+            emit(shared, ConnectionState::Online);
+            set_devices(shared, devices);
+            return true;
+        }
+        Incoming::Devices(devices) => set_devices(shared, devices),
+        Incoming::Notification(notification) => events.as_ref()(Event::Notification(notification)),
+        Incoming::SessionRequest { session, from, control } => shared.hosting.on_request(session, from, control),
+        Incoming::SessionOpened { req, session, control, screen } => on_opened(shared, req, session, control, screen),
+        Incoming::SessionRefused { req, reason } => {
+            if let Some((_, sender)) = lock(&shared.opens).remove(&req) {
+                let _ = sender.send(Err(Error::Refused(reason)));
+            }
+        }
+        Incoming::SessionScreen { session, screen } => shared.viewing.on_resized(session, screen),
+        Incoming::SessionClosed { session, reason } => {
+            if !shared.viewing.on_closed(session, reason) {
+                shared.hosting.on_closed(session);
+            }
+        }
+        Incoming::Input { session, events } => shared.hosting.on_input(session, events),
+        Incoming::Ack { session, seq, lost } => shared.hosting.on_ack(session, seq, lost),
+        Incoming::Call { id, call } => shared.hosting.on_call(id, call),
+        Incoming::CallCancel { id } => shared.hosting.on_call_cancel(id),
+        Incoming::Assist { req, assist, event } => on_assist(shared, req, assist, event),
+        Incoming::Ignored => {}
+    }
+    false
+}
+
+fn set_devices(shared: &Shared, devices: Vec<Device>) {
+    *lock(&shared.devices) = devices.clone();
+    shared.events.as_ref()(Event::Devices(devices));
+}
+
+fn on_opened(shared: &Shared, req: u32, session: u32, control: bool, screen: ScreenSize) {
+    let Some((device, sender)) = lock(&shared.opens).remove(&req) else {
+        // Nobody waits any more (timed out): end it.
+        let _ = shared.outbox.send_json(&json!({"t": "session.close", "session": session}));
+        return;
+    };
+    let remote = shared.viewing.open(device, session, control, screen);
+    if let Err(Ok(remote)) = sender.send(Ok(remote)) {
+        remote.close();
+    }
+}
+
+fn on_assist(shared: &Shared, req: Option<u32>, assist: Option<String>, event: AssistEvent) {
+    let waiting = req.and_then(|req| lock(&shared.assists).remove(&req));
+    if let Some(sender) = waiting {
+        let answer = match (&assist, &event) {
+            (Some(id), AssistEvent::Started { .. }) => Ok(id.clone()),
+            (_, AssistEvent::Stopped { reason }) => Err(Error::Refused(reason.clone().unwrap_or_else(|| "The assistant could not start".into()))),
+            (_, AssistEvent::Error { message }) => Err(Error::Refused(message.clone())),
+            _ => Err(Error::Protocol("unexpected first assistant event".into())),
+        };
+        let _ = sender.send(answer);
+    }
+    if let Some(assist) = assist {
+        shared.events.as_ref()(Event::Assist { assist, event });
+    }
+}
+
+fn on_binary(shared: &Shared, data: Vec<u8>) {
+    if let Some(session) = protocol::picture_session(&data) {
+        shared.viewing.on_picture(session, data);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derives_the_socket_address_from_the_server() {
+        assert_eq!(socket_url(&"https://hub.example/".parse().unwrap()).unwrap().as_str(), "wss://hub.example/device/ws");
+        assert_eq!(socket_url(&"http://127.0.0.1:3000".parse().unwrap()).unwrap().as_str(), "ws://127.0.0.1:3000/device/ws");
+    }
+
+    #[test]
+    fn backs_off_up_to_half_a_minute() {
+        assert!(backoff(0) < Duration::from_secs(1));
+        assert!(backoff(30) <= MAX_RETRY.mul_f64(1.2));
+    }
+}

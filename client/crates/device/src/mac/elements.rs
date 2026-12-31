@@ -1,0 +1,353 @@
+//! Elements of the focused app through the Accessibility API. Every attribute read is a message to that app, so
+//! the walk reads several attributes per message, skips what cannot be seen, and stops at a node count and a time
+//! limit, whichever comes first.
+use std::ffi::c_void;
+use std::ptr::{self, NonNull};
+use std::time::{Duration, Instant};
+
+use objc2_application_services::{AXCopyMultipleAttributeOptions, AXError, AXUIElement, AXValue, AXValueType};
+use objc2_core_foundation::{CFArray, CFBoolean, CFNumber, CFRetained, CFString, CFType, CGPoint, CGSize, Type};
+
+use crate::elements::{RawElement, Role};
+use crate::error::Result;
+use crate::geometry::{Display, OsRect};
+use crate::platform::{Focus, Foreground};
+
+const MAX_VISITED: usize = 4000;
+const MAX_DEPTH: usize = 40;
+const TIME_LIMIT: Duration = Duration::from_millis(400);
+/// How long one attribute read may wait for a busy app.
+const MESSAGING_TIMEOUT_S: f32 = 0.25;
+
+pub(super) fn foreground(display: &Display, limit: usize) -> Result<Foreground> {
+    // SAFETY: creating the system-wide element and setting this process's timeout have no preconditions.
+    let system = unsafe { AXUIElement::new_system_wide() };
+    unsafe { system.set_messaging_timeout(MESSAGING_TIMEOUT_S) };
+    let names = Names::new();
+    let Some(app) = attribute(&system, &names.focused_application).and_then(as_element) else {
+        return Ok(Foreground::default());
+    };
+    let window = attribute(&app, &names.focused_window).and_then(as_element);
+    let mut walk = Walk { names: &names, display, limit, visited: 0, deadline: Instant::now() + TIME_LIMIT, found: Vec::new() };
+    let mut roots: Vec<CFRetained<AXUIElement>> = window.iter().cloned().collect();
+    let other_windows = attribute(&app, &names.windows).map(|w| elements_of(&w)).unwrap_or_default();
+    roots.extend(other_windows.into_iter().filter(|w| window.as_ref() != Some(w)));
+    for root in &roots {
+        walk.run(root);
+    }
+    Ok(Foreground {
+        app: attribute(&app, &names.title).and_then(|v| as_string(&v)),
+        title: window.and_then(|w| attribute(&w, &names.title)).and_then(|v| as_string(&v)),
+        elements: walk.found,
+    })
+}
+
+pub(super) fn focus() -> Result<Focus> {
+    // SAFETY: as in `foreground`.
+    let system = unsafe { AXUIElement::new_system_wide() };
+    unsafe { system.set_messaging_timeout(MESSAGING_TIMEOUT_S) };
+    let names = Names::new();
+    let Some(app) = attribute(&system, &names.focused_application).and_then(as_element) else {
+        return Ok(Focus::default());
+    };
+    let default_button = attribute(&app, &names.focused_window)
+        .and_then(as_element)
+        .and_then(|window| attribute(&window, &names.default_button))
+        .and_then(as_element)
+        .and_then(|button| label_of(&button, &names));
+    let focused_button = attribute(&app, &names.focused_element)
+        .and_then(as_element)
+        .filter(|element| {
+            let role = attribute(element, &names.role).and_then(|v| as_string(&v)).unwrap_or_default();
+            role_of(&role, "").is_some_and(Role::is_pressable)
+        })
+        .and_then(|element| label_of(&element, &names));
+    Ok(Focus {
+        app: attribute(&app, &names.title).and_then(|v| as_string(&v)),
+        executable: executable_of(&app),
+        default_button,
+        focused_button,
+    })
+}
+
+fn label_of(element: &AXUIElement, names: &Names) -> Option<String> {
+    [&names.title, &names.description]
+        .into_iter()
+        .filter_map(|name| attribute(element, name).and_then(|v| as_string(&v)))
+        .find(|label| !label.trim().is_empty())
+}
+
+/// The file name of the app's executable, e.g. `Terminal`.
+fn executable_of(app: &AXUIElement) -> Option<String> {
+    let mut pid: libc::pid_t = 0;
+    // SAFETY: `pid` is a valid out pointer.
+    if unsafe { app.pid(NonNull::from(&mut pid)) } != AXError::Success {
+        return None;
+    }
+    let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: `path` has the length passed.
+    let length = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+    let path = std::str::from_utf8(path.get(..usize::try_from(length).ok()?)?).ok()?;
+    path.rsplit('/').next().map(str::to_owned)
+}
+
+/// Attribute names, made once per `foreground` or `focus`.
+struct Names {
+    focused_application: CFRetained<CFString>,
+    focused_window: CFRetained<CFString>,
+    focused_element: CFRetained<CFString>,
+    default_button: CFRetained<CFString>,
+    windows: CFRetained<CFString>,
+    role: CFRetained<CFString>,
+    title: CFRetained<CFString>,
+    description: CFRetained<CFString>,
+    value: CFRetained<CFString>,
+    /// Read for every node: role, subrole, position, size, children.
+    structure: CFRetained<CFArray<CFString>>,
+    /// Read for nodes that are reported: title, description, enabled, focused, placeholder.
+    details: CFRetained<CFArray<CFString>>,
+}
+
+impl Names {
+    fn new() -> Self {
+        let list = |names: &[&'static str]| CFArray::from_retained_objects(&names.iter().map(|n| CFString::from_static_str(n)).collect::<Vec<_>>());
+        Self {
+            focused_application: CFString::from_static_str("AXFocusedApplication"),
+            focused_window: CFString::from_static_str("AXFocusedWindow"),
+            focused_element: CFString::from_static_str("AXFocusedUIElement"),
+            default_button: CFString::from_static_str("AXDefaultButton"),
+            windows: CFString::from_static_str("AXWindows"),
+            role: CFString::from_static_str("AXRole"),
+            title: CFString::from_static_str("AXTitle"),
+            description: CFString::from_static_str("AXDescription"),
+            value: CFString::from_static_str("AXValue"),
+            structure: list(&["AXRole", "AXSubrole", "AXPosition", "AXSize", "AXChildren"]),
+            details: list(&["AXTitle", "AXDescription", "AXEnabled", "AXFocused", "AXPlaceholderValue"]),
+        }
+    }
+}
+
+struct Walk<'a> {
+    names: &'a Names,
+    display: &'a Display,
+    limit: usize,
+    visited: usize,
+    deadline: Instant,
+    found: Vec<RawElement>,
+}
+
+impl Walk<'_> {
+    /// Depth first, so elements come in reading order. `clip` is the area of the screen the node can show in.
+    fn run(&mut self, root: &AXUIElement) {
+        let mut stack = vec![(root.retain(), self.display.os_bounds(), 0)];
+        while let Some((node, clip, depth)) = stack.pop() {
+            if self.is_done() {
+                return;
+            }
+            self.visited += 1;
+            let Some(structure) = attributes(&node, &self.names.structure) else { continue };
+            let [ax_role, subrole, position, size, children] = structure;
+            let ax_role = ax_role.and_then(|v| as_string(&v)).unwrap_or_default();
+            let subrole = subrole.and_then(|v| as_string(&v)).unwrap_or_default();
+            let frame = position.zip(size).and_then(|(p, s)| Some(frame_of(as_point(&p)?, as_size(&s)?)));
+            let visible = match frame {
+                Some(frame) if frame.w > 0.0 && frame.h > 0.0 => match intersect(frame, clip) {
+                    Some(visible) => Some(visible),
+                    None => continue,
+                },
+                _ => None,
+            };
+            let role = role_of(&ax_role, &subrole);
+            if let (Some(role), Some(visible)) = (role, visible) {
+                self.report(&node, role, visible);
+            }
+            if depth >= MAX_DEPTH || role.is_some_and(is_leaf) {
+                continue;
+            }
+            let child_clip = match (clips_children(&ax_role), visible) {
+                (true, Some(visible)) => visible,
+                _ => clip,
+            };
+            let children = children.map(|c| elements_of(&c)).unwrap_or_default();
+            stack.extend(children.into_iter().rev().map(|child| (child, child_clip, depth + 1)));
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        self.found.len() >= self.limit || self.visited >= MAX_VISITED || Instant::now() >= self.deadline
+    }
+
+    fn report(&mut self, node: &AXUIElement, role: Role, frame: OsRect) {
+        let Some([title, description, enabled, focused, placeholder]) = attributes(node, &self.names.details) else { return };
+        if enabled.and_then(|v| as_bool(&v)) == Some(false) {
+            return;
+        }
+        let text = |v: Option<CFRetained<CFType>>| v.and_then(|v| as_string(&v)).filter(|s| !s.trim().is_empty());
+        let label = text(title).or_else(|| text(description)).or_else(|| text(placeholder)).unwrap_or_default();
+        // A password field's value is never even read.
+        let value = if role == Role::PasswordField || !has_value(role) {
+            None
+        } else {
+            attribute(node, &self.names.value).and_then(|v| value_text(&v))
+        };
+        let focused = focused.and_then(|v| as_bool(&v)).unwrap_or(false);
+        self.found.push(RawElement { role, label, value, focused, frame });
+    }
+}
+
+fn role_of(role: &str, subrole: &str) -> Option<Role> {
+    Some(match (role, subrole) {
+        (_, "AXSecureTextField") | ("AXSecureTextField", _) => Role::PasswordField,
+        (_, "AXSearchField") => Role::SearchField,
+        ("AXTextField" | "AXTextArea", _) => Role::TextField,
+        ("AXButton", _) => Role::Button,
+        ("AXLink", _) => Role::Link,
+        ("AXMenuItem" | "AXMenuBarItem", _) => Role::MenuItem,
+        ("AXRadioButton", "AXTabButton") => Role::Tab,
+        ("AXRadioButton", _) => Role::RadioButton,
+        ("AXCheckBox", "AXSwitch") | ("AXToggle", _) => Role::Switch,
+        ("AXCheckBox", _) => Role::CheckBox,
+        ("AXComboBox", _) => Role::ComboBox,
+        ("AXPopUpButton" | "AXMenuButton", _) => Role::PopUpButton,
+        ("AXSlider", _) => Role::Slider,
+        ("AXIncrementor", _) => Role::Stepper,
+        ("AXDisclosureTriangle", _) => Role::Disclosure,
+        ("AXRow", _) => Role::ListItem,
+        _ => return None,
+    })
+}
+
+/// Elements whose insides hold nothing else to press.
+fn is_leaf(role: Role) -> bool {
+    !matches!(role, Role::Link | Role::ListItem | Role::MenuItem | Role::Tab)
+}
+
+fn has_value(role: Role) -> bool {
+    matches!(role, Role::TextField | Role::SearchField | Role::ComboBox | Role::CheckBox | Role::Switch | Role::RadioButton | Role::Slider)
+}
+
+/// Containers that cut off what lies outside them.
+fn clips_children(role: &str) -> bool {
+    matches!(role, "AXWindow" | "AXScrollArea" | "AXSheet" | "AXDrawer")
+}
+
+fn frame_of(position: CGPoint, size: CGSize) -> OsRect {
+    OsRect { x: position.x, y: position.y, w: size.width, h: size.height }
+}
+
+fn intersect(a: OsRect, b: OsRect) -> Option<OsRect> {
+    let left = a.x.max(b.x);
+    let top = a.y.max(b.y);
+    let right = (a.x + a.w).min(b.x + b.w);
+    let bottom = (a.y + a.h).min(b.y + b.h);
+    (right > left && bottom > top).then_some(OsRect { x: left, y: top, w: right - left, h: bottom - top })
+}
+
+fn attribute(element: &AXUIElement, name: &CFString) -> Option<CFRetained<CFType>> {
+    let mut value: *const CFType = ptr::null();
+    // SAFETY: `value` is a valid out pointer; on success it holds a +1 reference that `from_raw` takes over.
+    let error = unsafe { element.copy_attribute_value(name, NonNull::from(&mut value)) };
+    if error != AXError::Success {
+        return None;
+    }
+    NonNull::new(value.cast_mut()).map(|v| unsafe { CFRetained::from_raw(v) })
+}
+
+/// Several attributes in one message; a missing one is `None`.
+fn attributes<const N: usize>(element: &AXUIElement, names: &CFArray<CFString>) -> Option<[Option<CFRetained<CFType>>; N]> {
+    let mut values: *const CFArray = ptr::null();
+    // SAFETY: `names` is an array of CFStrings and `values` a valid out pointer; on success it holds a +1 reference.
+    let error = unsafe { element.copy_multiple_attribute_values(names.as_opaque(), AXCopyMultipleAttributeOptions::empty(), NonNull::from(&mut values)) };
+    if error != AXError::Success {
+        return None;
+    }
+    let values = NonNull::new(values.cast_mut()).map(|v| unsafe { CFRetained::from_raw(v) })?;
+    let items = items(&values);
+    // Missing attributes come back as AXValues holding an AXError, which none of the conversions accept.
+    Some(std::array::from_fn(|i| items.get(i).cloned()))
+}
+
+fn items(array: &CFArray) -> Vec<CFRetained<CFType>> {
+    (0..array.count())
+        .filter_map(|i| {
+            // SAFETY: `i` is within the array, whose values are CF objects.
+            let item = unsafe { array.value_at_index(i) };
+            NonNull::new(item.cast_mut().cast::<CFType>()).map(|item| unsafe { CFRetained::retain(item) })
+        })
+        .collect()
+}
+
+fn elements_of(value: &CFType) -> Vec<CFRetained<AXUIElement>> {
+    value.downcast_ref::<CFArray>().map(items).unwrap_or_default().into_iter().filter_map(|item| item.downcast::<AXUIElement>().ok()).collect()
+}
+
+fn as_element(value: CFRetained<CFType>) -> Option<CFRetained<AXUIElement>> {
+    value.downcast::<AXUIElement>().ok()
+}
+
+fn as_string(value: &CFType) -> Option<String> {
+    value.downcast_ref::<CFString>().map(ToString::to_string)
+}
+
+fn as_bool(value: &CFType) -> Option<bool> {
+    value.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool)
+}
+
+/// The value as a person would read it: text as it is, numbers without a needless ".0".
+fn value_text(value: &CFType) -> Option<String> {
+    if let Some(number) = value.downcast_ref::<CFNumber>() {
+        return number.as_f64().map(|n| if n.fract() == 0.0 { format!("{}", n as i64) } else { format!("{n}") });
+    }
+    as_bool(value).map(|b| b.to_string()).or_else(|| as_string(value))
+}
+
+fn as_point(value: &CFType) -> Option<CGPoint> {
+    ax_value(value, AXValueType::CGPoint, CGPoint { x: 0.0, y: 0.0 })
+}
+
+fn as_size(value: &CFType) -> Option<CGSize> {
+    ax_value(value, AXValueType::CGSize, CGSize { width: 0.0, height: 0.0 })
+}
+
+fn ax_value<T>(value: &CFType, kind: AXValueType, mut out: T) -> Option<T> {
+    let value = value.downcast_ref::<AXValue>()?;
+    // SAFETY: `out` has the layout of the C struct that `kind` names, and AXValueGetValue checks the kind.
+    let filled = unsafe { value.value(kind, NonNull::from(&mut out).cast::<c_void>()) };
+    filled.then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secure_fields_are_password_fields_whatever_their_role() {
+        assert_eq!(role_of("AXTextField", "AXSecureTextField"), Some(Role::PasswordField));
+        assert_eq!(role_of("AXSecureTextField", ""), Some(Role::PasswordField));
+        assert_eq!(role_of("AXTextField", "AXSearchField"), Some(Role::SearchField));
+        assert_eq!(role_of("AXTextField", ""), Some(Role::TextField));
+    }
+
+    #[test]
+    fn tabs_and_switches_are_told_apart_from_radio_buttons_and_checkboxes() {
+        assert_eq!(role_of("AXRadioButton", "AXTabButton"), Some(Role::Tab));
+        assert_eq!(role_of("AXRadioButton", ""), Some(Role::RadioButton));
+        assert_eq!(role_of("AXCheckBox", "AXSwitch"), Some(Role::Switch));
+        assert_eq!(role_of("AXCheckBox", ""), Some(Role::CheckBox));
+    }
+
+    #[test]
+    fn static_text_and_groups_are_not_reported() {
+        assert_eq!(role_of("AXStaticText", ""), None);
+        assert_eq!(role_of("AXGroup", ""), None);
+        assert_eq!(role_of("AXScrollArea", ""), None);
+    }
+
+    #[test]
+    fn a_frame_is_cut_to_what_its_scroll_area_shows() {
+        let area = OsRect { x: 0.0, y: 100.0, w: 300.0, h: 200.0 };
+        let half_shown = OsRect { x: 10.0, y: 280.0, w: 50.0, h: 40.0 };
+        assert_eq!(intersect(half_shown, area), Some(OsRect { x: 10.0, y: 280.0, w: 50.0, h: 20.0 }));
+        assert_eq!(intersect(OsRect { x: 10.0, y: 400.0, w: 50.0, h: 40.0 }, area), None);
+    }
+}

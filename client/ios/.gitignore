@@ -1,0 +1,5 @@
+Config/Local.xcconfig
+Core/AgentHubCore.xcframework/
+build/
+xcuserdata/
+*.xcresult

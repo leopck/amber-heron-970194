@@ -1,0 +1,653 @@
+//! The call flow of [`DesktopHost`] against a fake platform and a fake overlay: what runs, in which order, and
+//! what stops it.
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use agenthub_core::host::{
+    Action, Call, CallAnswer, CancelToken, DeviceHost, Mark, MouseButton, ScreenAnswer, SessionInfo, SessionKind, Target,
+};
+use agenthub_core::screen::Frame;
+
+use crate::calls::Timing;
+use crate::elements::{RawElement, Role};
+use crate::error::{DeviceError, Result, StopReason};
+use crate::feed::{ScreenFeed, SettleRule};
+use crate::geometry::{Display, OsPoint, OsRect, PxSize};
+use crate::host::DesktopHost;
+use crate::keys::KeyCode;
+use crate::overlay::{ConfirmReply, Overlay, Question};
+use crate::plan::Pauses;
+use crate::platform::{
+    CaptureStream, CapturedFrame, Focus, Foreground, FrameReceiver, KeyKind, OpenTarget, OsInput, Permission, Permissions, PersonInput,
+    PersonWatch, Platform,
+};
+
+const DISPLAY: Display = Display { origin: OsPoint { x: 0.0, y: 0.0 }, size: PxSize { width: 64, height: 40 }, scale: 2.0 };
+const SETTLE: SettleRule = SettleRule { quiet: Duration::from_millis(40), longest: Duration::from_millis(400) };
+const TIMING: Timing = Timing {
+    settle: SETTLE,
+    first_frame: Duration::from_secs(2),
+    pauses: Pauses { press: Duration::ZERO, between_actions: Duration::ZERO },
+};
+/// Comfortably longer than any of the waits above, for "this did not hang" checks.
+const PROMPTLY: Duration = Duration::from_secs(2);
+
+// ---------------------------------------------------------------- fake platform
+
+#[derive(Clone, Debug, PartialEq)]
+enum Did {
+    Inject(OsInput),
+    Open(OpenTarget),
+    StartCapture,
+    StopCapture,
+}
+
+#[derive(Default)]
+struct FakeState {
+    did: Vec<Did>,
+    receiver: Option<Arc<dyn FrameReceiver>>,
+    person: Option<Arc<dyn Fn(PersonInput) + Send + Sync>>,
+    /// Called with each injected event, to play the screen or the person reacting to it.
+    on_inject: Option<Arc<dyn Fn(&OsInput) + Send + Sync>>,
+}
+
+struct FakePlatform {
+    state: Mutex<FakeState>,
+    permissions: Mutex<Permissions>,
+    elements: Vec<RawElement>,
+    focus: Mutex<Focus>,
+}
+
+impl FakePlatform {
+    fn new(elements: Vec<RawElement>) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::default(),
+            permissions: Mutex::new(Permissions { screen_capture: true, control: true }),
+            elements,
+            focus: Mutex::new(Focus { app: Some("Mail".into()), ..Focus::default() }),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, FakeState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn did(&self) -> Vec<Did> {
+        self.lock().did.clone()
+    }
+
+    fn injected(&self) -> Vec<OsInput> {
+        self.did().into_iter().filter_map(|d| if let Did::Inject(input) = d { Some(input) } else { None }).collect()
+    }
+
+    /// A changed screen, as the OS would deliver it.
+    fn change_screen(&self) {
+        let receiver = self.lock().receiver.clone();
+        if let Some(receiver) = receiver {
+            receiver.receive(Arc::new(FakeFrame::new()));
+        }
+    }
+
+    /// The person's own input, as the platform's watch would report it.
+    fn person(&self, input: PersonInput) {
+        let report = self.lock().person.clone();
+        if let Some(report) = report {
+            report(input);
+        }
+    }
+
+    fn is_watching(&self) -> bool {
+        self.lock().person.is_some()
+    }
+
+    fn react_to_input(&self, reaction: impl Fn(&OsInput) + Send + Sync + 'static) {
+        self.lock().on_inject = Some(Arc::new(reaction));
+    }
+}
+
+struct FakeCapture(Arc<FakePlatform>);
+
+impl CaptureStream for FakeCapture {}
+
+impl Drop for FakeCapture {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        state.receiver = None;
+        state.did.push(Did::StopCapture);
+    }
+}
+
+struct FakeWatch(Arc<FakePlatform>);
+
+impl PersonWatch for FakeWatch {}
+
+impl Drop for FakeWatch {
+    fn drop(&mut self) {
+        self.0.lock().person = None;
+    }
+}
+
+/// `Platform` for an `Arc<FakePlatform>`, so captures and watches can point back at it.
+struct Shared(Arc<FakePlatform>);
+
+impl Platform for Shared {
+    fn permissions(&self) -> Permissions {
+        *self.0.permissions.lock().unwrap()
+    }
+
+    fn request_permission(&self, _: Permission) {}
+
+    fn display(&self) -> Result<Display> {
+        Ok(DISPLAY)
+    }
+
+    fn start_capture(&self, _: &Display, frames: Arc<dyn FrameReceiver>) -> Result<Box<dyn CaptureStream>> {
+        {
+            let mut state = self.0.lock();
+            state.receiver = Some(Arc::clone(&frames));
+            state.did.push(Did::StartCapture);
+        }
+        frames.receive(Arc::new(FakeFrame::new()));
+        Ok(Box::new(FakeCapture(Arc::clone(&self.0))))
+    }
+
+    fn inject(&self, events: &[OsInput]) -> Result<()> {
+        for event in events {
+            let reaction = {
+                let mut state = self.0.lock();
+                state.did.push(Did::Inject(event.clone()));
+                state.on_inject.clone()
+            };
+            if let Some(reaction) = reaction {
+                reaction(event);
+            }
+        }
+        Ok(())
+    }
+
+    fn foreground(&self, _: &Display, limit: usize) -> Result<Foreground> {
+        let elements = self.0.elements.iter().take(limit).cloned().collect();
+        Ok(Foreground { app: Some("Mail".into()), title: Some("Inbox".into()), elements })
+    }
+
+    fn focus(&self) -> Result<Focus> {
+        Ok(self.0.focus.lock().unwrap().clone())
+    }
+
+    fn open(&self, target: &OpenTarget) -> Result<()> {
+        self.0.lock().did.push(Did::Open(target.clone()));
+        Ok(())
+    }
+
+    fn watch_person(&self, report: Arc<dyn Fn(PersonInput) + Send + Sync>) -> Result<Box<dyn PersonWatch>> {
+        self.0.lock().person = Some(report);
+        Ok(Box::new(FakeWatch(Arc::clone(&self.0))))
+    }
+}
+
+struct FakeFrame {
+    bgra: Vec<u8>,
+}
+
+impl FakeFrame {
+    fn new() -> Self {
+        Self { bgra: vec![200; (DISPLAY.size.width * DISPLAY.size.height * 4) as usize] }
+    }
+}
+
+impl CapturedFrame for FakeFrame {
+    fn frame(&self) -> Frame<'_> {
+        let PxSize { width, height } = DISPLAY.size;
+        Frame { width, height, stride: width as usize * 4, bgra: &self.bgra, dirty: None }
+    }
+}
+
+// ---------------------------------------------------------------- fake overlay
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    Allow,
+    Refuse,
+    /// Keeps the question open until it is withdrawn.
+    Never,
+}
+
+struct FakeOverlay {
+    answer: Answer,
+    questions: Mutex<Vec<Question>>,
+    open_reply: Mutex<Option<ConfirmReply>>,
+    withdrawn: AtomicUsize,
+    stop_all: AtomicUsize,
+    shown: Mutex<Vec<(String, Vec<OsRect>)>>,
+}
+
+impl FakeOverlay {
+    fn new(answer: Answer) -> Arc<Self> {
+        Arc::new(Self {
+            answer,
+            questions: Mutex::default(),
+            open_reply: Mutex::default(),
+            withdrawn: AtomicUsize::new(0),
+            stop_all: AtomicUsize::new(0),
+            shown: Mutex::default(),
+        })
+    }
+
+    fn questions(&self) -> Vec<Question> {
+        self.questions.lock().unwrap().clone()
+    }
+}
+
+impl Overlay for FakeOverlay {
+    fn show(&self, text: &str, marks: &[OsRect]) {
+        self.shown.lock().unwrap().push((text.to_owned(), marks.to_vec()));
+    }
+
+    fn ask(&self, question: Question, reply: ConfirmReply) {
+        self.questions.lock().unwrap().push(question);
+        match self.answer {
+            Answer::Allow => reply.allow(),
+            Answer::Refuse => reply.refuse(),
+            Answer::Never => *self.open_reply.lock().unwrap() = Some(reply),
+        }
+    }
+
+    fn withdraw_question(&self) {
+        self.open_reply.lock().unwrap().take();
+        self.withdrawn.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn stop_all_sessions(&self) {
+        self.stop_all.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn sessions_changed(&self, _: &[SessionInfo]) {}
+}
+
+// ---------------------------------------------------------------- helpers
+
+fn button(label: &str, x: f64) -> RawElement {
+    RawElement { role: Role::Button, label: label.into(), value: None, focused: false, frame: OsRect { x, y: 2.0, w: 6.0, h: 4.0 } }
+}
+
+/// Element 1 "OK" and element 2 "Send", both on the display.
+fn mail_window() -> Vec<RawElement> {
+    vec![button("OK", 2.0), button("Send", 12.0)]
+}
+
+struct Setup {
+    platform: Arc<FakePlatform>,
+    overlay: Arc<FakeOverlay>,
+    host: Arc<DesktopHost>,
+}
+
+fn setup(answer: Answer) -> Setup {
+    let platform = FakePlatform::new(mail_window());
+    let overlay = FakeOverlay::new(answer);
+    let feed = |p| ScreenFeed::with_linger(p, Duration::from_millis(50));
+    let host = DesktopHost::with_platform(Arc::new(Shared(Arc::clone(&platform))), Arc::clone(&overlay) as _, feed, TIMING);
+    Setup { platform, overlay, host: Arc::new(host) }
+}
+
+impl Setup {
+    fn call(&self, call: Call) -> agenthub_core::Result<CallAnswer> {
+        self.host.call(call, CancelToken::new())
+    }
+
+    fn look(&self) -> ScreenAnswer {
+        screen(self.call(Call::Look { edge: 32 }).expect("look works"))
+    }
+
+    fn act(&self, actions: Vec<Action>) -> agenthub_core::Result<CallAnswer> {
+        self.act_confirming(actions, None)
+    }
+
+    fn act_confirming(&self, actions: Vec<Action>, confirm: Option<&str>) -> agenthub_core::Result<CallAnswer> {
+        self.call(Call::Act { edge: 32, actions, confirm: confirm.map(Into::into) })
+    }
+
+    /// Runs `call` on another thread, like core's worker, with a token the test controls.
+    fn call_in_background(&self, call: Call) -> (CancelToken, thread::JoinHandle<agenthub_core::Result<CallAnswer>>) {
+        let cancel = CancelToken::new();
+        let (host, token) = (Arc::clone(&self.host), cancel.clone());
+        (cancel, thread::spawn(move || host.call(call, token)))
+    }
+}
+
+fn screen(answer: CallAnswer) -> ScreenAnswer {
+    match answer {
+        CallAnswer::Screen(screen) => screen,
+        other => panic!("expected a screen answer, got {other:?}"),
+    }
+}
+
+fn click(at: Target) -> Action {
+    Action::Click { at, button: MouseButton::Left, count: 1 }
+}
+
+fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + PROMPTLY;
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn agent_session() -> SessionInfo {
+    SessionInfo { id: 1, from: "Agent".into(), kind: SessionKind::Agent }
+}
+
+// ---------------------------------------------------------------- look and act
+
+#[test]
+fn look_answers_with_a_picture_and_the_elements_in_screen_pixels() {
+    let setup = setup(Answer::Allow);
+    let answer = setup.look();
+    assert_eq!((answer.screen.width, answer.screen.height), (64, 40));
+    assert_eq!((answer.picture.width, answer.picture.height), (32, 20));
+    assert_eq!(answer.app.as_deref(), Some("Mail"));
+    let ids: Vec<(u32, Option<&str>, i32, u32)> = answer.elements.iter().map(|e| (e.id, e.label.as_deref(), e.x, e.w)).collect();
+    assert_eq!(ids, vec![(1, Some("OK"), 4, 12), (2, Some("Send"), 24, 12)]);
+}
+
+#[test]
+fn act_runs_every_step_in_order() {
+    let setup = setup(Answer::Allow);
+    setup.look();
+    let actions = vec![
+        click(Target::Element(1)),
+        Action::Type { text: "hi".into() },
+        Action::Key { keys: "ctrl+a".into() },
+        Action::Open { target: "https://example.com".into() },
+    ];
+    screen(setup.act(actions).expect("act works"));
+    let ok = OsPoint { x: 5.0, y: 4.0 };
+    let did: Vec<Did> = setup.platform.did().into_iter().filter(|d| !matches!(d, Did::StartCapture | Did::StopCapture)).collect();
+    assert_eq!(
+        did,
+        vec![
+            Did::Inject(OsInput::Move(ok)),
+            Did::Inject(OsInput::Button { at: ok, button: MouseButton::Left, down: true, clicks: 1 }),
+            Did::Inject(OsInput::Button { at: ok, button: MouseButton::Left, down: false, clicks: 1 }),
+            Did::Inject(OsInput::Text("hi".into())),
+            Did::Inject(OsInput::Key { key: KeyCode::ControlLeft, down: true }),
+            Did::Inject(OsInput::Key { key: KeyCode::KeyA, down: true }),
+            Did::Inject(OsInput::Key { key: KeyCode::KeyA, down: false }),
+            Did::Inject(OsInput::Key { key: KeyCode::ControlLeft, down: false }),
+            Did::Open(OpenTarget::parse("https://example.com").unwrap()),
+        ]
+    );
+}
+
+#[test]
+fn act_answers_only_after_the_screen_stopped_changing() {
+    let setup = setup(Answer::Allow);
+    let changing_for = Duration::from_millis(150);
+    let last_change = Arc::new(Mutex::new(None::<Instant>));
+    let (platform, last) = (Arc::clone(&setup.platform), Arc::clone(&last_change));
+    setup.platform.react_to_input(move |_| {
+        let (platform, last) = (Arc::clone(&platform), Arc::clone(&last));
+        thread::spawn(move || {
+            let start = Instant::now();
+            while start.elapsed() < changing_for {
+                platform.change_screen();
+                *last.lock().unwrap() = Some(Instant::now());
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+    });
+    let started = Instant::now();
+    let answer = screen(setup.act(vec![Action::Move { at: Target::Point { x: 10, y: 10 } }]).unwrap());
+    let answered = Instant::now();
+    let last_change = last_change.lock().unwrap().expect("the screen changed");
+    assert!(last_change.duration_since(started) >= changing_for - Duration::from_millis(20), "the act answered while the screen still changed");
+    assert!(answered.duration_since(last_change) >= SETTLE.quiet, "answered {:?} after the last change", answered.duration_since(last_change));
+    assert_eq!(answer.note, None);
+}
+
+#[test]
+fn act_stops_waiting_for_a_screen_that_keeps_changing_and_says_so() {
+    let setup = setup(Answer::Allow);
+    let platform = Arc::clone(&setup.platform);
+    let stop = Arc::new(AtomicUsize::new(0));
+    let stop_changes = Arc::clone(&stop);
+    let changes = thread::spawn(move || {
+        while stop_changes.load(Ordering::SeqCst) == 0 {
+            platform.change_screen();
+            thread::sleep(Duration::from_millis(10));
+        }
+    });
+    let started = Instant::now();
+    let answer = screen(setup.act(vec![Action::Move { at: Target::Point { x: 1, y: 1 } }]).unwrap());
+    stop.store(1, Ordering::SeqCst);
+    changes.join().unwrap();
+    assert!(started.elapsed() >= SETTLE.longest && started.elapsed() < PROMPTLY, "answered after {:?}", started.elapsed());
+    assert!(answer.note.unwrap().contains("still changing"));
+}
+
+#[test]
+fn a_cancelled_act_stops_at_once_and_runs_nothing_more() {
+    let setup = setup(Answer::Allow);
+    let (cancel, call) = setup.call_in_background(Call::Act {
+        edge: 32,
+        actions: vec![Action::Type { text: "a".into() }, Action::Wait { ms: 5000 }, Action::Type { text: "b".into() }],
+        confirm: None,
+    });
+    wait_until("the first step ran", || !setup.platform.injected().is_empty());
+    let cancelled_at = Instant::now();
+    cancel.cancel();
+    assert_eq!(call.join().unwrap(), Err(agenthub_core::Error::Cancelled));
+    assert!(cancelled_at.elapsed() < Duration::from_millis(500));
+    assert_eq!(setup.platform.injected(), vec![OsInput::Text("a".into())]);
+}
+
+#[test]
+fn the_person_moving_the_mouse_takes_over_and_nothing_stays_pressed() {
+    let setup = setup(Answer::Allow);
+    let platform = Arc::clone(&setup.platform);
+    setup.platform.react_to_input(move |input| {
+        if matches!(input, OsInput::Button { down: true, .. }) {
+            platform.person(PersonInput::MouseMoved);
+        }
+    });
+    let drag = Action::Drag { at: Target::Point { x: 0, y: 0 }, to_x: 30, to_y: 30 };
+    let result = setup.act(vec![drag, Action::Type { text: "never".into() }]);
+    let message = result.unwrap_err().to_string();
+    assert!(message.contains(&StopReason::PersonMoved.to_string()), "{message}");
+    let injected = setup.platform.injected();
+    assert!(!injected.contains(&OsInput::Text("never".into())));
+    assert_eq!(
+        injected.last(),
+        Some(&OsInput::Button { at: OsPoint { x: 0.0, y: 0.0 }, button: MouseButton::Left, down: false, clicks: 1 })
+    );
+    assert!(!setup.platform.is_watching(), "the watch ends with the act when no session needs it");
+}
+
+#[test]
+fn a_key_pressed_by_the_person_during_a_wait_takes_over() {
+    let setup = setup(Answer::Allow);
+    let (_, call) = setup.call_in_background(Call::Act { edge: 32, actions: vec![Action::Wait { ms: 5000 }], confirm: None });
+    wait_until("the act watches the person", || setup.platform.is_watching());
+    setup.platform.person(PersonInput::KeyDown(KeyKind::Other));
+    let message = call.join().unwrap().unwrap_err().to_string();
+    assert!(message.contains(&StopReason::PersonTyped.to_string()), "{message}");
+}
+
+#[test]
+fn escape_twice_stops_the_running_act_and_every_session() {
+    let setup = setup(Answer::Allow);
+    setup.host.session_changed(&[agent_session()]);
+    let (_, call) = setup.call_in_background(Call::Act { edge: 32, actions: vec![Action::Wait { ms: 5000 }], confirm: None });
+    wait_until("the act runs", || setup.platform.did().contains(&Did::StartCapture));
+    setup.platform.person(PersonInput::KeyDown(KeyKind::Escape));
+    setup.platform.person(PersonInput::KeyDown(KeyKind::Escape));
+    assert!(call.join().unwrap().is_err());
+    assert_eq!(setup.overlay.stop_all.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn escape_twice_between_calls_still_stops_every_session() {
+    let setup = setup(Answer::Allow);
+    setup.host.session_changed(&[agent_session()]);
+    setup.platform.person(PersonInput::KeyDown(KeyKind::Escape));
+    assert_eq!(setup.overlay.stop_all.load(Ordering::SeqCst), 0, "one Escape is not enough");
+    setup.platform.person(PersonInput::KeyDown(KeyKind::Escape));
+    assert_eq!(setup.overlay.stop_all.load(Ordering::SeqCst), 1);
+    setup.host.session_changed(&[]);
+    assert!(!setup.platform.is_watching());
+}
+
+#[test]
+fn escape_then_another_key_then_escape_is_not_twice() {
+    let setup = setup(Answer::Allow);
+    setup.host.session_changed(&[agent_session()]);
+    for input in [KeyKind::Escape, KeyKind::Other, KeyKind::Escape] {
+        setup.platform.person(PersonInput::KeyDown(input));
+    }
+    assert_eq!(setup.overlay.stop_all.load(Ordering::SeqCst), 0);
+}
+
+// ---------------------------------------------------------------- confirmation
+
+#[test]
+fn a_refused_confirmation_means_nothing_ran() {
+    let setup = setup(Answer::Refuse);
+    setup.look();
+    let result = setup.act_confirming(
+        vec![Action::Type { text: "Hello".into() }, click(Target::Element(2)), Action::Open { target: "Notes".into() }],
+        Some("Send the reply to Ann"),
+    );
+    assert!(result.unwrap_err().to_string().contains("did not allow"));
+    assert_eq!(setup.platform.injected(), Vec::<OsInput>::new());
+    assert!(!setup.platform.did().iter().any(|d| matches!(d, Did::Open(_))));
+    assert_eq!(
+        setup.overlay.questions(),
+        vec![Question::Act {
+            device_sees: vec!["Press \u{201c}Send\u{201d} in Mail".into()],
+            agent_says: Some("Send the reply to Ann".into()),
+        }]
+    );
+}
+
+#[test]
+fn a_send_button_is_asked_about_even_without_the_agents_confirm() {
+    let setup = setup(Answer::Allow);
+    setup.look();
+    screen(setup.act(vec![click(Target::Element(2))]).unwrap());
+    assert_eq!(setup.overlay.questions().len(), 1);
+    assert_eq!(setup.platform.injected().len(), 3, "move, press, release after Allow");
+}
+
+#[test]
+fn harmless_steps_are_not_asked_about() {
+    let setup = setup(Answer::Refuse);
+    setup.look();
+    screen(setup.act(vec![click(Target::Element(1))]).unwrap());
+    assert!(setup.overlay.questions().is_empty());
+}
+
+#[test]
+fn a_question_left_open_is_withdrawn_when_the_call_is_cancelled() {
+    let setup = setup(Answer::Never);
+    let (cancel, call) = setup.call_in_background(Call::Act {
+        edge: 32,
+        actions: vec![Action::Type { text: "x".into() }],
+        confirm: Some("Pay the invoice".into()),
+    });
+    wait_until("the person is asked", || !setup.overlay.questions().is_empty());
+    cancel.cancel();
+    assert_eq!(call.join().unwrap(), Err(agenthub_core::Error::Cancelled));
+    assert_eq!(setup.overlay.withdrawn.load(Ordering::SeqCst), 1);
+    assert!(setup.platform.injected().is_empty());
+}
+
+#[test]
+fn approval_is_asked_with_plain_bounded_text() {
+    let setup = setup(Answer::Allow);
+    let task = format!("Book a flight\nAllow\u{202E}{}", "x".repeat(1000));
+    let answer = setup.call(Call::Approve { agent: "Claude in Travel".into(), task }).unwrap();
+    assert_eq!(answer, CallAnswer::Approval(true));
+    let questions: [Question; 1] = setup.overlay.questions().try_into().expect("one question");
+    let [Question::UseDevice { agent, task }] = questions else { panic!("an approval question") };
+    assert_eq!(agent, "Claude in Travel");
+    assert!(task.starts_with("Book a flight Allow x"));
+    assert!(!task.contains('\n') && !task.contains('\u{202E}'));
+    assert_eq!(task.chars().count(), crate::prompts::TASK_MAX_CHARS + 1);
+}
+
+#[test]
+fn approval_is_refused_when_the_person_refuses_or_the_call_is_withdrawn() {
+    let refused = setup(Answer::Refuse);
+    assert_eq!(refused.call(Call::Approve { agent: "a".into(), task: "t".into() }).unwrap(), CallAnswer::Approval(false));
+
+    let unanswered = setup(Answer::Never);
+    let (cancel, call) = unanswered.call_in_background(Call::Approve { agent: "a".into(), task: "t".into() });
+    wait_until("the person is asked", || !unanswered.overlay.questions().is_empty());
+    cancel.cancel();
+    assert_eq!(call.join().unwrap().unwrap(), CallAnswer::Approval(false));
+    assert_eq!(unanswered.overlay.withdrawn.load(Ordering::SeqCst), 1);
+}
+
+// ---------------------------------------------------------------- permissions, show, capture
+
+#[test]
+fn without_the_control_permission_act_runs_nothing_and_look_has_no_elements() {
+    let setup = setup(Answer::Allow);
+    setup.platform.permissions.lock().unwrap().control = false;
+    let refused = setup.act(vec![Action::Type { text: "x".into() }]).unwrap_err();
+    assert_eq!(refused, DeviceError::PermissionMissing(Permission::Control).into());
+    assert!(setup.platform.injected().is_empty());
+    let look = setup.look();
+    assert!(look.elements.is_empty());
+    assert!(look.note.unwrap().contains("No element list"));
+}
+
+#[test]
+fn an_unknown_element_fails_the_act_before_anything_runs() {
+    let setup = setup(Answer::Allow);
+    setup.look();
+    let result = setup.act(vec![Action::Type { text: "x".into() }, click(Target::Element(7))]);
+    assert_eq!(result.unwrap_err(), DeviceError::UnknownElement(7).into());
+    assert!(setup.platform.injected().is_empty());
+}
+
+#[test]
+fn show_frames_elements_and_rectangles_in_os_units() {
+    let setup = setup(Answer::Allow);
+    setup.look();
+    let answer = setup.call(Call::Show { text: "Here".into(), marks: vec![Mark::Element(2), Mark::Rect { x: 10, y: 20, w: 4, h: 6 }] });
+    assert_eq!(answer.unwrap(), CallAnswer::Shown);
+    let shown = setup.overlay.shown.lock().unwrap().clone();
+    assert_eq!(
+        shown,
+        vec![("Here".to_owned(), vec![OsRect { x: 12.0, y: 2.0, w: 6.0, h: 4.0 }, OsRect { x: 5.0, y: 10.0, w: 2.0, h: 3.0 }])]
+    );
+}
+
+#[test]
+fn the_capture_stops_a_while_after_the_last_call() {
+    let setup = setup(Answer::Allow);
+    setup.look();
+    wait_until("the capture stopped", || setup.platform.did().contains(&Did::StopCapture));
+}
+
+#[test]
+fn viewer_input_is_injected_in_os_units_with_double_click_counts() {
+    use agenthub_core::host::InputEvent;
+    let setup = setup(Answer::Allow);
+    let press = |down| if down { InputEvent::Down { x: 20, y: 10, button: MouseButton::Left } } else { InputEvent::Up { x: 20, y: 10, button: MouseButton::Left } };
+    setup.host.input(&[press(true), press(false), press(true), press(false), InputEvent::Key { code: "KeyQ".into(), down: true }]).unwrap();
+    let at = OsPoint { x: 10.0, y: 5.0 };
+    assert_eq!(
+        setup.platform.injected(),
+        vec![
+            OsInput::Button { at, button: MouseButton::Left, down: true, clicks: 1 },
+            OsInput::Button { at, button: MouseButton::Left, down: false, clicks: 1 },
+            OsInput::Button { at, button: MouseButton::Left, down: true, clicks: 2 },
+            OsInput::Button { at, button: MouseButton::Left, down: false, clicks: 2 },
+            OsInput::Key { key: KeyCode::KeyQ, down: true },
+        ]
+    );
+}

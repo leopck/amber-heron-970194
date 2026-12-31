@@ -1,0 +1,5 @@
+PRODUCT_NAME = AgentHubUITests
+PRODUCT_BUNDLE_IDENTIFIER = $(AGENTHUB_BUNDLE_ID).uitests
+GENERATE_INFOPLIST_FILE = YES
+TEST_TARGET_NAME = AgentHub
+LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/Frameworks @loader_path/Frameworks

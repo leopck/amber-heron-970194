@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Runs on the emulator that .github/workflows/android.yml starts: the end-to-end tests against the AgentHub stand-in
+# (client/ci/standin, reached from the emulator at 10.0.2.2), with screenshots, then the scroll benchmark.
+# Usage: emulator-tests.sh <directory with the APKs> <results directory>
+set -euo pipefail
+
+apks=$1
+out=$2
+APP=com.agenthub.android
+SERVER=http://10.0.2.2:8787
+ACCOUNT=(-e username person -e password standin-password)
+mkdir -p "$out"
+
+# `am instrument` exits 0 even when tests fail; its report ends in "OK (n tests)" only when all passed.
+instrument() {
+  local name=$1
+  shift
+  adb shell am instrument -w -r "$@" | tee "$out/$name.txt"
+  grep -q '^OK (' "$out/$name.txt"
+}
+
+adb wait-for-device
+# shellcheck disable=SC2016 # expanded by the emulator's shell, not here
+adb shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 1; done'
+status=0
+
+adb install -r -g "$apks/agenthub-debug.apk"
+adb install -r "$apks/agenthub-e2e.apk"
+adb logcat -c
+instrument e2e -e server "$SERVER" "${ACCOUNT[@]}" "$APP.test/androidx.test.runner.AndroidJUnitRunner" || status=1
+adb pull "/sdcard/Android/data/$APP/files/screenshots" "$out/" || status=1
+adb logcat -d >"$out/logcat-e2e.txt"
+adb uninstall "$APP.test"
+adb uninstall "$APP"
+
+adb install -r -g "$apks/agenthub-benchmark.apk"
+adb install -r "$apks/scroll-benchmark.apk"
+# An emulator's frame times say little about a phone; the run shows the benchmark works and catches big regressions.
+instrument benchmark -e androidx.benchmark.suppressErrors EMULATOR -e server "$SERVER" "${ACCOUNT[@]}" \
+  "$APP.macrobenchmark/androidx.test.runner.AndroidJUnitRunner" || status=1
+adb pull "/sdcard/Android/media/$APP.macrobenchmark" "$out/benchmark" || status=1
+
+exit "$status"

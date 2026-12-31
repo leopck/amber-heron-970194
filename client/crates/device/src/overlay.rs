@@ -1,0 +1,64 @@
+use std::sync::mpsc::{self, Receiver, SyncSender};
+
+use agenthub_core::host::SessionInfo;
+
+use crate::geometry::OsRect;
+
+/// What the person sees of agents and viewers on this device. crates/desktop implements it with click-through
+/// windows above everything else. Positions are OS units: on macOS global points from the top left of the main
+/// display, on Windows virtual-desktop pixels.
+pub trait Overlay: Send + Sync {
+    /// Shows `text` near the frames `marks` until the next `show`; an empty text and no marks hide it.
+    fn show(&self, text: &str, marks: &[OsRect]);
+
+    /// Asks the person `question`, with [`crate::prompts::ALLOW`] and [`crate::prompts::REFUSE`] (the default). Answer through
+    /// `reply`, from any thread; dropping it, closing the question or no answer counts as Refuse. Every text in it is
+    /// already one plain line of bounded length; show the agent's own words visibly apart from the device's.
+    fn ask(&self, question: Question, reply: ConfirmReply);
+
+    /// Takes the open question away unanswered: the call was withdrawn or the person stopped the agent.
+    fn withdraw_question(&self);
+
+    /// The person pressed Esc twice: end every agent and control session on this device.
+    fn stop_all_sessions(&self);
+
+    /// Who is watching or controlling this device now, for the visible indicator. Empty: nobody.
+    fn sessions_changed(&self, sessions: &[SessionInfo]);
+}
+
+/// Something only the person at the device may decide. Headings and titles are in [`crate::prompts`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Question {
+    /// An agent's `act` is about to run: Allow runs every step, Refuse none. Title [`crate::prompts::ACT_TITLE`].
+    Act {
+        /// What the device itself recognised in the steps, under [`crate::prompts::DEVICE_SEES_HEADING`]; may be empty.
+        device_sees: Vec<String>,
+        /// The agent's own description, under [`crate::prompts::AGENT_SAYS_HEADING`].
+        agent_says: Option<String>,
+    },
+    /// An agent in a chat asks once per run to use this device. Title [`crate::prompts::APPROVE_TITLE`].
+    UseDevice { agent: String, task: String },
+}
+
+/// The person's answer to one [`Overlay::ask`].
+pub struct ConfirmReply(SyncSender<bool>);
+
+impl ConfirmReply {
+    pub(crate) fn new() -> (Self, Receiver<bool>) {
+        let (send, receive) = mpsc::sync_channel(1);
+        (Self(send), receive)
+    }
+
+    pub fn allow(self) {
+        self.answer(true);
+    }
+
+    pub fn refuse(self) {
+        self.answer(false);
+    }
+
+    fn answer(self, allowed: bool) {
+        // The call may already be over (withdrawn), and then nobody waits for the answer any more.
+        let _ = self.0.send(allowed);
+    }
+}

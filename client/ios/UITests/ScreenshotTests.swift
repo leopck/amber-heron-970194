@@ -1,0 +1,76 @@
+import XCTest
+
+/// Walks through the app against a running AgentHub (the stand-in in client/ci, or a local server) and keeps a
+/// screenshot of every screen. The server and login come from the environment; xcodebuild passes variables prefixed
+/// with TEST_RUNNER_ on to the test, e.g. TEST_RUNNER_AGENTHUB_SERVER=http://localhost:8787.
+final class ScreenshotTests: XCTestCase {
+    private var app: XCUIApplication!
+
+    override func setUpWithError() throws {
+        continueAfterFailure = false
+        let environment = ProcessInfo.processInfo.environment
+        guard let server = environment["AGENTHUB_SERVER"], let username = environment["AGENTHUB_USERNAME"],
+              let password = environment["AGENTHUB_PASSWORD"] else {
+            throw XCTSkip("Set TEST_RUNNER_AGENTHUB_SERVER, TEST_RUNNER_AGENTHUB_USERNAME and TEST_RUNNER_AGENTHUB_PASSWORD")
+        }
+        app = XCUIApplication()
+        app.launchArguments = ["-AgentHubResetLogin", "YES"]
+        app.launch()
+        signIn(server: server, username: username, password: password)
+    }
+
+    func testScreens() throws {
+        let projects = app.descendants(matching: .any)["projects"]
+        XCTAssertTrue(projects.waitForExistence(timeout: 20), "the projects list appears after signing in")
+        snapshot("1-projects")
+
+        app.buttons["Demo"].firstMatch.tap()
+        app.buttons["Welcome"].firstMatch.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["question-card"].waitForExistence(timeout: 15),
+                      "the conversation with a question shows the question card")
+        snapshot("2-question")
+
+        goBackToConversations()
+        app.buttons["Long conversation"].firstMatch.tap()
+        let chat = app.collectionViews["chat"]
+        XCTAssertTrue(chat.waitForExistence(timeout: 15))
+        chat.swipeDown(velocity: .fast)
+        chat.swipeDown(velocity: .fast)
+        snapshot("3-long-conversation")
+
+        app.buttons["Devices"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["Stand-in desktop"].waitForExistence(timeout: 15), "the stand-in desktop is listed")
+        snapshot("4-devices")
+
+        app.staticTexts["Stand-in desktop"].tap()
+        XCTAssertTrue(app.otherElements["Remote screen"].waitForExistence(timeout: 15), "the remote screen opens")
+        sleep(1)
+        app.otherElements["Remote screen"].tap()
+        snapshot("5-remote-screen")
+    }
+
+    private func signIn(server: String, username: String, password: String) {
+        let serverField = app.textFields["server"]
+        XCTAssertTrue(serverField.waitForExistence(timeout: 20), "the sign-in screen appears")
+        serverField.tap()
+        serverField.typeText(server)
+        app.textFields["username"].tap()
+        app.textFields["username"].typeText(username)
+        app.secureTextFields["password"].tap()
+        app.secureTextFields["password"].typeText(password)
+        snapshot("0-sign-in")
+        app.buttons["sign-in"].tap()
+    }
+
+    private func goBackToConversations() {
+        let back = app.navigationBars.buttons.element(boundBy: 0)
+        if UIDevice.current.userInterfaceIdiom == .phone, back.exists { back.tap() }
+    }
+
+    private func snapshot(_ name: String) {
+        let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        attachment.name = "\(UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone")-\(name)"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+}

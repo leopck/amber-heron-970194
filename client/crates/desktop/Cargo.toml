@@ -1,0 +1,34 @@
+[package]
+name = "agenthub"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "agenthub"
+path = "src/main.rs"
+
+[dependencies]
+agenthub-core.workspace = true
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["runtime_shaders", "font-kit"] }
+gpui-component = "=1.2.0"
+image = { version = "0.25", default-features = false }
+wry = "0.58"
+tray-icon = "0.29"
+global-hotkey = "0.7"
+thiserror = "2"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
+[features]
+# `--pictures <dir>`: the app saves pictures of its own window (rendered offscreen by gpui, no screen capture).
+window-pictures = ["gpui/test-support", "gpui_platform/test-support", "image/png"]

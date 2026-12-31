@@ -1,0 +1,9 @@
+PRODUCT_NAME = AgentHubBroadcast
+PRODUCT_BUNDLE_IDENTIFIER = $(AGENTHUB_BUNDLE_ID).broadcast
+INFOPLIST_FILE = Support/Broadcast-Info.plist
+GENERATE_INFOPLIST_FILE = YES
+INFOPLIST_KEY_CFBundleDisplayName = AgentHub
+CODE_SIGN_ENTITLEMENTS = Support/Broadcast.entitlements
+APPLICATION_EXTENSION_API_ONLY = YES
+SKIP_INSTALL = YES
+LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/Frameworks @executable_path/../../Frameworks
