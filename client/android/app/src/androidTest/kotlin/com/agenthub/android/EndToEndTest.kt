@@ -3,6 +3,8 @@ package com.agenthub.android
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.UiAutomation
 import android.content.Intent
+import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityManager
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -17,6 +19,7 @@ import androidx.test.uiautomator.Until
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import kotlin.math.abs
 import org.json.JSONObject
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -214,7 +217,10 @@ class EndToEndTest {
         SystemClock.sleep(1500)
         val phone = phoneId()
         val show = JSONObject().put("text", "Tap Allow to continue").put("marks", org.json.JSONArray())
-        call(phone, "show", show)
+        val shown = JSONObject(call(phone, "show", show)).getJSONObject("result")
+        assertTrue("the phone takes the agent's text: $shown", !shown.has("error"))
+        // `show` answers before the overlay is drawn.
+        assertTrue("the agent's text is drawn", screenShows(AGENT_SHOWS_ORANGE, timeoutMs = 3_000))
         screenshot("15-agent-shows")
         var answer: String? = null
         val approve = Thread {
@@ -231,7 +237,9 @@ class EndToEndTest {
      * System UI's own questions are guarded, its notification shade is not. Another app's screen-recording request
      * (here this test's own, which AgentHub's consent gate does not cover) shows System UI's dialog; an agent's tap on
      * its positive button is refused. What the dialog consists of goes to `systemui-dialog.txt` beside the pictures,
-     * since the rule rests on its button ids. Then a tap on a notification in the shade still works.
+     * since the rule rests on its button ids. Then a tap on a notification in the shade still works. The request comes
+     * from ScreenCaptureRequestActivity, which waits for its result (System UI closes the dialog at once otherwise) and
+     * covers AgentHub, whose own windows would refuse the tap for another reason.
      */
     @Test
     fun l_systemUiQuestionsAreGuardedAndTheShadeIsNot() {
@@ -243,8 +251,9 @@ class EndToEndTest {
         SystemClock.sleep(1500)
         val phone = phoneId()
 
-        val projection = instrumentation.targetContext.getSystemService(android.media.projection.MediaProjectionManager::class.java)
-        instrumentation.targetContext.startActivity(projection.createScreenCaptureIntent().addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        instrumentation.context.startActivity(
+            Intent(instrumentation.context, ScreenCaptureRequestActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
         val dialog = find(By.pkg("com.android.systemui").clickable(true), timeoutMs = 10_000)
         SystemClock.sleep(1000)
         val parts = device.findObjects(By.pkg("com.android.systemui"))
@@ -254,7 +263,10 @@ class EndToEndTest {
         val label = positive.text ?: positive.contentDescription
         val element = elementLabelled(look(phone), label) ?: throw AssertionError("The agent does not see \"$label\"")
         val tapped = act(phone, JSONObject().put("type", "click").put("element", element).put("button", "left").put("count", 1))
-        assertTrue("an agent's tap on System UI's \"$label\" is refused: $tapped", tapped.has("error"))
+        assertTrue(
+            "an agent's tap on System UI's \"$label\" is refused as a permission dialog: $tapped",
+            tapped.optString("error").contains("cannot answer Android's permission dialogs"),
+        )
         device.pressBack()
 
         post("/standin/notify", JSONObject().put("title", "Shade check").put("body", "A notification to tap"))
@@ -266,12 +278,37 @@ class EndToEndTest {
         device.pressBack()
     }
 
+    /**
+     * Typed control characters act as keys in a terminal (Esc sequences, Ctrl+C), so an agent's `type` holding one is
+     * refused before anything of the act runs: the Home key before it is not pressed either.
+     */
+    @Test
+    fun m_aControlCharacterInTypedTextRefusesTheWholeAct() {
+        startControlService()
+        home()
+        find(By.desc("Settings")).click()
+        val agents = find(By.res("settings-allow-agents"))
+        if (!agents.isChecked) agents.click()
+        SystemClock.sleep(1500)
+        val refused = act(
+            phoneId(),
+            JSONObject().put("type", "key").put("keys", "home"),
+            JSONObject().put("type", "type").put("text", "ls\u001b[A"),
+        )
+        assertTrue(
+            "the act is refused with the desktops' words: $refused",
+            refused.optString("error").contains("cannot type the control character '\\u{1b}': only text, line breaks and tabs can be typed"),
+        )
+        assertTrue("Home was not pressed", device.wait(Until.hasObject(By.res("settings-allow-agents")), 2_000))
+    }
+
     // ------------------------------------------------------------ helpers
 
     private fun look(phone: String): JSONObject = JSONObject(call(phone, "look", JSONObject().put("edge", 640))).getJSONObject("result")
 
-    private fun act(phone: String, action: JSONObject): JSONObject =
-        JSONObject(call(phone, "act", JSONObject().put("edge", 640).put("actions", org.json.JSONArray().put(action)))).getJSONObject("result")
+    private fun act(phone: String, vararg actions: JSONObject): JSONObject = JSONObject(
+        call(phone, "act", JSONObject().put("edge", 640).put("actions", org.json.JSONArray().apply { actions.forEach { put(it) } })),
+    ).getJSONObject("result")
 
     /** The id of the first element whose label contains `label`, or null. */
     private fun elementLabelled(screen: JSONObject, label: String?): Int? {
@@ -339,6 +376,29 @@ class EndToEndTest {
             check(SystemClock.uptimeMillis() < deadline) { "AgentHub's control service did not start" }
             SystemClock.sleep(200)
         }
+    }
+
+    /** Whether a picture of the screen holds `color` (give or take a little) within `timeoutMs`. */
+    private fun screenShows(color: Int, timeoutMs: Long): Boolean {
+        val file = File(instrumentation.targetContext.cacheDir, "screen-probe.png")
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        while (true) {
+            device.takeScreenshot(file)
+            val picture = BitmapFactory.decodeFile(file.path)
+            val pixels = IntArray(picture.width * picture.height).also { picture.getPixels(it, 0, picture.width, 0, 0, picture.width, picture.height) }
+            picture.recycle()
+            if (pixels.any { isNear(it, color) }) return true
+            if (SystemClock.uptimeMillis() >= deadline) return false
+            SystemClock.sleep(200)
+        }
+    }
+
+    private fun isNear(pixel: Int, color: Int): Boolean =
+        abs(Color.red(pixel) - Color.red(color)) <= 12 && abs(Color.green(pixel) - Color.green(color)) <= 12 && abs(Color.blue(pixel) - Color.blue(color)) <= 12
+
+    private companion object {
+        /** The heading above an agent's text (ControlOverlay's MarksView); nothing else on these screens has it. */
+        val AGENT_SHOWS_ORANGE = Color.rgb(255, 170, 0)
     }
 
     private fun desktopInputs(): Int = JSONObject(get("/standin/state")).getJSONArray("desktopInputs").length()

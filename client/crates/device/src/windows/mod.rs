@@ -55,7 +55,7 @@ mod platform {
 
     use crate::elements::RawElement;
     use crate::error::{DeviceError, Result};
-    use crate::geometry::{Display, OsPoint, PxSize};
+    use crate::geometry::{Display, DisplayId, OsPoint, PxSize};
     use crate::platform::{
         CaptureMethod, CaptureStream, Focus, Foreground, FrameReceiver, OpenTarget, OsInput,
         Permission, Permissions, PersonInput, PersonWatch, Platform,
@@ -137,6 +137,7 @@ mod platform {
                     height: bounds.height() as u32,
                 },
                 scale: PIXELS_PER_UNIT,
+                id: DisplayId(monitor.id),
             })
         }
 

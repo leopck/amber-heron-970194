@@ -60,9 +60,16 @@ pub struct PxSize {
     pub height: u32,
 }
 
-/// The display that is shared: where it lies among all displays and how many of its pixels make one OS unit.
+/// Which display the system means, stable while it stays connected: two equal displays swapped as the main one
+/// differ only in this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DisplayId(pub u64);
+
+/// The display that is shared: which one, where it lies among all displays and how many of its pixels make one OS
+/// unit.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Display {
+    pub id: DisplayId,
     /// Its top left corner in OS units.
     pub origin: OsPoint,
     /// Its size in pixels, which is also the size of the captured frames.
@@ -129,6 +136,7 @@ mod tests {
     use super::*;
 
     const RETINA_MAIN: Display = Display {
+        id: DisplayId(1),
         origin: OsPoint { x: 0.0, y: 0.0 },
         size: PxSize {
             width: 2880,
@@ -138,6 +146,7 @@ mod tests {
     };
     /// A plain monitor to the left of the main display and a bit higher.
     const LEFT_MONITOR: Display = Display {
+        id: DisplayId(1),
         origin: OsPoint {
             x: -1920.0,
             y: -200.0,
@@ -150,6 +159,7 @@ mod tests {
     };
     /// A Retina monitor above the main display.
     const ABOVE_RETINA: Display = Display {
+        id: DisplayId(1),
         origin: OsPoint {
             x: 100.0,
             y: -1117.0,

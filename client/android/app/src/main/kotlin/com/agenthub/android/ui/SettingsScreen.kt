@@ -82,8 +82,10 @@ fun SettingsScreen(core: CoreApi, navigation: Navigation) {
                     "shared, shows that it is shared the whole time, and you can stop it at once.",
                 style = MaterialTheme.typography.bodySmall,
             )
+            if (!allowControl) WhoCanUse()
             Toggle("Allow agents", allowAgents, "settings-allow-agents") { allowAgents = it; apply() }
             Text(Prompts.ALLOW_AGENTS_EXPLANATION, style = MaterialTheme.typography.bodySmall)
+            if (!allowAgents) WhoCanUse()
             HorizontalDivider()
 
             Text("AgentHub control (Accessibility)", style = MaterialTheme.typography.titleMedium)
@@ -119,6 +121,10 @@ fun SettingsScreen(core: CoreApi, navigation: Navigation) {
         }
     }
 }
+
+/** Before either switch is turned on: who else gains this phone with it (the desktop's WHO_CAN_USE). */
+@Composable
+private fun WhoCanUse() = Text(Prompts.WHO_CAN_USE, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
 
 @Composable
 private fun Toggle(label: String, checked: Boolean, tag: String, onChange: (Boolean) -> Unit) {

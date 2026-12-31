@@ -41,7 +41,7 @@ use crate::compare::changed_tiles;
 use crate::elements::Role;
 use crate::error::DeviceError;
 use crate::feed::{ScreenFeed, SettleRule};
-use crate::geometry::{Display, OsPoint, OsRect, PxRect};
+use crate::geometry::{Display, OsPoint, OsRect, PxPoint, PxRect};
 use crate::interrupt::Interrupt;
 use crate::keys::KeyCode;
 use crate::platform::{
@@ -431,7 +431,7 @@ fn changed_rectangles_are_frame_pixels_around_the_change_and_capture_stops_when_
 #[ignore = "needs a disposable Mac desktop; see the module documentation"]
 fn changed_rectangles_are_frame_pixels_at_double_scale() {
     require_disposable_mac();
-    let Some(_scaled) = DoubleScale::switch() else {
+    let Some(_scaled) = OtherMode::double_scale() else {
         report("no mode with two pixels per point on this display: Retina scaling could not be tested here".into());
         return;
     };
@@ -653,12 +653,31 @@ fn parse_ps_time(time: &str) -> Duration {
     })
 }
 
-/// The main display in a mode with two pixels per point, for this process only; macOS restores the mode when the
-/// process ends, and dropping this restores it at once.
-struct DoubleScale;
+/// The main display in another mode, for this process only; macOS restores the mode when the process ends, and
+/// dropping this restores it at once.
+struct OtherMode;
 
-impl DoubleScale {
-    fn switch() -> Option<Self> {
+impl OtherMode {
+    /// The largest mode with two pixels per point.
+    fn double_scale() -> Option<Self> {
+        Self::switch(|mode| {
+            CGDisplayMode::pixel_width(Some(mode)) == 2 * CGDisplayMode::width(Some(mode))
+        })
+    }
+
+    /// The largest mode whose pixel size differs from the current one.
+    fn other_size() -> Option<Self> {
+        let current = CGDisplayCopyDisplayMode(CGMainDisplayID())?;
+        let size = |mode: &CGDisplayMode| {
+            (
+                CGDisplayMode::pixel_width(Some(mode)),
+                CGDisplayMode::pixel_height(Some(mode)),
+            )
+        };
+        Self::switch(|mode| size(mode) != size(&current))
+    }
+
+    fn switch(wanted: impl Fn(&CGDisplayMode) -> bool) -> Option<Self> {
         let display = CGMainDisplayID();
         // SAFETY: the options dictionary holds a CFString key and a CFBoolean, as the call expects.
         let modes = unsafe {
@@ -672,8 +691,7 @@ impl DoubleScale {
             .filter_map(|i| {
                 // SAFETY: the array holds CGDisplayModes.
                 let mode = unsafe { modes.value_at_index(i).cast::<CGDisplayMode>().as_ref() }?;
-                (CGDisplayMode::pixel_width(Some(mode)) == 2 * CGDisplayMode::width(Some(mode)))
-                    .then_some(mode)
+                wanted(mode).then_some(mode)
             })
             .max_by_key(|mode| CGDisplayMode::pixel_width(Some(mode)))?;
         report(format!(
@@ -701,7 +719,7 @@ impl DoubleScale {
     }
 }
 
-impl Drop for DoubleScale {
+impl Drop for OtherMode {
     fn drop(&mut self) {
         CGRestorePermanentDisplayConfiguration();
     }
@@ -866,6 +884,87 @@ fn assert_nothing_runs_or_captures(feed: &ScreenFeed, window: &mut TestWindow, w
         0,
         "{when}: background threads still running"
     );
+}
+
+/// After the display changes size, a viewer's input is refused until a picture of the new size is out, and then lands
+/// in the new picture's pixels.
+#[test]
+#[ignore = "needs a disposable Mac desktop; see the module documentation"]
+fn viewer_input_waits_for_the_picture_of_a_changed_display() {
+    require_disposable_mac();
+    let window = TestWindow::open();
+    let platform: Arc<dyn Platform> =
+        Arc::new(MacPlatform::new(Box::new(Vec::new), Box::new(Vec::new)));
+    let feed = ScreenFeed::new(Arc::clone(&platform));
+    let sizes = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&sizes);
+    feed.start_viewer(FrameSink::from_fn(move |frame| {
+        seen.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((frame.width, frame.height));
+    }))
+    .expect("the capture starts");
+    let before = main_display().expect("the main display").size;
+    let Some(_other) = OtherMode::other_size() else {
+        report(
+            "no display mode of another size here: the display change could not be tested".into(),
+        );
+        feed.stop_viewer();
+        return;
+    };
+    let after = main_display().expect("the main display").size;
+    report(format!(
+        "display changed from {before:?} to {after:?} pixels"
+    ));
+    assert!(
+        matches!(feed.display_for_input(), Err(DeviceError::DisplayChanged)),
+        "input is refused right after the change"
+    );
+    let deadline = Instant::now() + WAIT;
+    let new_size = (after.width, after.height);
+    while !sizes
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&new_size)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "no picture of the new size reached the viewer"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let display = feed
+        .display_for_input()
+        .expect("input is let through once the new picture is out");
+    assert_eq!(display.size, after);
+    let pad_os = window.frame("pad");
+    let pad = display
+        .rect_to_px(pad_os)
+        .expect("the pad is on the main display");
+    let at = PxPoint {
+        x: pad.x + pad.w as i32 / 2,
+        y: pad.y + pad.h as i32 / 2,
+    };
+    platform
+        .inject(&[OsInput::Button {
+            at: display.to_os(at),
+            button: MouseButton::Left,
+            down: true,
+            clicks: 1,
+        }])
+        .expect("the press is posted");
+    platform
+        .inject(&[OsInput::Button {
+            at: display.to_os(at),
+            button: MouseButton::Left,
+            down: false,
+            clicks: 1,
+        }])
+        .expect("the release is posted");
+    let down = window.next("down");
+    assert_near(&down["x"], pad_os.w / 2.0, "click x in the pad");
+    assert_near(&down["y"], pad_os.h / 2.0, "click y in the pad");
+    feed.stop_viewer();
 }
 
 // ---------------------------------------------------------------- input
@@ -1437,7 +1536,7 @@ fn separate_pictures_of_a_still_screen_match_the_stream() {
 }
 
 /// The pictures taken apart from the stream so far, full and small, and the stalls reported.
-fn pictures_taken() -> [u32; 3] {
+pub(super) fn pictures_taken() -> [u32; 3] {
     [
         &PICTURES_TAKEN.full,
         &PICTURES_TAKEN.small,

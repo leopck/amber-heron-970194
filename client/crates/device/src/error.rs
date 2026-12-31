@@ -15,6 +15,8 @@ pub enum StopReason {
     PersonTyped,
     #[error("the person pressed Esc twice to stop the agent")]
     EscapeTwice,
+    #[error("the person stopped sharing the screen")]
+    SharingStopped,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -27,6 +29,10 @@ pub enum DeviceError {
     UnknownElement(u32),
     #[error("unknown key {0:?}")]
     UnknownKey(String),
+    #[error(
+        "cannot type the control character {0:?}: only text, line breaks and tabs can be typed; send keys with `key`"
+    )]
+    ControlCharacter(char),
     #[error("cannot open {0:?}: only an app name or an http(s) address")]
     BadOpenTarget(String),
     #[error("no app called {0:?} is installed")]
@@ -41,6 +47,10 @@ pub enum DeviceError {
     Stopped(StopReason),
     #[error("no picture of the screen arrived within {0:?}")]
     NoPicture(Duration),
+    #[error("the shared display changed (another monitor or resolution); look again before acting")]
+    DisplayChanged,
+    #[error("the screen is not being shared now")]
+    NotShared,
     /// The system would not let input or reading through, e.g. into an app running as administrator or on the
     /// lock screen.
     #[error("{0}")]

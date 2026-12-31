@@ -1090,6 +1090,215 @@ fn latency_from_a_screen_change_and_from_input_to_the_captured_frame() {
     );
 }
 
+/// Sets the primary display to `width` × `height` for this session only, as a person would in Display settings.
+fn set_resolution(width: u32, height: u32) {
+    use windows::Win32::Graphics::Gdi::{
+        CDS_TYPE, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL, DM_PELSHEIGHT,
+        DM_PELSWIDTH, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
+    };
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    // SAFETY: `mode` is a properly sized DEVMODEW, read and then passed back to Windows.
+    unsafe {
+        EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut mode)
+            .ok()
+            .expect("the current mode can be read");
+        mode.dmPelsWidth = width;
+        mode.dmPelsHeight = height;
+        mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+        let changed =
+            ChangeDisplaySettingsExW(PCWSTR::null(), Some(&mode), None, CDS_TYPE(0), None);
+        assert_eq!(
+            changed, DISP_CHANGE_SUCCESSFUL,
+            "the display driver refused {width}x{height}"
+        );
+    }
+}
+
+/// Puts the display back to 1920 × 1080 however the test ends, so later tests see the size they expect.
+struct RestoreResolution;
+
+impl Drop for RestoreResolution {
+    fn drop(&mut self) {
+        set_resolution(1920, 1080);
+    }
+}
+
+#[test]
+#[ignore = "needs a Windows desktop; see the module documentation"]
+fn after_a_resolution_change_the_display_and_the_captured_frames_follow() {
+    let _limit = TimeLimit::new(
+        "after_a_resolution_change_the_display_and_the_captured_frames_follow",
+        TEST_LIMIT,
+    );
+    require_disposable_machine();
+    let _pixels = PhysicalPixels::enter();
+    let recorder = FrameRecorder::start();
+    let before = primary_monitor().expect("a primary display").bounds;
+    let _restore = RestoreResolution;
+    step("changing the resolution to 1280x720");
+    set_resolution(1280, 720);
+    let after = primary_monitor().expect("a primary display").bounds;
+    println!(
+        "primary display {}x{} → {}x{}",
+        before.width(),
+        before.height(),
+        after.width(),
+        after.height()
+    );
+    assert_eq!((after.width(), after.height()), (1280, 720));
+    let platform = super::WindowsPlatform::new().expect("the platform starts");
+    let display = crate::platform::Platform::display(&platform).expect("the display is read");
+    assert_eq!(
+        (display.size.width, display.size.height, display.scale),
+        (1280, 720, 1.0)
+    );
+    step("waiting for a whole frame of the new size");
+    let whole_new_frame = || {
+        let frames = recorder
+            .frames
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        frames.iter().any(|f| {
+            (f.width, f.height) == (1280, 720)
+                && f.changed
+                    == [PixelRect {
+                        left: 0,
+                        top: 0,
+                        right: 1280,
+                        bottom: 720,
+                    }]
+        })
+    };
+    assert!(
+        eventually(whole_new_frame),
+        "no whole 1280x720 frame after the change; capture method {}",
+        recorder.capture.method()
+    );
+}
+
+/// An overlay that shows nothing and never has the keyboard, for driving `DesktopHost` as a viewer would.
+struct QuietOverlay;
+
+impl crate::overlay::Overlay for QuietOverlay {
+    fn show(&self, _text: &str, _marks: &[OsRect]) {}
+    fn ask(&self, _question: crate::overlay::Question, _reply: crate::overlay::ConfirmReply) {}
+    fn withdraw_question(&self) {}
+    fn agents_stopped(&self, _reason: crate::error::StopReason) {}
+    fn viewers_lost(&self) {
+        println!("the device ended the viewers' sessions: the capture was lost for good");
+    }
+    fn sessions_changed(&self, _sessions: &[agenthub_core::host::SessionInfo]) {}
+    fn excluded_windows(&self) -> Vec<u32> {
+        Vec::new()
+    }
+    fn pass_through_windows(&self) -> Vec<u32> {
+        Vec::new()
+    }
+    fn has_keyboard(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+#[ignore = "needs a Windows desktop; see the module documentation"]
+fn a_viewer_is_refused_after_a_resolution_change_until_the_new_picture_is_out_and_then_lands_right()
+{
+    use agenthub_core::host::{DeviceHost, FrameSink, InputEvent, MouseButton as WireButton};
+    let _limit = TimeLimit::new(
+        "a_viewer_is_refused_after_a_resolution_change_until_the_new_picture_is_out_and_then_lands_right",
+        TEST_LIMIT,
+    );
+    let window = TestWindow::open();
+    let host = crate::DesktopHost::new(Arc::new(QuietOverlay)).expect("the device host starts");
+    let sizes = Arc::new(Mutex::new(Vec::<(u32, u32)>::new()));
+    let sink = Arc::clone(&sizes);
+    host.start_capture(FrameSink::from_fn(move |frame| {
+        sink.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((frame.width, frame.height))
+    }))
+    .expect("the viewer's capture starts");
+    assert!(
+        eventually(|| sizes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&(1920, 1080))),
+        "no 1920x1080 picture"
+    );
+    let _restore = RestoreResolution;
+    step("changing the resolution to 1280x720");
+    set_resolution(1280, 720);
+    let probe = [InputEvent::Move { x: 5, y: 5 }];
+    let refused = host.input(&probe);
+    println!("input right after the change: {refused:?}");
+    assert!(
+        refused.is_err(),
+        "input right after the change went through"
+    );
+    step("waiting for the first 1280x720 picture to reach the viewer");
+    // Each input lets the device notice the change; a viewer sends input all the time.
+    let mut last = refused;
+    let new_picture = eventually(|| {
+        last = host.input(&probe);
+        sizes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&(1280, 720))
+    });
+    let seen = sizes
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .rev()
+        .take(5)
+        .copied()
+        .collect::<Vec<_>>();
+    assert!(
+        new_picture,
+        "no 1280x720 picture after the change; last input: {last:?}; newest picture sizes {seen:?}"
+    );
+    assert!(
+        eventually(|| host.input(&probe).is_ok()),
+        "input still refused after the new picture went out: {:?}",
+        host.input(&probe)
+    );
+    step("clicking the text field where the new picture shows it and typing");
+    let _pixels = PhysicalPixels::enter();
+    let screen = primary_monitor().expect("a primary display").bounds;
+    let field = window.rect(window.field);
+    let (x, y) = (
+        field.left + field.width() / 2 - screen.left,
+        field.top + field.height() / 2 - screen.top,
+    );
+    let click = [
+        InputEvent::Move { x, y },
+        InputEvent::Down {
+            x,
+            y,
+            button: WireButton::Left,
+        },
+        InputEvent::Up {
+            x,
+            y,
+            button: WireButton::Left,
+        },
+        InputEvent::Text {
+            text: "after".into(),
+        },
+    ];
+    host.input(&click)
+        .expect("the viewer's click and text go in");
+    assert!(
+        eventually(|| window.text(window.field).ends_with("after")),
+        "field holds {:?}",
+        window.text(window.field)
+    );
+    host.stop_capture();
+}
+
 #[test]
 #[ignore = "needs a Windows desktop; see the module documentation"]
 fn the_start_menu_lists_notepad() {
