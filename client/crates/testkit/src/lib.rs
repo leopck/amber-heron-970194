@@ -48,32 +48,55 @@ echo "fake claude: no real runs in tests" >&2; exit 1
 pub struct Server {
     pub dir: PathBuf,
     pub port: u16,
-    child: Child,
+    child: Option<Child>,
     log: Arc<Mutex<String>>,
+    extra_env: Vec<(String, String)>,
 }
 
 impl Server {
     pub fn start() -> Server {
-        let root = repo_root();
+        Self::start_with_env(&[])
+    }
+
+    /// A server with `extra` environment variables, applied after the defaults (so they override them).
+    pub fn start_with_env(extra: &[(&str, &str)]) -> Server {
         let dir = std::env::temp_dir().join(format!("agenthub-core-test-{}-{}", std::process::id(), free_port()));
-        let (data, bin) = (dir.join("data"), dir.join("bin"));
-        std::fs::create_dir_all(&data).unwrap();
-        std::fs::create_dir_all(&bin).unwrap();
-        let claude = bin.join("claude");
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let claude = dir.join("bin/claude");
         std::fs::write(&claude, FAKE_CLAUDE).unwrap();
         std::fs::set_permissions(&claude, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        let port = free_port();
-        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
-        let mut child = Command::new(node())
+        let extra_env = extra.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let mut server = Server { dir, port: free_port(), child: None, log: Arc::default(), extra_env };
+        server.start_again();
+        server
+    }
+
+    /// Stops the server at once, as a crash would; its data and port stay for [`Server::start_again`].
+    pub fn kill(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// Starts the server (again) with the same data, port and environment, and waits until it is healthy.
+    pub fn start_again(&mut self) {
+        assert!(self.child.is_none(), "the server is running");
+        let root = repo_root();
+        let data = self.dir.join("data");
+        let path = format!("{}:{}", self.dir.join("bin").display(), std::env::var("PATH").unwrap_or_default());
+        let mut command = Command::new(node());
+        command
             .arg(root.join("tests/e2e/mock/server.mjs"))
             .current_dir(root.join("server"))
             .env("PATH", path)
             .env("DATA_DIR", &data)
             .env("ATTACHMENTS_DIR", data.join("uploads"))
-            .env("PORT", port.to_string())
+            .env("PORT", self.port.to_string())
             .env("WEB_DIR", root.join("web/dist"))
             .env("SKILLS_DIR", root.join("agent-skills"))
-            .env("PLUGINS_DIR", dir.join("no-plugins"))
+            .env("PLUGINS_DIR", self.dir.join("no-plugins"))
             .env("APPS_DIR", root.join("apps"))
             .env("SESSION_SECRET", SESSION_SECRET)
             .env("N8N_INTERNAL_URL", "http://127.0.0.1:1")
@@ -88,16 +111,15 @@ impl Server {
             .env("ADMIN_PASSWORD", TEMP_PASSWORD)
             .env_remove("ANTHROPIC_API_KEY")
             .env_remove("OPENAI_API_KEY")
+            .envs(self.extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("node starts");
-        let log = Arc::new(Mutex::new(String::new()));
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().expect("node starts");
         for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)]
             .into_iter()
             .flatten()
         {
-            let log = log.clone();
+            let log = self.log.clone();
             std::thread::spawn(move || {
                 let mut pipe = pipe;
                 let mut buffer = [0u8; 4096];
@@ -109,9 +131,13 @@ impl Server {
                 }
             });
         }
-        let server = Server { dir, port, child, log };
-        server.wait_healthy();
-        server
+        self.child = Some(child);
+        self.wait_healthy();
+    }
+
+    /// The server's SQLite database (open it read-only to check what the server stored).
+    pub fn database(&self) -> PathBuf {
+        self.dir.join("data/agenthub.db")
     }
 
     fn wait_healthy(&self) {
@@ -141,17 +167,34 @@ impl Server {
 
     /// Cuts every open live-turn stream at the socket (tests/e2e/mock/server.mjs handles SIGUSR2).
     pub fn drop_streams(&self) {
-        let status = Command::new("kill").arg("-USR2").arg(self.child.id().to_string()).status().unwrap();
+        let child = self.child.as_ref().expect("the server is running");
+        let status = Command::new("kill").arg("-USR2").arg(child.id().to_string()).status().unwrap();
         assert!(status.success());
     }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.kill();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// HMAC-SHA256, as server/src/tokens.js signs run tokens.
+fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let mut block = [0u8; 64];
+    block[..key.len()].copy_from_slice(key);
+    let pad = |byte: u8| block.iter().map(|b| b ^ byte).collect::<Vec<u8>>();
+    let inner = Sha256::new().chain_update(pad(0x36)).chain_update(message).finalize();
+    Sha256::new().chain_update(pad(0x5c)).chain_update(inner).finalize().to_vec()
+}
+
+/// The token an agent run gets in its environment (`runToken` of server/src/tokens.js).
+pub fn run_token(project: &str, response: &str) -> String {
+    let signature = hmac_sha256(SESSION_SECRET.as_bytes(), format!("project-run:{project}:{response}").as_bytes());
+    let hex: String = signature.iter().map(|b| format!("{b:02x}")).collect();
+    format!("pt_{project}.{response}.{}", &hex[..40])
 }
 
 /// Events of one client, in order.

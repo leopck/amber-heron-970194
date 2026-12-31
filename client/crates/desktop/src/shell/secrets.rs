@@ -163,13 +163,6 @@ pub struct MemorySecretStore {
 }
 
 #[cfg(test)]
-impl MemorySecretStore {
-    pub fn keys(&self) -> Vec<String> {
-        self.values.lock().unwrap().keys().cloned().collect()
-    }
-}
-
-#[cfg(test)]
 impl SecretStore for MemorySecretStore {
     fn get(&self, key: &str) -> Result<Option<String>> {
         Ok(self.values.lock().unwrap().get(key).cloned())

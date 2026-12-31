@@ -7,4 +7,5 @@ description = "A real local AgentHub server for the clients' tests (dev-dependen
 
 [dependencies]
 agenthub-core.workspace = true
+sha2 = "0.10"
 url = "2"

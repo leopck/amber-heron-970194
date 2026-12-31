@@ -108,6 +108,7 @@ enum LocalNotifier {
     private static let rememberedCount = 200
 
     static func announce(_ notification: HubNotification) {
+        // Catch-ups after a reconnect repeat notifications; each one is shown once.
         guard !PushRegistrar.shared.pushEnabled, UIApplication.shared.applicationState != .active,
               !wasAnnounced(notification.id) else { return }
         let content = UNMutableNotificationContent()

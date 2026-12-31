@@ -30,6 +30,11 @@ use crate::platform::CaptureMethod;
 /// The pause before capture is tried again after Windows took it away (a full-screen game, a mode change, the secure
 /// desktop of an administrator prompt or the lock screen).
 const REOPEN_PAUSE: Duration = Duration::from_millis(250);
+/// The longest `Capture::start` waits for the graphics driver to open a capture.
+const OPEN_DEADLINE: Duration = Duration::from_secs(10);
+/// The longest dropping a capture waits for its thread; a thread stuck in the driver is left to end on its own, so
+/// stopping never hangs.
+const STOP_DEADLINE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureError {
@@ -53,6 +58,8 @@ pub enum CaptureError {
     Unavailable { duplication: Box<CaptureError>, graphics_capture: Box<CaptureError> },
     #[error("the capture thread could not start: {0}")]
     Thread(#[from] std::io::Error),
+    #[error("the graphics driver did not open a screen capture within {0:?}")]
+    OpenTimedOut(Duration),
 }
 
 impl CaptureError {
@@ -99,6 +106,8 @@ pub struct Capture {
     /// Set by the capture thread whenever it (re)opens: after an interruption it may land on the other method.
     method: Arc<Mutex<CaptureMethod>>,
     thread: Option<JoinHandle<()>>,
+    /// Disconnects when the capture thread ends.
+    ended: mpsc::Receiver<()>,
 }
 
 impl Capture {
@@ -108,16 +117,23 @@ impl Capture {
     pub fn start(on_frame: impl FnMut(&SourceFrame<'_>) + Send + 'static) -> Result<Self, CaptureError> {
         let stop = Arc::new(AtomicBool::new(false));
         let (opened_tx, opened_rx) = mpsc::sync_channel(1);
+        let (ended_tx, ended) = mpsc::channel::<()>();
         let thread_stop = Arc::clone(&stop);
-        let thread = std::thread::Builder::new()
-            .name("agenthub-capture".into())
-            .spawn(move || capture_thread(&thread_stop, opened_tx, on_frame))?;
-        let (method, thread) = match opened_rx.recv() {
-            Ok(Ok(method)) => (method, Some(thread)),
+        let thread = std::thread::Builder::new().name("agenthub-capture".into()).spawn(move || {
+            let _ended = ended_tx;
+            capture_thread(&thread_stop, opened_tx, on_frame);
+        })?;
+        let method = match opened_rx.recv_timeout(OPEN_DEADLINE) {
+            Ok(Ok(method)) => method,
             Ok(Err(error)) => return Err(error),
-            Err(mpsc::RecvError) => return Err(CaptureError::Lost),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // The thread stops by itself once the driver returns.
+                stop.store(true, Ordering::Relaxed);
+                return Err(CaptureError::OpenTimedOut(OPEN_DEADLINE));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(CaptureError::Lost),
         };
-        Ok(Self { stop, method, thread })
+        Ok(Self { stop, method, thread: Some(thread), ended })
     }
 
     /// How the screen is captured now.
@@ -129,7 +145,8 @@ impl Capture {
 impl Drop for Capture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
+        let ended = matches!(self.ended.recv_timeout(STOP_DEADLINE), Err(mpsc::RecvTimeoutError::Disconnected));
+        if let Some(thread) = self.thread.take().filter(|_| ended) {
             // A panic on the capture thread has already been reported by the panic hook; nothing is left to clean up.
             let _ = thread.join();
         }

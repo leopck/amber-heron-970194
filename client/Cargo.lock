@@ -178,6 +178,7 @@ name = "agenthub-testkit"
 version = "0.1.0"
 dependencies = [
  "agenthub-core",
+ "sha2 0.10.9",
  "url",
 ]
 
@@ -4701,6 +4702,7 @@ dependencies = [
  "libc",
  "objc2 0.6.5",
  "objc2-core-foundation",
+ "objc2-core-services",
 ]
 
 [[package]]

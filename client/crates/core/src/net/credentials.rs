@@ -13,6 +13,7 @@ pub(crate) const ACCESS_COOKIE: &str = "CF_Authorization";
 const SESSION_KEY: &str = "session";
 const ACCESS_KEY: &str = "cf-access";
 const AGENTS_STOP_KEY: &str = "agents-stop";
+const PUSH_CLEAR_KEY: &str = "push-clear";
 
 /// A cookie a web view needs to open the server's pages signed in.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +32,8 @@ pub(crate) struct Credentials {
     session: Mutex<Option<String>>,
     access: Mutex<Option<String>>,
     signed_in: watch::Sender<bool>,
+    /// Bumped whenever the Access cookie changes, so whatever waits for a new one goes on.
+    access_changes: watch::Sender<u64>,
 }
 
 impl Credentials {
@@ -38,7 +41,7 @@ impl Credentials {
         let session = secrets.get(SESSION_KEY)?;
         let access = secrets.get(ACCESS_KEY)?;
         let signed_in = watch::Sender::new(session.is_some());
-        Ok(Self { secrets, session: Mutex::new(session), access: Mutex::new(access), signed_in })
+        Ok(Self { secrets, session: Mutex::new(session), access: Mutex::new(access), signed_in, access_changes: watch::Sender::new(0) })
     }
 
     pub(crate) fn is_signed_in(&self) -> bool {
@@ -70,7 +73,13 @@ impl Credentials {
     pub(crate) fn set_access(&self, value: Option<&str>) -> Result<()> {
         store(&*self.secrets, ACCESS_KEY, value)?;
         *lock(&self.access) = value.map(str::to_string);
+        self.access_changes.send_modify(|n| *n += 1);
         Ok(())
+    }
+
+    /// Follows changes of the Access cookie.
+    pub(crate) fn watch_access(&self) -> watch::Receiver<u64> {
+        self.access_changes.subscribe()
     }
 
     /// Takes the session cookie out of a response's `Set-Cookie` headers: a new login, or a logout (empty value).
@@ -81,6 +90,25 @@ impl Credentials {
             }
         }
         Ok(())
+    }
+
+    /// The session cookie value now, to keep for after signing out (see `pending_push_clear`).
+    pub(crate) fn session_value(&self) -> Option<String> {
+        lock(&self.session).clone()
+    }
+
+    /// The `Cookie` header for a login that was signed out here but whose push registration the server still has.
+    pub(crate) fn pending_push_clear(&self) -> Result<Option<String>> {
+        let session = self.secrets.get(PUSH_CLEAR_KEY)?;
+        let access = lock(&self.access).clone();
+        Ok(session.map(|session| match access {
+            Some(access) => format!("{SESSION_COOKIE}={session}; {ACCESS_COOKIE}={access}"),
+            None => format!("{SESSION_COOKIE}={session}"),
+        }))
+    }
+
+    pub(crate) fn set_pending_push_clear(&self, session: Option<&str>) -> Result<()> {
+        store(&*self.secrets, PUSH_CLEAR_KEY, session)
     }
 
     /// A Stop of the agents that the server has not heard yet (see `device::stop`).

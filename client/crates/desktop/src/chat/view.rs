@@ -159,14 +159,26 @@ impl ChatView {
         }
     }
 
-    /// Bytes of new text let into the list for the frame drawn last; the shaping that frame did.
-    pub fn shaped_last_frame(&self) -> usize {
-        self.probe.last_shaped()
+    pub fn set_shaping_budget(&mut self, budget: ShapingBudget) {
+        self.budget = budget;
     }
 
-    /// Whether rows are still waiting to be let in.
-    pub fn has_incoming(&self) -> bool {
-        !self.incoming.is_empty()
+    /// For `--bench-scroll`: the bytes of newly loaded text the conversation's last drawn frame shaped, and how
+    /// long its render, layout and paint took. Each frame is reported once; `(0, None)` when it did not draw.
+    pub fn last_frame(&self) -> (usize, Option<std::time::Duration>) {
+        self.probe.take_last()
+    }
+
+    /// Whether the turns in view are all shown with their rows and nothing waits to be let in.
+    pub fn is_settled(&self) -> bool {
+        if !self.incoming.is_empty() {
+            return false;
+        }
+        if self.items.turn_count() == 0 {
+            return true;
+        }
+        let (first, last) = self.visible_turns();
+        (first..=last.min(self.items.turn_count() - 1)).all(|t| self.items.is_loaded(t))
     }
 
     pub fn item_count(&self) -> usize {

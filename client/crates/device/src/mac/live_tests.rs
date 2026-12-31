@@ -564,13 +564,12 @@ fn pointer_moves_reach_frames_with_rectangles_around_the_pointer() {
         injector
             .inject(&OsInput::Move(at))
             .expect("the pointer moves");
-        match recorder.wait_for(before, |_| true) {
-            None => problems.push(format!("step {step}: no frame after the pointer moved")),
-            Some(arrival) if changed_around(&arrival, pointer).is_none() => problems.push(format!(
-                "step {step}: the frame's changed rectangles {:?} miss the pointer at {pointer:?}",
-                arrival.dirty
-            )),
-            Some(_) => {}
+        // Other things change too (the menu bar clock), so any frame around the pointer counts.
+        if recorder.wait_for(before, |a| changed_around(a, pointer).is_some()).is_none() {
+            problems.push(format!(
+                "step {step}: no frame's changed rectangles reached the pointer at {pointer:?}; frames since: {:?}",
+                recorder.dirty_since(before)
+            ));
         }
     }
     report(format!(

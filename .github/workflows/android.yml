@@ -19,7 +19,7 @@ env:
   CARGO_NDK_VERSION: 4.1.2
   JAVA_VERSION: '21'
   MIN_SDK: '28'
-  EMULATOR_API: '37'
+  EMULATOR_API: '37.0'
 
 jobs:
   kit:
@@ -137,6 +137,34 @@ jobs:
         with: { name: agenthub-android-debug-apk, path: '${{ runner.temp }}/apks/agenthub-debug.apk', retention-days: 5, if-no-files-found: error }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: test-apks, path: '${{ runner.temp }}/apks', retention-days: 1, if-no-files-found: error }
+
+  oldest:
+    name: Starts on Android 9 (the oldest supported)
+    needs: app
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: test-apks, path: apks }
+      - name: Enable KVM for the emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Start the app on an Android 9 emulator
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 28
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: bash client/android/ci/start-smoke.sh apks "$RUNNER_TEMP/oldest-results"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: oldest-results, path: '${{ runner.temp }}/oldest-results', retention-days: 5 }
 
   emulator:
     name: Emulator (end-to-end with screenshots, scroll benchmark)

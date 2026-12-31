@@ -54,6 +54,46 @@ fn require_disposable_machine() {
 const TITLE: &str = "AgentHub device test";
 const SECRET: &str = "hunter2";
 
+/// What the running test is doing, for the message when it runs out of time.
+static STEP: Mutex<&str> = Mutex::new("starting");
+
+fn step(what: &'static str) {
+    *STEP.lock().unwrap_or_else(PoisonError::into_inner) = what;
+}
+
+/// Ends the whole test process with a message naming the test and its step when the test is not done within its limit,
+/// so a hang shows where it is instead of stalling the CI job. Dropped at the end of the test.
+struct TimeLimit {
+    done: Option<mpsc::Sender<()>>,
+}
+
+impl TimeLimit {
+    fn new(test: &'static str, limit: Duration) -> Self {
+        step("starting");
+        let (done, finished) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if let Err(mpsc::RecvTimeoutError::Timeout) = finished.recv_timeout(limit) {
+                let at = *STEP.lock().unwrap_or_else(PoisonError::into_inner);
+                eprintln!("live test {test} did not finish within {limit:?}; it was {at}");
+                std::process::exit(124);
+            }
+        });
+        Self { done: Some(done) }
+    }
+}
+
+impl Drop for TimeLimit {
+    fn drop(&mut self) {
+        // Dropping the sender ends the watchdog's wait before the limit.
+        self.done.take();
+    }
+}
+
+/// The limit for one live test: generous next to what each needs (a few seconds), short next to a CI step.
+const TEST_LIMIT: Duration = Duration::from_secs(60);
+/// How long the window process may take to show its window and report its controls.
+const WINDOW_START_LIMIT: Duration = Duration::from_secs(20);
+
 /// Polls `check` until it holds or `SETTLE` passed; input and drawing reach other threads asynchronously.
 fn eventually(mut check: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + SETTLE;
@@ -177,35 +217,62 @@ fn serve_test_window() {
     if std::env::var_os(SERVER_VARIABLE).is_none() {
         return;
     }
+    // The test that started this process kills it when done; if that test itself was ended, this process goes too.
+    std::thread::spawn(|| {
+        std::thread::sleep(3 * TEST_LIMIT);
+        std::process::exit(0);
+    });
     run_window(|c| {
         println!("{CONTROLS_LINE} {} {} {} {} {}", c.field, c.password, c.send, c.check, c.label);
     });
 }
 
+/// The controls from the window process's report. The report may follow the test harness's own "test … ... " on the
+/// same line, because the harness ends that line only when the test ends.
 fn parse_controls(line: &str) -> Option<Controls> {
-    let mut numbers = line.strip_prefix(CONTROLS_LINE)?.split_whitespace().map(str::parse::<isize>);
+    let (_, report) = line.split_once(CONTROLS_LINE)?;
+    let mut numbers = report.split_whitespace().map(str::parse::<isize>);
     let mut next = || numbers.next()?.ok();
     Some(Controls { field: next()?, password: next()?, send: next()?, check: next()?, label: next()? })
+}
+
+#[test]
+fn the_window_report_is_read_even_after_the_harness_line_start() {
+    let line = format!("test windows::live_tests::serve_test_window ... {CONTROLS_LINE} 1 2 3 4 5");
+    let controls = parse_controls(&line).expect("the report is found");
+    assert_eq!((controls.field, controls.password, controls.send, controls.check, controls.label), (1, 2, 3, 4, 5));
+    assert!(parse_controls("running 1 test").is_none());
+    assert!(parse_controls(&format!("{CONTROLS_LINE} 1 2 x")).is_none());
 }
 
 impl TestWindow {
     fn open() -> Self {
         require_disposable_machine();
+        step("starting the window process");
         let mut server = Command::new(std::env::current_exe().expect("this test binary"))
             .args(["windows::live_tests::serve_test_window", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
             .env(SERVER_VARIABLE, "1")
             .stdout(Stdio::piped())
             .spawn()
             .expect("the window process starts");
+        step("waiting for the window process to report its controls");
         let output = BufReader::new(server.stdout.take().expect("piped output"));
-        let controls = output
-            .lines()
-            .map_while(Result::ok)
-            .find_map(|line| parse_controls(&line))
-            .expect("the window process reports its controls");
+        let (found_tx, found) = mpsc::sync_channel(1);
+        // Read on a thread of its own: a window process that never reports must not block the test past its limit.
+        std::thread::spawn(move || {
+            for line in output.lines().map_while(Result::ok) {
+                println!("window process: {line}");
+                if let Some(controls) = parse_controls(&line) {
+                    let _ = found_tx.send(controls);
+                }
+            }
+        });
+        let controls = found.recv_timeout(WINDOW_START_LIMIT).expect("the window process reports its controls");
         let test_window = Self { server, controls };
+        step("clicking the test window to bring it to the front");
         // Clicking the window makes it the foreground window even when its process was not allowed to take focus.
         test_window.click(test_window.field);
+        step("running the test's own steps");
         test_window
     }
 
@@ -255,6 +322,7 @@ impl Drop for TestWindow {
 #[test]
 #[ignore = "needs a Windows desktop; see the module documentation"]
 fn input_into_a_window_of_this_process_is_refused() {
+    let _limit = TimeLimit::new("input_into_a_window_of_this_process_is_refused", TEST_LIMIT);
     require_disposable_machine();
     let (opened_tx, opened_rx) = mpsc::sync_channel(1);
     let thread = std::thread::spawn(move || {
@@ -282,6 +350,7 @@ fn input_into_a_window_of_this_process_is_refused() {
 #[test]
 #[ignore = "needs a Windows desktop; see the module documentation"]
 fn typed_text_and_keys_arrive_in_the_focused_field() {
+    let _limit = TimeLimit::new("typed_text_and_keys_arrive_in_the_focused_field", TEST_LIMIT);
     let window = TestWindow::open();
     window.click(window.field);
     inject(&[OsInput::Text("héllo 好 😀".into())]).expect("text is injected");
@@ -299,6 +368,7 @@ fn typed_text_and_keys_arrive_in_the_focused_field() {
 #[test]
 #[ignore = "needs a Windows desktop; see the module documentation"]
 fn ui_automation_lists_the_controls_and_never_a_password() {
+    let _limit = TimeLimit::new("ui_automation_lists_the_controls_and_never_a_password", TEST_LIMIT);
     let window = TestWindow::open();
     let _pixels = PhysicalPixels::enter();
     window.set_text(window.field, "visible text");
@@ -320,6 +390,7 @@ fn ui_automation_lists_the_controls_and_never_a_password() {
 #[test]
 #[ignore = "needs a Windows desktop; see the module documentation"]
 fn the_element_under_a_click_is_the_control_there_and_nothing_over_plain_text() {
+    let _limit = TimeLimit::new("the_element_under_a_click_is_the_control_there_and_nothing_over_plain_text", TEST_LIMIT);
     let window = TestWindow::open();
     let _pixels = PhysicalPixels::enter();
     let automation = Automation::default();
@@ -338,6 +409,7 @@ fn the_element_under_a_click_is_the_control_there_and_nothing_over_plain_text() 
 #[test]
 #[ignore = "needs a Windows desktop; see the module documentation"]
 fn focus_names_the_focused_button_and_this_executable() {
+    let _limit = TimeLimit::new("focus_names_the_focused_button_and_this_executable", TEST_LIMIT);
     let window = TestWindow::open();
     window.click(window.send);
     let automation = Automation::default();
@@ -393,6 +465,7 @@ fn observe_mouse(during: impl FnOnce()) -> Vec<SeenMouseEvent> {
 #[test]
 #[ignore = "needs a Windows desktop; see the module documentation"]
 fn injected_mouse_events_reach_hooks_flagged_and_marked() {
+    let _limit = TimeLimit::new("injected_mouse_events_reach_hooks_flagged_and_marked", TEST_LIMIT);
     let window = TestWindow::open();
     let _pixels = PhysicalPixels::enter();
     let at = window.centre(window.password);
@@ -406,6 +479,7 @@ fn injected_mouse_events_reach_hooks_flagged_and_marked() {
 #[test]
 #[ignore = "needs a Windows desktop; see the module documentation"]
 fn the_watch_ignores_our_own_input_and_reports_anyone_elses() {
+    let _limit = TimeLimit::new("the_watch_ignores_our_own_input_and_reports_anyone_elses", TEST_LIMIT);
     let window = TestWindow::open();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&seen);
@@ -443,6 +517,7 @@ struct FrameRecorder {
 
 impl FrameRecorder {
     fn start() -> Self {
+        step("opening screen capture");
         let frames = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&frames);
         let capture = Capture::start(move |frame| {
@@ -452,7 +527,9 @@ impl FrameRecorder {
         .expect("screen capture opens");
         println!("capture method: {}", capture.method());
         let recorder = Self { frames, capture };
+        step("waiting for the first captured frame");
         assert!(eventually(|| recorder.count() > 0), "no first frame");
+        step("running the test's own steps");
         recorder
     }
 
@@ -505,6 +582,7 @@ const SAMPLE_PAUSE: Duration = Duration::from_millis(150);
 #[test]
 #[ignore = "needs a Windows desktop; see the module documentation"]
 fn capture_delivers_the_whole_screen_first_and_then_what_changed() {
+    let _limit = TimeLimit::new("capture_delivers_the_whole_screen_first_and_then_what_changed", TEST_LIMIT);
     let window = TestWindow::open();
     let _pixels = PhysicalPixels::enter();
     let screen = primary_monitor().expect("a primary display").bounds;
@@ -523,6 +601,8 @@ fn capture_delivers_the_whole_screen_first_and_then_what_changed() {
 #[test]
 #[ignore = "needs a Windows desktop; see the module documentation"]
 fn latency_from_a_screen_change_and_from_input_to_the_captured_frame() {
+    // Sixty samples of at most a few hundred milliseconds each.
+    let _limit = TimeLimit::new("latency_from_a_screen_change_and_from_input_to_the_captured_frame", 3 * TEST_LIMIT);
     let window = TestWindow::open();
     let _pixels = PhysicalPixels::enter();
     let recorder = FrameRecorder::start();
@@ -548,6 +628,7 @@ fn latency_from_a_screen_change_and_from_input_to_the_captured_frame() {
 #[test]
 #[ignore = "needs a Windows desktop; see the module documentation"]
 fn the_start_menu_lists_notepad() {
+    let _limit = TimeLimit::new("the_start_menu_lists_notepad", TEST_LIMIT);
     require_disposable_machine();
     let apps = super::apps::on_shell_thread(super::apps::installed_apps).expect("the Apps folder can be listed");
     let names: Vec<&str> = apps.iter().map(|app| app.name.as_str()).collect();

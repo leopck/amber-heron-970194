@@ -124,6 +124,12 @@ mod tests {
         Client::new(config, |_| {}).unwrap()
     }
 
+    /// Whether the login cookie is saved (core keeps other entries there too).
+    #[cfg(unix)]
+    fn has_login(secrets: &MemorySecretStore) -> bool {
+        secrets.get("session").unwrap().is_some()
+    }
+
     /// A client of a server address where nothing listens, with its own data directory.
     fn offline_client(name: &str, secrets: &Arc<MemorySecretStore>) -> (Client, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("agenthub-login-{name}-{}", std::process::id()));
@@ -153,7 +159,7 @@ mod tests {
             let first = client(&server, &secrets);
             assert_eq!(restore(&first).await, Ok(Restored::SignedOut));
             assert_eq!(sign_in(&first, ADMIN, "not-the-password").await, Err(LoginError::WrongPassword));
-            assert!(secrets.keys().is_empty(), "a refused login saves nothing");
+            assert!(!has_login(&secrets), "a refused login saves nothing");
 
             let SignedIn::MustChangePassword(user) = sign_in(&first, &format!(" {ADMIN} "), TEMP_PASSWORD).await.unwrap() else {
                 panic!("the seeded admin has a temporary password");
@@ -163,7 +169,7 @@ mod tests {
             assert_eq!(replace_temporary_password(&first, PASSWORD, "typo").await, Err(LoginError::PasswordsDiffer));
             let user = replace_temporary_password(&first, PASSWORD, PASSWORD).await.unwrap();
             assert!(!user.must_change_password);
-            assert_eq!(secrets.keys(), ["session"]);
+            assert!(has_login(&secrets));
             drop(first);
 
             let restarted = client(&server, &secrets);
@@ -174,7 +180,7 @@ mod tests {
             assert!(restarted.projects().await.is_ok());
 
             sign_out(&restarted).await.unwrap();
-            assert!(secrets.keys().is_empty(), "signing out forgets the saved login");
+            assert!(!has_login(&secrets), "signing out forgets the saved login");
             assert_eq!(restore(&restarted).await, Ok(Restored::SignedOut));
             assert!(matches!(sign_in(&restarted, ADMIN, TEMP_PASSWORD).await, Err(LoginError::WrongPassword)));
             assert_eq!(sign_in(&restarted, ADMIN, PASSWORD).await.map(|s| matches!(s, SignedIn::Ready(_))), Ok(true));
@@ -200,7 +206,7 @@ mod tests {
         secrets.set("session", "saved.cookie.value").unwrap();
         let (client, dir) = offline_client("offline", &secrets);
         assert_eq!(pollster::block_on(restore(&client)), Ok(Restored::Unchecked));
-        assert_eq!(secrets.keys(), ["session"], "an unreachable server does not cost the login");
+        assert!(has_login(&secrets), "an unreachable server does not cost the login");
         drop(client);
         std::fs::remove_dir_all(dir).ok();
     }

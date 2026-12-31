@@ -27,6 +27,23 @@ pub trait ImageLoader: Send + Sync + 'static {
     fn load(&self, url: SharedString, max_px: u32) -> LoadFuture;
 }
 
+/// Pictures fetched and decoded by the signed-in client (addresses on the server or on the web).
+pub struct ClientImages(pub agenthub_core::Client);
+
+impl ImageLoader for ClientImages {
+    fn load(&self, url: SharedString, max_px: u32) -> LoadFuture {
+        let client = self.0.clone();
+        Box::pin(async move {
+            let image = client
+                .image(&url, max_px, agenthub_core::api::PixelFormat::Bgra)
+                .await
+                .map_err(|e| LoadError(e.to_string()))?;
+            let image = Arc::unwrap_or_clone(image);
+            Ok(Decoded { width: image.width, height: image.height, bgra: image.pixels })
+        })
+    }
+}
+
 /// What a row shows for a picture.
 #[derive(Clone)]
 pub enum ImageState {

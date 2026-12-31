@@ -29,17 +29,27 @@ pub struct ShapingBudget {
     bytes_per_ms: f32,
     /// What a frame costs without new text: the part of a frame's time that is not shaping.
     base_ms: f32,
+    limited: bool,
 }
 
 impl Default for ShapingBudget {
     fn default() -> Self {
-        Self { bytes_per_ms: FIRST_GUESS_BYTES_PER_MS, base_ms: 1.0 }
+        Self { bytes_per_ms: FIRST_GUESS_BYTES_PER_MS, base_ms: 1.0, limited: true }
     }
 }
 
 impl ShapingBudget {
+    /// No limit: every loaded row is let in at once, as before shaping was spread over frames. For comparing in
+    /// `--bench-scroll`.
+    pub fn unbounded() -> Self {
+        Self { limited: false, ..Self::default() }
+    }
+
     /// Bytes of new text the next frame may shape.
     pub fn bytes(&self) -> usize {
+        if !self.limited {
+            return usize::MAX;
+        }
         ((self.bytes_per_ms * TARGET_MS) as usize).clamp(MIN_BYTES, MAX_BYTES)
     }
 
@@ -65,7 +75,7 @@ pub struct FrameProbe {
     started: Cell<Option<Instant>>,
     shaping: Cell<usize>,
     measured: Cell<Option<(usize, Duration)>>,
-    last_shaped: Cell<usize>,
+    last: Cell<(usize, Option<Duration>)>,
 }
 
 impl FrameProbe {
@@ -78,8 +88,9 @@ impl FrameProbe {
     /// The frame is painted.
     pub fn painted(&self) {
         if let Some(started) = self.started.take() {
-            self.measured.set(Some((self.shaping.get(), started.elapsed())));
-            self.last_shaped.set(self.shaping.get());
+            let took = started.elapsed();
+            self.measured.set(Some((self.shaping.get(), took)));
+            self.last.set((self.shaping.get(), Some(took)));
         }
     }
 
@@ -88,9 +99,9 @@ impl FrameProbe {
         self.measured.take()
     }
 
-    /// Bytes of new text the last painted frame shaped.
-    pub fn last_shaped(&self) -> usize {
-        self.last_shaped.get()
+    /// The new text the last painted frame shaped, in bytes, and how long it took; read once per frame.
+    pub fn take_last(&self) -> (usize, Option<Duration>) {
+        self.last.replace((0, None))
     }
 }
 

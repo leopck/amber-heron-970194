@@ -5,7 +5,8 @@
 use agenthub_core::{InputEvent, Platform};
 use gpui::{KeyDownEvent, Keystroke, Modifiers};
 
-/// The modifiers as keys of the controlled device, in the order they go down.
+/// The modifiers as keys of the controlled device. They go down in the order of [`MODIFIER_CODES`] and up in the
+/// reverse order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct RemoteModifiers {
     control: bool,
@@ -322,7 +323,7 @@ mod tests {
         let shift_cmd = Modifiers { shift: true, ..cmd() };
         keyboard.key_down(&down("z", None, shift_cmd));
         let released = keyboard.modifiers_changed(&Modifiers::default()).events;
-        assert_eq!(released, vec![key("KeyZ", false), key("ShiftLeft", false), key("MetaLeft", false)]);
+        assert_eq!(released, vec![key("KeyZ", false), key("MetaLeft", false), key("ShiftLeft", false)]);
     }
 
     #[test]

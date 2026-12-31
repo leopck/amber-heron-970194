@@ -123,10 +123,6 @@ impl RemoteScreenView {
         cx.notify();
     }
 
-    pub fn is_open(&self) -> bool {
-        matches!(self.session, Session::Open(_))
-    }
-
     fn source(&self) -> Option<&Arc<dyn ScreenSource>> {
         match &self.session {
             Session::Open(source) => Some(source),

@@ -27,6 +27,15 @@ pub struct AssistantBar {
     _subscriptions: Vec<Subscription>,
 }
 
+/// Whether the bar takes the keyboard when it opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarKeyboard {
+    /// Opened by the person (the shortcut, the tray): typing goes into the bar.
+    Take,
+    /// The window pictures: whatever the person types stays where it is.
+    Leave,
+}
+
 /// Opens the bar, or closes it when it is open.
 pub fn toggle(devices: &Entity<DevicesState>, cx: &mut App) {
     let assistant = devices.read(cx).assistant.clone();
@@ -34,8 +43,15 @@ pub fn toggle(devices: &Entity<DevicesState>, cx: &mut App) {
         assistant.update(cx, |assistant, cx| assistant.close_bar(cx));
         return;
     }
-    native::note_keyboard_owner();
-    let Some(opening) = open(devices.clone(), assistant.clone(), cx) else {
+    show(devices, BarKeyboard::Take, cx);
+}
+
+pub fn show(devices: &Entity<DevicesState>, keyboard: BarKeyboard, cx: &mut App) {
+    let assistant = devices.read(cx).assistant.clone();
+    if keyboard == BarKeyboard::Take {
+        native::note_keyboard_owner();
+    }
+    let Some(opening) = open(devices.clone(), assistant.clone(), keyboard, cx) else {
         log::error!("no display to show the assistant bar on");
         return;
     };
@@ -47,7 +63,12 @@ pub fn toggle(devices: &Entity<DevicesState>, cx: &mut App) {
     .detach();
 }
 
-fn open(devices: Entity<DevicesState>, assistant: Entity<AssistantState>, cx: &mut App) -> Option<Task<gpui::Result<WindowHandle<Root>>>> {
+fn open(
+    devices: Entity<DevicesState>,
+    assistant: Entity<AssistantState>,
+    keyboard: BarKeyboard,
+    cx: &mut App,
+) -> Option<Task<gpui::Result<WindowHandle<Root>>>> {
     let display = cx.primary_display()?;
     let screen = display.bounds();
     let bounds = Bounds {
@@ -57,7 +78,7 @@ fn open(devices: Entity<DevicesState>, assistant: Entity<AssistantState>, cx: &m
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: None,
-        focus: true,
+        focus: keyboard == BarKeyboard::Take,
         kind: WindowKind::PopUp,
         is_resizable: false,
         is_minimizable: false,

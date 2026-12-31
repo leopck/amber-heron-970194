@@ -15,6 +15,8 @@ use super::{Alert, NotifyError, Target};
 use crate::shell::registry;
 
 const APP_ID: &str = "AgentHub.Desktop";
+/// Every toast is in this group, so one can be withdrawn by its tag.
+const GROUP: &str = "agenthub";
 const APP_ID_KEY: &str = r"Software\Classes\AppUserModelId\AgentHub.Desktop";
 const DISPLAY_NAME: &str = "AgentHub";
 /// Windows reports a click only while its toast object lives; the newest ones are kept.
@@ -48,6 +50,7 @@ pub fn show(alert: &Alert) -> Result<(), NotifyError> {
     document.LoadXml(&HSTRING::from(toast_xml(alert))).map_err(|e| error("writing the toast", e))?;
     let toast = ToastNotification::CreateToastNotification(&document).map_err(|e| error("creating the toast", e))?;
     toast.SetTag(&HSTRING::from(tag(&alert.id))).map_err(|e| error("naming the toast", e))?;
+    toast.SetGroup(&HSTRING::from(GROUP)).map_err(|e| error("naming the toast", e))?;
     toast
         .Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(|_, args| {
             let arguments = args.as_ref().and_then(|a| a.cast::<ToastActivatedEventArgs>().ok()).and_then(|a| a.Arguments().ok());
@@ -62,6 +65,12 @@ pub fn show(alert: &Alert) -> Result<(), NotifyError> {
         .map_err(|e| error("showing the toast", e))?;
     keep(toast);
     Ok(())
+}
+
+pub fn withdraw(id: &str) -> Result<(), NotifyError> {
+    ToastNotificationManager::History()
+        .and_then(|history| history.RemoveGroupedTagWithId(&HSTRING::from(tag(id)), &HSTRING::from(GROUP), &HSTRING::from(APP_ID)))
+        .map_err(|e| error("withdrawing the toast", e))
 }
 
 fn send_click(target: Target) {

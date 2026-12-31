@@ -88,10 +88,12 @@ class CoreConnection(private val context: Context, private val settings: Setting
                 _hosting.value = HostingIndicator.of(event.sessions)
                 DeviceConnectionService.update(context)
             }
-            is CoreEvent.NotificationArrived ->
-                if (event.notification.conversationId == null || event.notification.conversationId != visibleConversation) {
+            // The same notification comes again when its status changes (read, answered, dismissed elsewhere).
+            is CoreEvent.NotificationArrived -> when {
+                event.notification.read -> Notifications.cancel(context, event.notification.id.hashCode())
+                event.notification.conversationId == null || event.notification.conversationId != visibleConversation ->
                     Notifications.post(context, event.notification)
-                }
+            }
             CoreEvent.SignedOut -> _signedIn.value = false
             else -> Unit
         }

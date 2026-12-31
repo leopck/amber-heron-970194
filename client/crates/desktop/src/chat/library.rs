@@ -14,6 +14,8 @@ use agenthub_core::{
 };
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, SharedString, Task};
 
+use crate::shell::{Session, session::ClientId};
+
 /// Waits this long after the last keystroke before searching.
 const SEARCH_DELAY: Duration = Duration::from_millis(250);
 
@@ -37,7 +39,7 @@ impl<T> Loadable<T> {
 /// What the library tells the open conversation.
 #[derive(Clone, Debug)]
 pub enum LibraryEvent {
-    Turn { conversation: String, turn: Arc<Turn>, change: TurnChange },
+    Turn { conversation: String, turn: Arc<Turn> },
     Conversation { id: String, change: ConversationChange },
     /// The conversation was deleted (here or elsewhere).
     Removed { id: String },
@@ -58,32 +60,37 @@ pub struct Library {
 
 impl EventEmitter<LibraryEvent> for Library {}
 
-/// The library of the current sign-in.
-struct CurrentLibrary(Entity<Library>);
+/// The library of the current sign-in, with the session client it belongs to.
+struct CurrentLibrary {
+    client: ClientId,
+    library: Entity<Library>,
+}
 
 impl Global for CurrentLibrary {}
 
 /// The library of the signed-in person, if someone is signed in.
 pub fn current(cx: &App) -> Option<Entity<Library>> {
-    cx.try_global::<CurrentLibrary>().map(|l| l.0.clone())
+    cx.try_global::<CurrentLibrary>().map(|l| l.library.clone())
 }
 
-/// Starts the library for a new sign-in's `client`, replacing the previous one.
-pub fn start(client: Client, cx: &mut App) -> Entity<Library> {
+/// Makes the library follow the session: a new one for each new sign-in's client, none while signed out.
+pub fn sync_with_session(cx: &mut App) -> Option<Entity<Library>> {
+    let Some((id, client)) = Session::client_id(cx).zip(Session::client(cx)) else {
+        if cx.has_global::<CurrentLibrary>() {
+            cx.remove_global::<CurrentLibrary>();
+        }
+        return None;
+    };
+    if let Some(current) = cx.try_global::<CurrentLibrary>().filter(|c| c.client == id) {
+        return Some(current.library.clone());
+    }
     let library = cx.new(|cx| {
         let mut library = Library::new(client);
         library.refresh_projects(cx);
         library
     });
-    cx.set_global(CurrentLibrary(library.clone()));
-    library
-}
-
-/// Drops the library when nobody is signed in any more.
-pub fn stop(cx: &mut App) {
-    if cx.has_global::<CurrentLibrary>() {
-        cx.remove_global::<CurrentLibrary>();
-    }
+    cx.set_global(CurrentLibrary { client: id, library: library.clone() });
+    Some(library)
 }
 
 /// A core event, on the UI thread.
@@ -172,6 +179,28 @@ impl Library {
         })
         .flatten()
         .find(|c| c.id == id)
+    }
+
+    /// Finds a conversation by id: among the lists loaded, else by listing every project's conversations.
+    pub fn locate(&mut self, id: &str, cx: &mut Context<Self>) -> Task<agenthub_core::Result<Option<Conversation>>> {
+        if let Some(found) = self.find_conversation(id) {
+            return Task::ready(Ok(Some(found.clone())));
+        }
+        let (client, id) = (self.client.clone(), id.to_owned());
+        cx.spawn(async move |this, cx| {
+            for project in client.projects().await? {
+                let list = client.conversations(&project.id).await?;
+                if let Some(found) = list.iter().find(|c| c.id == id).cloned() {
+                    this.update(cx, |this, cx| {
+                        this.conversations.insert(project.id.clone(), Loadable::Ready(list));
+                        this.reveal_project(&project.id, cx);
+                    })
+                    .ok();
+                    return Ok(Some(found));
+                }
+            }
+            Ok(None)
+        })
     }
 
     pub fn refresh_projects(&mut self, cx: &mut Context<Self>) {
@@ -295,7 +324,7 @@ impl Library {
                 {
                     self.refresh_conversations(&project, cx);
                 }
-                cx.emit(LibraryEvent::Turn { conversation: conversation.clone(), turn: turn.clone(), change: change.clone() });
+                cx.emit(LibraryEvent::Turn { conversation: conversation.clone(), turn: turn.clone() });
             }
             _ => {}
         }

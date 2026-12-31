@@ -10,7 +10,7 @@ use objc2::{
     runtime::{AnyObject, Bool, ProtocolObject},
 };
 use objc2_app_kit::NSApplication;
-use objc2_foundation::{NSBundle, NSDictionary, NSError, NSObject, NSObjectProtocol, NSString, ns_string};
+use objc2_foundation::{NSArray, NSBundle, NSDictionary, NSError, NSObject, NSObjectProtocol, NSString, ns_string};
 use objc2_user_notifications::{
     UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest, UNNotificationResponse,
     UNUserNotificationCenter, UNUserNotificationCenterDelegate,
@@ -115,6 +115,12 @@ fn add(center: &UNUserNotificationCenter, alert: &Alert) {
     unsafe { content.setUserInfo(&info) };
     let request = UNNotificationRequest::requestWithIdentifier_content_trigger(&NSString::from_str(&alert.id), &content, None);
     center.addNotificationRequest_withCompletionHandler(&request, None);
+}
+
+pub fn withdraw(id: &str) -> Result<(), NotifyError> {
+    let ids = NSArray::from_retained_slice(&[NSString::from_str(id)]);
+    center()?.removeDeliveredNotificationsWithIdentifiers(&ids);
+    Ok(())
 }
 
 pub fn set_badge(unread: u32) {

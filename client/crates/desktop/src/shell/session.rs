@@ -86,6 +86,14 @@ impl Session {
         cx.try_global::<Session>().map_or(0, |s| s.unread)
     }
 
+    /// Shows `phase` without a server, for `--shell-pictures`.
+    #[cfg(feature = "window-pictures")]
+    pub(super) fn show_for_pictures(phase: Phase, unread: u32, cx: &mut App) {
+        let session = cx.global_mut::<Session>();
+        session.phase = phase;
+        session.unread = unread;
+    }
+
     pub(super) fn set_unread(unread: u32, cx: &mut App) {
         if Session::unread(cx) != unread {
             cx.global_mut::<Session>().unread = unread;
@@ -276,24 +284,49 @@ pub(super) fn ended_by_server(cx: &mut App) {
     }
 }
 
-/// Fetches who is signed in and what the server offers (House, unread notifications), e.g. once back online.
+/// Whether a meta request is out, and whether another one is due when it returns.
+#[derive(Default)]
+struct MetaRefresh {
+    running: bool,
+    again: bool,
+}
+
+impl Global for MetaRefresh {}
+
+/// Fetches who is signed in and what the server offers (House, unread notifications), e.g. once back online or
+/// when a notification changed. Calls while a request is out make one more request afterwards, not one each.
 pub(super) fn refresh_meta(cx: &mut App) {
     let Some(client) = Session::client(cx) else { return };
+    let refresh = cx.default_global::<MetaRefresh>();
+    if refresh.running {
+        refresh.again = true;
+        return;
+    }
+    refresh.running = true;
     let id = cx.global::<Session>().client_id;
-    cx.spawn(async move |cx: &mut AsyncApp| match client.meta().await {
-        Ok(meta) => cx.update(|cx| {
-            if !Session::is_current(id, cx) {
-                return;
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let answer = client.meta().await;
+        cx.update(|cx| {
+            let again = std::mem::take(cx.global_mut::<MetaRefresh>());
+            match answer {
+                Ok(meta) if Session::is_current(id, cx) => apply_meta(meta, cx),
+                Ok(_) => {}
+                Err(e) => log::info!("reading the server's meta: {e}"),
             }
-            Session::set_unread(meta.unread_notifications, cx);
-            if let Phase::SignedIn { client, .. } = Session::phase(cx).clone() {
-                let user = meta.user.clone();
-                Session::set_phase(Phase::SignedIn { client, user, meta: Some(meta) }, cx);
+            if again.again {
+                refresh_meta(cx);
             }
-        }),
-        Err(e) => log::info!("reading the server's meta: {e}"),
+        });
     })
     .detach();
+}
+
+fn apply_meta(meta: Meta, cx: &mut App) {
+    Session::set_unread(meta.unread_notifications, cx);
+    if let Phase::SignedIn { client, .. } = Session::phase(cx).clone() {
+        let user = meta.user.clone();
+        Session::set_phase(Phase::SignedIn { client, user, meta: Some(meta) }, cx);
+    }
 }
 
 fn enter(phase: Phase, cx: &mut App) {

@@ -14,6 +14,19 @@ pub fn install(cx: &mut App) {
     .detach();
 }
 
+/// Closes every window after `delay`, the same way the person closing them would.
+pub fn close_windows_after(delay: std::time::Duration, cx: &mut App) {
+    cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+        cx.background_executor().timer(delay).await;
+        cx.update(|cx| {
+            for window in cx.windows() {
+                window.update(cx, |_, window, _| window.remove_window()).ok();
+            }
+        });
+    })
+    .detach();
+}
+
 /// Call before opening a window: the app comes back to the Dock and to the front.
 pub fn showing_window(cx: &mut App) {
     #[cfg(target_os = "macos")]

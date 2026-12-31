@@ -3,25 +3,37 @@
 
 pub mod access;
 pub mod address;
+pub mod autostart;
+pub mod house;
 pub mod icon;
+pub mod idle;
+pub mod inbox;
 pub mod login;
+pub mod notifications;
+pub mod notify;
+#[cfg(feature = "window-pictures")]
+pub mod pictures;
 pub mod preferences;
+#[cfg(windows)]
+mod registry;
 pub mod secrets;
 pub mod session;
+pub mod settings;
 pub mod signin;
 pub mod tray;
 pub mod webview;
 
-use std::path::PathBuf;
+use std::{path::PathBuf, rc::Rc};
 
-use agenthub_core::{ConnectionState, Event};
+use agenthub_core::{ConnectionState, Event, TurnChange};
 use gpui::{App, AsyncApp, Global, Task};
 use url::Url;
 
 use login::LoginError;
-use preferences::Preferences;
+use preferences::{DevicePreferences, Preferences};
 pub use session::Session;
 use session::ClientId;
+use tray::TrayAction;
 
 /// The app's own folder below the system's application-data folder.
 const APP_DIR: &str = "AgentHub";
@@ -34,6 +46,9 @@ pub struct Options {
     pub data_dir: Option<PathBuf>,
     /// `--background`: started at sign-in on Windows; stay in the tray.
     pub background: bool,
+    /// `--close-windows-after <seconds>`: closes every window after that time, as the person closing them would,
+    /// to measure the app idling in the menu bar or notification area.
+    pub close_windows_after: Option<std::time::Duration>,
 }
 
 /// Whether the main window should open now.
@@ -77,13 +92,37 @@ pub enum StartError {
     Preferences(#[from] preferences::PreferencesError),
 }
 
-/// Loads the preferences, restores the saved login and installs the tray icon and notifications.
+/// Loads the preferences and applies the theme, restores the saved login, and installs the tray icon and
+/// notifications. Call once, after `gpui_component::init`.
 pub fn start_with(cx: &mut App, options: Options) -> Result<Start, StartError> {
     let data = app_data(&options)?;
     cx.set_global(data);
+    settings::apply_theme(cx);
     Session::install(cx);
+    idle::install(cx);
+    if let Err(e) = tray::install(on_tray_action, cx) {
+        log::error!("the menu-bar icon is not available: {e}");
+    }
+    if let Err(e) = notify::install(notifications::open, cx) {
+        log::info!("{e}");
+    }
+    cx.observe_global::<Session>(show_unread).detach();
     session::restore_saved(on_event, cx);
-    Ok(if options.background { Start::Background } else { Start::OpenWindow })
+    if let Some(delay) = options.close_windows_after {
+        idle::close_windows_after(delay, cx);
+    }
+    Ok(if options.background || launched_at_login() { Start::Background } else { Start::OpenWindow })
+}
+
+#[cfg(target_os = "macos")]
+fn launched_at_login() -> bool {
+    autostart::launched_at_login()
+}
+
+/// Windows passes `--background` instead.
+#[cfg(not(target_os = "macos"))]
+fn launched_at_login() -> bool {
+    false
 }
 
 fn app_data(options: &Options) -> Result<AppData, StartError> {
@@ -127,20 +166,79 @@ fn remember_server(server: Url, cx: &mut App) {
     update_preferences(cx, |p| p.server = Some(server));
 }
 
+fn device_settings(device: &DevicePreferences) -> crate::devices::DeviceSettings {
+    crate::devices::DeviceSettings {
+        id: device.id.clone(),
+        name: device.name.clone(),
+        allow_control: device.allow_control,
+        allow_agents: device.allow_agents,
+    }
+}
+
+fn save_device_settings(settings: &crate::devices::DeviceSettings, cx: &mut App) {
+    let device = DevicePreferences {
+        id: settings.id.clone(),
+        name: settings.name.clone(),
+        allow_control: settings.allow_control,
+        allow_agents: settings.allow_agents,
+    };
+    update_preferences(cx, |p| p.device = device);
+}
+
 /// Called once the session holds a signed-in client.
-fn signed_in(_cx: &mut App) {}
+fn signed_in(cx: &mut App) {
+    let Some(client) = Session::client(cx) else { return };
+    let settings = device_settings(&cx.global::<AppData>().preferences.device);
+    crate::devices::init(client, settings, Rc::new(save_device_settings), cx);
+    notifications::signed_in(cx);
+}
 
 /// Called before the session lets go of its client.
-fn signing_out(_cx: &mut App) {}
+fn signing_out(cx: &mut App) {
+    crate::devices::stop_everything(cx);
+    house::close(cx);
+}
 
 /// Every event of the current client, on the UI thread, in the order the client sent them.
 fn on_event(id: ClientId, event: Event, cx: &mut App) {
     if !Session::is_current(id, cx) {
         return;
     }
+    crate::devices::on_event(&event, cx);
+    crate::chat::on_event(&event, cx);
     match &event {
         Event::SignedOut => session::ended_by_server(cx),
         Event::Connection(ConnectionState::Online) => session::refresh_meta(cx),
+        Event::Connection(ConnectionState::NeedsAccessLogin { url }) => access_login_needed(url.clone(), cx),
+        Event::Notification(notification) => notifications::arrived(notification, cx),
+        Event::Turn { turn, change: TurnChange::Finished(status), .. } => notifications::turn_finished(turn, status, cx),
         _ => {}
     }
+}
+
+/// Cloudflare Access wants a new login while signed in (its cookie ran out).
+fn access_login_needed(url: Url, cx: &mut App) {
+    let Some(client) = Session::client(cx) else { return };
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        if let Err(e) = cx.update(|cx| access::log_in(client, url, cx)).await {
+            log::error!("{e}");
+        }
+    })
+    .detach();
+}
+
+fn on_tray_action(action: TrayAction, cx: &mut App) {
+    match action {
+        TrayAction::Open => crate::app::open_main_window(cx),
+        TrayAction::Assistant => crate::app::shell::DevicesHooks::toggle_assistant(cx),
+        TrayAction::StopSharing => crate::devices::stop_everything(cx),
+        TrayAction::Quit => cx.quit(),
+    }
+}
+
+fn show_unread(cx: &mut App) {
+    let unread = Session::unread(cx);
+    tray::show_unread(unread, cx);
+    #[cfg(target_os = "macos")]
+    notify::set_badge(unread);
 }

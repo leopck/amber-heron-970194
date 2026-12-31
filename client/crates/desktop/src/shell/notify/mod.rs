@@ -68,6 +68,13 @@ pub fn show(alert: &Alert) {
     }
 }
 
+/// Removes the alert with this id from Notification Center or the Action Center, if it is still there.
+pub fn withdraw(id: &str) {
+    if let Err(e) = platform::withdraw(id) {
+        log::error!("{e}");
+    }
+}
+
 /// The unread count on the Dock icon; 0 removes it. On Windows the notification-area icon shows it instead.
 #[cfg(target_os = "macos")]
 pub fn set_badge(unread: u32) {
