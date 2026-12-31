@@ -62,7 +62,7 @@ impl QuestionText {
 }
 
 /// Where the person's answer goes.
-pub trait Answer {
+pub trait Answer: Send {
     fn give(self: Box<Self>, allowed: bool);
 }
 
@@ -141,19 +141,8 @@ impl Drop for Questions {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
     use super::*;
-
-    #[derive(Clone, Default)]
-    struct Recorded(Rc<RefCell<Vec<bool>>>);
-
-    impl Answer for Recorded {
-        fn give(self: Box<Self>, allowed: bool) {
-            self.0.borrow_mut().push(allowed);
-        }
-    }
+    use crate::devices::e2e::Recorded;
 
     fn act() -> Question {
         Question::Act { device_sees: vec!["Press \u{201c}Send\u{201d} in Mail".into()], agent_says: Some("Sends the report".into()) }
@@ -186,9 +175,9 @@ mod tests {
         questions.ask(&act(), Box::new(answers.clone()), shown);
         assert!(matches!(questions.answer(Choice::Allow, shown + Duration::from_millis(100)), Err(AnswerError::TooSoon(_))));
         assert!(questions.current().is_some());
-        assert!(answers.0.borrow().is_empty());
+        assert!(answers.given().is_empty());
         questions.answer(Choice::Allow, shown + ARM_DELAY).unwrap();
-        assert_eq!(*answers.0.borrow(), [true]);
+        assert_eq!(answers.given(), [true]);
         assert_eq!(questions.answer(Choice::Allow, shown + ARM_DELAY), Err(AnswerError::NoQuestion));
     }
 
@@ -202,6 +191,6 @@ mod tests {
         questions.ask(&act(), Box::new(answers.clone()), now);
         questions.ask(&act(), Box::new(answers.clone()), now);
         drop(questions);
-        assert_eq!(*answers.0.borrow(), [false, false, false]);
+        assert_eq!(answers.given(), [false, false, false]);
     }
 }

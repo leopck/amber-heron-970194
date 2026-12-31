@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Builds AgentHub.app for Apple silicon and a zip of it, the same bytes from the same sources and toolchain:
+# file times come from the last commit (or SOURCE_DATE_EPOCH), build paths are left out of the binary, and the
+# signature carries no time stamp.
+#
+#   client/packaging/macos/build-app.sh [output directory]      (default: client/target/macos)
+#
+# Signing: ad-hoc by default, which needs no account but changes with every build; see README.md in this folder for
+# what that means for Screen Recording and Accessibility, and for using a real identity instead:
+#   AGENTHUB_SIGN_IDENTITY="AgentHub Local Signing" client/packaging/macos/build-app.sh
+# The bundle identifier defaults to org.agenthub.desktop; set AGENTHUB_BUNDLE_ID to use your own. Never change it
+# for an installed app: macOS keeps its permissions per identifier.
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+client_dir="$(cd "$here/../.." && pwd)"
+repo_dir="$(cd "$client_dir/.." && pwd)"
+out_dir="${1:-$client_dir/target/macos}"
+bundle_id="${AGENTHUB_BUNDLE_ID:-org.agenthub.desktop}"
+identity="${AGENTHUB_SIGN_IDENTITY:--}"
+target=aarch64-apple-darwin
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/agenthub-client/target-macos-release}"
+
+version="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$client_dir/Cargo.toml" | head -n 1)"
+epoch="${SOURCE_DATE_EPOCH:-$(git -C "$repo_dir" log -1 --format=%ct 2>/dev/null || echo 0)}"
+stamp="$(date -u -r "$epoch" +%Y%m%d%H%M.%S)"
+
+# Paths of this machine must not end up in the binary: they differ between machines and name the user.
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$client_dir=/agenthub/client --remap-path-prefix=$HOME=/home"
+(cd "$client_dir" && cargo build --locked --release --target "$target" -p agenthub)
+
+app="$out_dir/AgentHub.app"
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp "$CARGO_TARGET_DIR/$target/release/agenthub" "$app/Contents/MacOS/AgentHub"
+sed -e "s/@VERSION@/$version/g" -e "s/@BUNDLE_ID@/$bundle_id/g" "$here/Info.plist.in" >"$app/Contents/Info.plist"
+plutil -lint "$app/Contents/Info.plist" >/dev/null
+printf 'APPL????' >"$app/Contents/PkgInfo"
+
+# The icon of the website (web/public/icon-512.png) at every size the Finder and the Dock ask for.
+iconset="$(mktemp -d)/AgentHub.iconset"
+mkdir -p "$iconset"
+for size in 16 32 128 256 512; do
+  sips -z "$size" "$size" "$repo_dir/web/public/icon-512.png" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+  double=$((size * 2))
+  if [[ $double -le 512 ]]; then
+    sips -z "$double" "$double" "$repo_dir/web/public/icon-512.png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+  fi
+done
+iconutil -c icns "$iconset" -o "$app/Contents/Resources/AgentHub.icns"
+rm -rf "$(dirname "$iconset")"
+
+find "$app" -exec touch -h -t "$stamp" {} +
+if [[ "$identity" == "-" ]]; then
+  codesign --force --sign - --timestamp=none --identifier "$bundle_id" "$app"
+else
+  codesign --force --sign "$identity" --timestamp=none --options runtime --identifier "$bundle_id" "$app"
+fi
+codesign --verify --strict "$app"
+touch -h -t "$stamp" "$app" "$app/Contents" "$app/Contents/_CodeSignature" "$app/Contents/_CodeSignature/CodeResources"
+
+zip="$out_dir/AgentHub-$version-macos-arm64.zip"
+rm -f "$zip"
+(cd "$out_dir" && TZ=UTC ditto -c -k --norsrc --noextattr --keepParent AgentHub.app "$zip")
+echo "$app"
+echo "$zip"
+shasum -a 256 "$app/Contents/MacOS/AgentHub" "$zip"

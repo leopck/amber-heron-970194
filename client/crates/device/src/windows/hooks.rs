@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -39,16 +40,26 @@ pub enum HookError {
 pub struct HookWatch {
     thread_id: u32,
     thread: Option<JoinHandle<()>>,
+    /// Disconnects when the hook thread ends.
+    ended: mpsc::Receiver<()>,
 }
 
 impl PersonWatch for HookWatch {}
 
+/// The longest stopping the watch waits for its thread. The thread can only be slow inside a `report` that blocks;
+/// then it is left to end on its own, so stopping never hangs.
+const STOP_DEADLINE: Duration = Duration::from_secs(1);
+
 impl HookWatch {
     pub fn start(report: Report) -> Result<Self, HookError> {
         let (started_tx, started_rx) = mpsc::sync_channel(1);
-        let thread = std::thread::Builder::new().name("agenthub-person-watch".into()).spawn(move || hook_thread(report, started_tx))?;
+        let (ended_tx, ended) = mpsc::channel::<()>();
+        let thread = std::thread::Builder::new().name("agenthub-person-watch".into()).spawn(move || {
+            let _ended = ended_tx;
+            hook_thread(report, started_tx);
+        })?;
         match started_rx.recv() {
-            Ok(Ok(thread_id)) => Ok(Self { thread_id, thread: Some(thread) }),
+            Ok(Ok(thread_id)) => Ok(Self { thread_id, thread: Some(thread), ended }),
             Ok(Err(error)) => Err(error.into()),
             Err(mpsc::RecvError) => Err(HookError::Ended),
         }
@@ -57,10 +68,10 @@ impl HookWatch {
 
 impl Drop for HookWatch {
     fn drop(&mut self) {
-        // SAFETY: posting to a thread id this watch owns. It fails only if the thread already ended, and then the join
-        // below returns at once.
+        // SAFETY: posting to a thread id this watch owns. It fails only if the thread already ended.
         let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
-        if let Some(thread) = self.thread.take() {
+        let ended = matches!(self.ended.recv_timeout(STOP_DEADLINE), Err(mpsc::RecvTimeoutError::Disconnected));
+        if let Some(thread) = self.thread.take().filter(|_| ended) {
             // A panic there has been reported by the panic hook already.
             let _ = thread.join();
         }

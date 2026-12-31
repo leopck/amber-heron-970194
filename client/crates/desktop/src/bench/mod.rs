@@ -134,8 +134,11 @@ impl ImageLoader for BenchImages {
                 .next()
                 .and_then(|n| n.parse::<u64>().ok())
                 .ok_or_else(|| LoadError(format!("not a bench picture: {url}")))?;
-            let (width, height, rgba) = generate::picture(n, max_px);
-            Ok(Decoded { width, height, rgba })
+            let (width, height, mut bgra) = generate::picture(n, max_px);
+            for px in bgra.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+            Ok(Decoded { width, height, bgra })
         })
     }
 }
@@ -504,8 +507,7 @@ pub fn run(options: Options, cx: &mut App) {
         move |window, cx| {
             let images = cx.new(|_| ImageStore::new(Arc::new(BenchImages), PICTURE_BUDGET_BYTES));
             let chat = cx.new(|cx| ChatView::new(images, cx));
-            let source: Arc<dyn TurnSource> = Arc::new(GeneratedTurns { count: turns });
-            let model = cx.new(|cx| ConversationModel::new(chat.clone(), source, cx));
+            let model = cx.new(|cx| ConversationModel::new(chat.clone(), cx));
             cx.new(|cx| {
                 cx.on_next_frame(window, |this: &mut BenchRoot, window, cx| this.tick(window, cx));
                 BenchRoot {

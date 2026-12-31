@@ -35,7 +35,7 @@ final class RemoteScreenRenderer: NSObject, MTKViewDelegate {
     private var texture: MTLTexture
     private var mipmapsStale = true
     var viewport: RemoteViewport
-    /// Called once a drawn picture is on the display; the core then acknowledges it to the remote device.
+    /// Called once a changed picture is drawn; the core then acknowledges it to the remote device.
     var onPresented: (@Sendable () -> Void)?
     private var acknowledgeNextDraw = false
 
@@ -103,8 +103,10 @@ final class RemoteScreenRenderer: NSObject, MTKViewDelegate {
         encoder.setFragmentTexture(texture, index: 0)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         encoder.endEncoding()
+        // The picture is acknowledged once the GPU has drawn it; it is then shown at the next display refresh.
+        // (The iOS 27 SDK no longer offers presented handlers on CAMetalDrawable.)
         if acknowledgeNextDraw, let onPresented {
-            drawable.addPresentedHandler { _ in onPresented() }
+            commands.addCompletedHandler { _ in onPresented() }
             acknowledgeNextDraw = false
         }
         commands.present(drawable)

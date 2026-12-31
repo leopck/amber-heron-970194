@@ -6,13 +6,15 @@
 //! events to [`on_event`] on the UI thread.
 pub mod assistant;
 pub mod bench;
+#[cfg(test)]
+mod e2e;
 pub mod hosting;
 pub mod list;
 mod native;
 pub mod page;
 pub mod pictures;
 pub mod screen;
-mod shortcut;
+pub mod shortcut;
 pub mod state;
 pub mod widgets;
 
@@ -113,6 +115,11 @@ pub fn rename_this_device(name: &str, cx: &mut App) -> Result<(), NameError> {
         Some(state) => state.update(cx, |state, cx| state.rename(name, cx)),
         None => list::valid_name(name).map(drop),
     }
+}
+
+/// The assistant shortcut's row (current shortcut, Change, recording), for the Settings page.
+pub fn shortcut_setting(window: &mut gpui::Window, cx: &mut App) -> gpui::AnyView {
+    shortcut::setting(window, cx)
 }
 
 fn current(cx: &App) -> Option<Entity<DevicesState>> {

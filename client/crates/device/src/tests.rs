@@ -5,11 +5,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use agenthub_core::host::FrameSink;
 use agenthub_core::host::{
     Action, Call, CallAnswer, CancelToken, DeviceHost, Mark, MouseButton, ScreenAnswer,
     SessionInfo, SessionKind, Target,
 };
-use agenthub_core::screen::Frame;
+use agenthub_core::screen::{Frame, Rect};
 
 use crate::calls::Timing;
 use crate::clock::{Clock, SystemClock};
@@ -77,7 +78,17 @@ struct FakePlatform {
     /// What foreground() lists and element_at() finds; tests change it to make buttons appear.
     elements: Mutex<Vec<RawElement>>,
     focus: Mutex<Focus>,
+    /// Makes focus() or element_at() fail, as when an app does not answer in time.
+    blind: Mutex<Option<Blind>>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Blind {
+    Focus,
+    ElementAt,
+}
+
+const NO_ANSWER: &str = "the app did not answer in time";
 
 impl FakePlatform {
     fn new(elements: Vec<RawElement>) -> Arc<Self> {
@@ -88,6 +99,7 @@ impl FakePlatform {
                 control: true,
             }),
             elements: Mutex::new(elements),
+            blind: Mutex::default(),
             focus: Mutex::new(Focus {
                 app: Some("Mail".into()),
                 ..Focus::default()
@@ -118,9 +130,14 @@ impl FakePlatform {
 
     /// A changed screen, as the OS would deliver it.
     fn change_screen(&self) {
+        self.change_screen_at(None);
+    }
+
+    /// A changed screen with the rectangles the OS says changed.
+    fn change_screen_at(&self, dirty: Option<Vec<Rect>>) {
         let receiver = self.lock().receiver.clone();
         if let Some(receiver) = receiver {
-            receiver.receive(Arc::new(FakeFrame::new()));
+            receiver.receive(Arc::new(FakeFrame::changed_at(dirty)));
         }
     }
 
@@ -227,10 +244,16 @@ impl Platform for Shared {
     }
 
     fn focus(&self) -> Result<Focus> {
+        if *self.0.blind.lock().unwrap() == Some(Blind::Focus) {
+            return Err(DeviceError::os("focus", NO_ANSWER));
+        }
         Ok(self.0.focus.lock().unwrap().clone())
     }
 
     fn element_at(&self, at: OsPoint) -> Result<Option<RawElement>> {
+        if *self.0.blind.lock().unwrap() == Some(Blind::ElementAt) {
+            return Err(DeviceError::os("element_at", NO_ANSWER));
+        }
         let inside =
             |r: &OsRect| at.x >= r.x && at.y >= r.y && at.x < r.x + r.w && at.y < r.y + r.h;
         Ok(self
@@ -267,12 +290,18 @@ impl Platform for Shared {
 
 struct FakeFrame {
     bgra: Vec<u8>,
+    dirty: Option<Vec<Rect>>,
 }
 
 impl FakeFrame {
     fn new() -> Self {
+        Self::changed_at(None)
+    }
+
+    fn changed_at(dirty: Option<Vec<Rect>>) -> Self {
         Self {
             bgra: vec![200; (DISPLAY.size.width * DISPLAY.size.height * 4) as usize],
+            dirty,
         }
     }
 }
@@ -285,7 +314,7 @@ impl CapturedFrame for FakeFrame {
             height,
             stride: width as usize * 4,
             bgra: &self.bgra,
-            dirty: None,
+            dirty: self.dirty.as_deref(),
         }
     }
 }
@@ -1005,6 +1034,122 @@ fn answering_a_question_with_the_mouse_is_not_a_takeover_and_remote_input_waits_
     );
 }
 
+fn presses(setup: &Setup) -> usize {
+    let injected = setup.platform.injected();
+    injected
+        .iter()
+        .filter(|i| matches!(i, OsInput::Button { down: true, .. }))
+        .count()
+}
+
+fn cannot_see(call: &'static str) -> String {
+    crate::prompts::cannot_see(&DeviceError::os(call, NO_ANSWER).to_string())
+}
+
+#[test]
+fn a_press_the_device_cannot_look_at_is_asked_about_and_refusing_stops_it() {
+    let setup = setup(Answer::Refuse);
+    *setup.platform.blind.lock().unwrap() = Some(Blind::ElementAt);
+    let result = setup.act(vec![click(Target::Point { x: 10, y: 8 })]);
+    assert_eq!(result.unwrap_err(), DeviceError::RefusedPartway.into());
+    assert_eq!(
+        setup.overlay.questions(),
+        vec![Question::Act {
+            device_sees: vec![cannot_see("element_at")],
+            agent_says: None
+        }]
+    );
+    assert_eq!(presses(&setup), 0);
+}
+
+#[test]
+fn a_press_the_device_cannot_look_at_runs_when_allowed() {
+    let setup = setup(Answer::Allow);
+    *setup.platform.blind.lock().unwrap() = Some(Blind::ElementAt);
+    screen(
+        setup
+            .act(vec![click(Target::Point { x: 10, y: 8 })])
+            .unwrap(),
+    );
+    assert_eq!(setup.overlay.questions().len(), 1);
+    assert_eq!(presses(&setup), 1);
+}
+
+#[test]
+fn enter_with_an_unreadable_focus_is_asked_about() {
+    let setup = setup(Answer::Refuse);
+    *setup.platform.blind.lock().unwrap() = Some(Blind::Focus);
+    let result = setup.act(vec![Action::Type {
+        text: "hello\n".into(),
+    }]);
+    assert_eq!(result.unwrap_err(), DeviceError::RefusedPartway.into());
+    assert_eq!(
+        setup.overlay.questions(),
+        vec![Question::Act {
+            device_sees: vec![cannot_see("focus")],
+            agent_says: None
+        }]
+    );
+    assert_eq!(
+        setup.platform.injected(),
+        vec![OsInput::Text("hello".into())],
+        "Enter was not pressed"
+    );
+}
+
+/// A window whose only button has no label, at the point clicked.
+fn unlabelled_window(answer: Answer, default_button: Option<&str>) -> Setup {
+    let setup = setup(answer);
+    *setup.platform.elements.lock().unwrap() = vec![button("", 2.0)];
+    setup.platform.focus.lock().unwrap().default_button = default_button.map(Into::into);
+    setup
+}
+
+#[test]
+fn an_unlabelled_button_is_pressed_without_asking_when_nothing_points_to_a_risk() {
+    let setup = unlabelled_window(Answer::Refuse, Some("OK"));
+    screen(
+        setup
+            .act(vec![click(Target::Point { x: 10, y: 8 })])
+            .unwrap(),
+    );
+    assert!(setup.overlay.questions().is_empty());
+    assert_eq!(presses(&setup), 1);
+}
+
+#[test]
+fn an_unlabelled_button_is_asked_about_where_enter_would_send() {
+    let setup = unlabelled_window(Answer::Refuse, Some("Send"));
+    let result = setup.act(vec![click(Target::Point { x: 10, y: 8 })]);
+    assert_eq!(result.unwrap_err(), DeviceError::RefusedPartway.into());
+    let unlabelled = crate::prompts::press_unlabelled(Some("Mail"));
+    assert_eq!(
+        setup.overlay.questions(),
+        vec![Question::Act {
+            device_sees: vec![unlabelled],
+            agent_says: None
+        }]
+    );
+    assert_eq!(presses(&setup), 0);
+}
+
+#[test]
+fn an_unlabelled_button_is_named_in_the_question_when_the_agent_announced_a_risk() {
+    let setup = unlabelled_window(Answer::Allow, None);
+    setup.look();
+    let answer = setup.act_confirming(vec![click(Target::Element(1))], Some("Pay the invoice"));
+    screen(answer.unwrap());
+    assert_eq!(
+        setup.overlay.questions(),
+        vec![Question::Act {
+            device_sees: vec![crate::prompts::press_unlabelled(Some("Mail"))],
+            agent_says: Some("Pay the invoice".into()),
+        }],
+        "asked once, before anything ran"
+    );
+    assert_eq!(presses(&setup), 1);
+}
+
 #[test]
 fn approval_is_asked_with_plain_bounded_text() {
     let setup = setup(Answer::Allow);
@@ -1121,6 +1266,60 @@ fn show_frames_elements_and_rectangles_in_os_units() {
             ]
         )]
     );
+}
+
+/// The changed rectangles of every frame a viewer got, in order.
+type SeenRectangles = Arc<Mutex<Vec<Option<Vec<Rect>>>>>;
+
+/// A viewer's sink that records the changed rectangles of every frame it gets.
+fn recording_sink() -> (FrameSink, SeenRectangles) {
+    let seen: SeenRectangles = Arc::default();
+    let record = Arc::clone(&seen);
+    let sink = FrameSink::from_fn(move |frame| {
+        record
+            .lock()
+            .unwrap()
+            .push(frame.dirty.map(<[Rect]>::to_vec))
+    });
+    (sink, seen)
+}
+
+#[test]
+fn every_frame_reaches_the_viewer_with_its_own_changed_rectangles() {
+    let setup = setup(Answer::Allow);
+    let (sink, seen) = recording_sink();
+    setup.host.start_capture(sink).unwrap();
+    let changes = [
+        vec![Rect::new(0, 0, 8, 8)],
+        vec![Rect::new(16, 8, 4, 4), Rect::new(40, 30, 2, 2)],
+        vec![],
+    ];
+    for dirty in &changes {
+        setup.platform.change_screen_at(Some(dirty.clone()));
+    }
+    let seen = seen.lock().unwrap().clone();
+    let last: Vec<Option<Vec<Rect>>> = seen[seen.len() - changes.len()..].to_vec();
+    assert_eq!(last, changes.iter().cloned().map(Some).collect::<Vec<_>>());
+    assert_eq!(
+        seen.first(),
+        Some(&None),
+        "the viewer starts with the whole screen"
+    );
+}
+
+#[test]
+fn a_viewer_joining_a_running_capture_gets_the_whole_screen_at_once() {
+    let setup = setup(Answer::Allow);
+    let (first, _) = recording_sink();
+    setup.host.start_capture(first).unwrap();
+    setup
+        .platform
+        .change_screen_at(Some(vec![Rect::new(0, 0, 8, 8)]));
+    setup.host.stop_capture();
+    let (second, seen) = recording_sink();
+    let _call = setup.look();
+    setup.host.start_capture(second).unwrap();
+    assert_eq!(seen.lock().unwrap().clone(), vec![None]);
 }
 
 #[test]

@@ -7,7 +7,7 @@ use agenthub_core::{ConnectionState, SessionKind};
 use agenthub_device::Permission;
 use agenthub_device::prompts::ALLOW_AGENTS_EXPLANATION;
 use gpui::{
-    App, AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
+    AnyView, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
     SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -27,9 +27,7 @@ const SERVER_SWITCHED_OFF: &str =
 pub struct DevicesPage {
     state: Entity<DevicesState>,
     name: Entity<InputState>,
-    recording_shortcut: bool,
-    shortcut_problem: Option<SharedString>,
-    shortcut_focus: FocusHandle,
+    shortcut: AnyView,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -49,7 +47,8 @@ impl DevicesPage {
                 }
             }),
         ];
-        Self { state, name, recording_shortcut: false, shortcut_problem: None, shortcut_focus: cx.focus_handle(), _subscriptions: subscriptions }
+        let shortcut = shortcut::setting(window, cx);
+        Self { state, name, shortcut, _subscriptions: subscriptions }
     }
 
     fn rename(&mut self, cx: &mut Context<Self>) {
@@ -98,7 +97,7 @@ impl DevicesPage {
             .child(muted(ALLOW_AGENTS_EXPLANATION, &t).pl(px(44.)))
             .child(self.permissions(cx))
             .child(self.in_use(cx))
-            .child(self.shortcut(cx))
+            .child(self.shortcut.clone())
     }
 
     fn permissions(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -174,71 +173,6 @@ impl DevicesPage {
             )
             .children(rows)
             .children(nobody)
-    }
-
-    fn shortcut(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = theme(cx).clone();
-        let current = crate::app::shortcut::current(cx).map(|hotkey| shortcut::label(&hotkey.into_string()));
-        let text = match (self.recording_shortcut, current) {
-            (true, _) => "Press the new shortcut…".to_owned(),
-            (false, Some(current)) => format!("The assistant opens with {current} in any app."),
-            (false, None) => "The assistant's shortcut is not available on this computer.".to_owned(),
-        };
-        div()
-            .id("assistant-shortcut")
-            .track_focus(&self.shortcut_focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| this.record_shortcut(event, cx)))
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .pt(px(6.))
-            .child(subheading("Assistant", &t))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(div().text_color(t.text).child(text))
-                    .child(button(
-                        "change-shortcut",
-                        if self.recording_shortcut { "Cancel" } else { "Change" },
-                        ButtonKind::Plain,
-                        Some(Box::new(cx.listener(|this, _, window, cx| {
-                            this.recording_shortcut = !this.recording_shortcut;
-                            this.shortcut_problem = None;
-                            if this.recording_shortcut {
-                                window.focus(&this.shortcut_focus, cx);
-                            }
-                            cx.notify();
-                        }))),
-                        cx,
-                    )),
-            )
-            .children(self.shortcut_problem.clone().map(|p| div().text_color(t.err).child(p)))
-    }
-
-    fn record_shortcut(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        if !self.recording_shortcut || event.keystroke.is_modifier_key() {
-            return;
-        }
-        cx.stop_propagation();
-        let Some(written) = shortcut::from_keystroke(&event.keystroke) else {
-            self.shortcut_problem = Some("Hold Ctrl, Alt or Cmd/Win with the key.".into());
-            cx.notify();
-            return;
-        };
-        self.recording_shortcut = false;
-        self.shortcut_problem = match written.parse() {
-            Err(e) => Some(format!("Not a shortcut: {e}").into()),
-            Ok(hotkey) => match crate::app::shortcut::change(cx, hotkey) {
-                Ok(()) => {
-                    crate::shell::update_preferences(cx, |preferences| preferences.assistant_shortcut = Some(written.clone()));
-                    None
-                }
-                Err(e) => Some(format!("That shortcut is not available: {e}").into()),
-            },
-        };
-        cx.notify();
     }
 
     fn other_devices(&self, cx: &mut Context<Self>) -> impl IntoElement {

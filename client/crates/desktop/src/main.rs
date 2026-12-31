@@ -9,15 +9,23 @@ mod pictures;
 mod shell;
 mod theme;
 
-use std::{path::PathBuf, process::ExitCode};
+use std::{path::PathBuf, process::ExitCode, time::Duration};
 
 use pictures::Pictures;
+use url::Url;
+
+/// Environment variable with the password for `--sign-in`, so it does not show in the process list.
+const PASSWORD_VARIABLE: &str = "AGENTHUB_PASSWORD";
 
 /// What the command line asked for.
 #[derive(Debug)]
 enum Command {
-    App,
+    App(app::Options),
     BenchScroll(bench::Options),
+    BenchRemoteScreen { frames: usize },
+    DevicePictures(PathBuf),
+    #[cfg(feature = "window-pictures")]
+    ShellPictures(PathBuf),
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -28,32 +36,84 @@ enum ArgsError {
     NotANumber(&'static str),
     #[error("{0} needs a value")]
     Missing(&'static str),
+    #[error("{0} is not a valid server address")]
+    BadServer(String),
+    #[error("--sign-in needs the password in the environment variable {PASSWORD_VARIABLE}")]
+    NoPassword,
 }
 
 fn number(value: Option<String>, flag: &'static str) -> Result<usize, ArgsError> {
     value.and_then(|v| v.parse().ok()).ok_or(ArgsError::NotANumber(flag))
 }
 
-fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, ArgsError> {
-    let mut options = bench::Options::default();
-    let mut bench = false;
+fn path(value: Option<String>, flag: &'static str) -> Result<PathBuf, ArgsError> {
+    value.map(PathBuf::from).ok_or(ArgsError::Missing(flag))
+}
+
+/// Everything the command line says, before deciding what to run.
+#[derive(Default)]
+struct Parsed {
+    app: app::Options,
+    bench: bench::Options,
+    bench_scroll: bool,
+    bench_remote_screen: bool,
+    device_pictures: Option<PathBuf>,
+    #[cfg(feature = "window-pictures")]
+    shell_pictures: Option<PathBuf>,
+}
+
+fn parse_args(args: impl IntoIterator<Item = String>, password: Option<String>) -> Result<Command, ArgsError> {
+    let mut parsed = Parsed::default();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--bench-scroll" => bench = true,
-            "--turns" => options.turns = number(args.next(), "--turns")?,
-            "--frames" => options.frames_per_phase = number(args.next(), "--frames")?,
-            "--pictures" => {
-                options.pictures = Pictures::into_dir(PathBuf::from(args.next().ok_or(ArgsError::Missing("--pictures"))?))
+            "--bench-scroll" => parsed.bench_scroll = true,
+            "--turns" => parsed.bench.turns = number(args.next(), "--turns")?,
+            "--frames" => parsed.bench.frames_per_phase = number(args.next(), "--frames")?,
+            "--pictures" => parsed.bench.pictures = Pictures::into_dir(path(args.next(), "--pictures")?),
+            "--bench-remote-screen" => parsed.bench_remote_screen = true,
+            "--device-pictures" => parsed.device_pictures = Some(path(args.next(), "--device-pictures")?),
+            #[cfg(feature = "window-pictures")]
+            "--shell-pictures" => parsed.shell_pictures = Some(path(args.next(), "--shell-pictures")?),
+            "--data-dir" => parsed.app.data_dir = Some(path(args.next(), "--data-dir")?),
+            "--background" => parsed.app.background = true,
+            "--close-windows-after" => {
+                let seconds = number(args.next(), "--close-windows-after")?;
+                parsed.app.close_windows_after = Some(Duration::from_secs(seconds as u64));
+            }
+            #[cfg(debug_assertions)]
+            "--sign-in" => {
+                let server = args.next().ok_or(ArgsError::Missing("--sign-in"))?;
+                let server = Url::parse(&server).map_err(|_| ArgsError::BadServer(server))?;
+                let username = args.next().ok_or(ArgsError::Missing("--sign-in"))?;
+                let password = password.clone().ok_or(ArgsError::NoPassword)?;
+                parsed.app.sign_in = Some(app::SignIn { server, username, password });
             }
             other => return Err(ArgsError::Unknown(other.to_owned())),
         }
     }
-    Ok(if bench { Command::BenchScroll(options) } else { Command::App })
+    Ok(command(parsed))
+}
+
+fn command(parsed: Parsed) -> Command {
+    #[cfg(feature = "window-pictures")]
+    if let Some(dir) = parsed.shell_pictures {
+        return Command::ShellPictures(dir);
+    }
+    if let Some(dir) = parsed.device_pictures {
+        return Command::DevicePictures(dir);
+    }
+    if parsed.bench_remote_screen {
+        return Command::BenchRemoteScreen { frames: parsed.bench.frames_per_phase };
+    }
+    if parsed.bench_scroll {
+        return Command::BenchScroll(parsed.bench);
+    }
+    Command::App(parsed.app)
 }
 
 fn main() -> ExitCode {
-    let command = match parse_args(std::env::args().skip(1)) {
+    let command = match parse_args(std::env::args().skip(1), std::env::var(PASSWORD_VARIABLE).ok()) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("agenthub: {e}");
@@ -61,12 +121,62 @@ fn main() -> ExitCode {
         }
     };
     match command {
-        Command::App => {
+        Command::App(options) => {
             let application = gpui_platform::application();
             application.on_reopen(app::open_main_window);
-            application.run(app::run);
+            application.run(move |cx| app::run(options, cx));
         }
         Command::BenchScroll(options) => gpui_platform::application().run(move |cx| bench::run(options, cx)),
+        Command::BenchRemoteScreen { frames } => gpui_platform::application().run(move |cx| devices::bench::run(frames, cx)),
+        Command::DevicePictures(dir) => gpui_platform::application().run(move |cx| devices::pictures::run(dir, cx)),
+        #[cfg(feature = "window-pictures")]
+        Command::ShellPictures(dir) => gpui_platform::application().run(move |cx| shell::pictures::run(dir, cx)),
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Command, ArgsError> {
+        parse_args(args.iter().map(|a| a.to_string()), Some("secret".into()))
+    }
+
+    #[test]
+    fn no_arguments_start_the_app() {
+        assert!(matches!(parse(&[]), Ok(Command::App(o)) if o.data_dir.is_none() && !o.background));
+    }
+
+    #[test]
+    fn app_options_are_read() {
+        let Ok(Command::App(options)) = parse(&["--data-dir", "/tmp/x", "--background", "--close-windows-after", "5"]) else {
+            panic!("app")
+        };
+        assert_eq!(options.data_dir, Some(PathBuf::from("/tmp/x")));
+        assert!(options.background);
+        assert_eq!(options.close_windows_after, Some(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn the_bench_takes_its_numbers() {
+        let Ok(Command::BenchScroll(options)) = parse(&["--bench-scroll", "--turns", "50", "--frames", "10"]) else { panic!("bench") };
+        assert_eq!((options.turns, options.frames_per_phase), (50, 10));
+    }
+
+    #[test]
+    fn bad_arguments_are_refused() {
+        assert_eq!(parse(&["--turns", "many"]).err(), Some(ArgsError::NotANumber("--turns")));
+        assert_eq!(parse(&["--wat"]).err(), Some(ArgsError::Unknown("--wat".into())));
+        assert_eq!(parse(&["--data-dir"]).err(), Some(ArgsError::Missing("--data-dir")));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn signing_in_at_start_needs_a_password() {
+        let Ok(Command::App(options)) = parse(&["--sign-in", "http://127.0.0.1:9", "admin"]) else { panic!("app") };
+        assert_eq!(options.sign_in.map(|s| s.password), Some("secret".to_owned()));
+        let without = parse_args(["--sign-in", "http://127.0.0.1:9", "admin"].map(String::from), None);
+        assert_eq!(without.err(), Some(ArgsError::NoPassword));
+    }
 }

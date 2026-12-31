@@ -137,8 +137,16 @@ pub(super) fn element_at(at: OsPoint) -> Result<Option<RawElement>> {
     let error = unsafe {
         system.copy_element_at_position(at.x as f32, at.y as f32, NonNull::from(&mut hit))
     };
-    if error != AXError::Success {
-        return Ok(None);
+    // Nothing there is an answer; an app that does not answer (CannotComplete after the messaging timeout) is not.
+    match error {
+        AXError::Success => {}
+        AXError::NoValue => return Ok(None),
+        error => {
+            return Err(DeviceError::os(
+                "AXUIElementCopyElementAtPosition",
+                format!("AXError {}", error.0),
+            ));
+        }
     }
     let Some(mut element) =
         NonNull::new(hit.cast_mut()).map(|e| unsafe { CFRetained::from_raw(e) })

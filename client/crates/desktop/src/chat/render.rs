@@ -9,6 +9,7 @@ use gpui::{
 };
 
 use super::{
+    links::{LinkBase, image_source},
     prepare::{FEW_FILES, part_key},
     row::{AttachedFile, GeneratedFile, Nesting, OutputLength, RichText, Row, RowBody, TextKind, ToolStep, TurnState},
     style::text_runs,
@@ -40,6 +41,8 @@ pub struct RowContext<'a> {
     pub answerable: bool,
     /// Where an answerable question's typed answer goes.
     pub reply: Option<&'a gpui::Entity<gpui_component::input::InputState>>,
+    /// What picture addresses resolve against; `None` takes them as they are (the generated bench conversation).
+    pub links: Option<LinkBase<'a>>,
     pub hits: &'a HitMap,
     pub images: &'a gpui::Entity<crate::images::ImageStore>,
 }
@@ -57,7 +60,7 @@ pub fn row(rc: RowContext, window: &mut Window, cx: &mut Context<ChatView>) -> A
         RowBody::Text { text, kind, nesting } => text_block(&rc, text, *kind, nesting, &t),
         RowBody::Code { lang, text, first, nesting } => code(&rc, lang, text, *first, nesting, &t, cx),
         RowBody::Table { header, rows, .. } => table(header.as_deref(), rows, rc.whole_selected, &t),
-        RowBody::Image { url, alt } => image(rc.images, url, alt, &t, window, cx),
+        RowBody::Image { url, alt } => image(&rc, url, alt, &t, window, cx),
         RowBody::Rule => div().my(px(6.)).h(px(1.)).bg(t.border).into_any_element(),
         RowBody::ToolGroup { group, count, failed, open } => tool_group(&rc, group, *count, *failed, *open, &t, cx),
         RowBody::ToolStep { step, open } => tool_step(&rc, step, *open, &t, cx),
@@ -349,9 +352,16 @@ fn table(header: Option<&[RichText]>, rows: &[Vec<RichText>], selected: bool, t:
         .into_any_element()
 }
 
-fn image(images: &gpui::Entity<crate::images::ImageStore>, url: &SharedString, alt: &SharedString, t: &Theme, window: &mut Window, cx: &mut Context<ChatView>) -> AnyElement {
+fn image(rc: &RowContext, url: &SharedString, alt: &SharedString, t: &Theme, window: &mut Window, cx: &mut Context<ChatView>) -> AnyElement {
     let max_px = (IMAGE_WIDTH * window.scale_factor()).round() as u32;
-    let state = images.update(cx, |store, cx| store.fetch(url, max_px, cx));
+    let source = match rc.links {
+        Some(base) => image_source(url, base).map(SharedString::from),
+        None => Some(url.clone()),
+    };
+    let state = match source {
+        Some(source) => rc.images.update(cx, |store, cx| store.fetch(&source, max_px, cx)),
+        None => ImageState::Failed("not loaded from this address".into()),
+    };
     let frame = div()
         .w(px(IMAGE_WIDTH))
         .h(px(IMAGE_HEIGHT))

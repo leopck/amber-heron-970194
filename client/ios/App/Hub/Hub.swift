@@ -154,7 +154,7 @@ final class Hub {
             conversation(conversationID)?.apply(turn, change: change)
         case .notification(let notification):
             notifications.received(notification)
-            LocalNotifier.announce(notification)
+            if notification.status == .unread { LocalNotifier.announce(notification) }
         case .devices(let list):
             devices.update(list)
         case .screenChanged(let session):

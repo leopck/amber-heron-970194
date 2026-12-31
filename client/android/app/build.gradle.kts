@@ -27,8 +27,8 @@ android {
 
     defaultConfig {
         applicationId = "com.agenthub.android"
-        // Android 8.0: AndroidX itself needs 24; 26 brings adaptive icons, notification channels and foreground services as used here.
-        minSdk = 26
+        // Android 9: the UniFFI bindings call Reference.reachabilityFence (API 28) on every call into the core.
+        minSdk = 28
         targetSdk = 37
         versionCode = 1
         versionName = "0.1.0"

@@ -5,14 +5,14 @@ use agenthub_testkit as common;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agenthub_core::screen::{Frame, Rect};
 use agenthub_core::{
-    Call, CallAnswer, CancelToken, ConnectionState, DeviceHost, Element, Error, Event, FrameSink, InputEvent, MouseButton,
+    AssistEvent, Call, CallAnswer, CancelToken, ConnectionState, DeviceHost, Element, Error, Event, FrameSink, InputEvent, MouseButton,
     ScreenAnswer, ScreenSize, SessionEvent, SessionInfo, SessionKind,
 };
-use common::{Server, client, client_in, device, sign_in};
+use common::{Server, client, client_in, device, run_token, sign_in};
 
 const WAIT: Duration = Duration::from_secs(15);
 const SIZE: ScreenSize = ScreenSize { width: 320, height: 200 };
@@ -25,6 +25,10 @@ struct FakeHost {
     inputs: Mutex<Vec<InputEvent>>,
     sessions: Mutex<Vec<SessionInfo>>,
     calls: Mutex<Vec<Call>>,
+    /// `act` answers at once instead of running until stopped.
+    quick_act: AtomicBool,
+    /// When each call arrived and was answered.
+    call_times: Mutex<Vec<(Instant, Instant)>>,
 }
 
 fn picture(frame: u32) -> Vec<u8> {
@@ -67,8 +71,22 @@ impl DeviceHost for FakeHost {
     }
 
     fn call(&self, call: Call, cancel: CancelToken) -> agenthub_core::Result<CallAnswer> {
+        let arrived = Instant::now();
         self.calls.lock().unwrap().push(call.clone());
+        let answer = self.answer(call, cancel);
+        self.call_times.lock().unwrap().push((arrived, Instant::now()));
+        answer
+    }
+
+    fn session_changed(&self, sessions: &[SessionInfo]) {
+        *self.sessions.lock().unwrap() = sessions.to_vec();
+    }
+}
+
+impl FakeHost {
+    fn answer(&self, call: Call, cancel: CancelToken) -> agenthub_core::Result<CallAnswer> {
         match call {
+            Call::Act { edge, .. } if self.quick_act.load(Ordering::SeqCst) => self.answer(Call::Look { edge }, cancel),
             // Runs until the person stops it.
             Call::Act { .. } => {
                 cancel.wait_timeout(WAIT);
@@ -84,10 +102,6 @@ impl DeviceHost for FakeHost {
             Call::Show { .. } => Ok(CallAnswer::Shown),
             Call::Approve { .. } => Ok(CallAnswer::Approval(true)),
         }
-    }
-
-    fn session_changed(&self, sessions: &[SessionInfo]) {
-        *self.sessions.lock().unwrap() = sessions.to_vec();
     }
 }
 
@@ -164,23 +178,6 @@ async fn a_device_with_control_off_refuses_viewers() {
     assert!(matches!(refused, Err(Error::Refused(_))), "{refused:?}");
 }
 
-/// HMAC-SHA256, as server/src/tokens.js signs run tokens.
-fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
-    use sha2::{Digest, Sha256};
-    let mut block = [0u8; 64];
-    block[..key.len()].copy_from_slice(key);
-    let pad = |byte: u8| block.iter().map(|b| b ^ byte).collect::<Vec<u8>>();
-    let inner = Sha256::new().chain_update(pad(0x36)).chain_update(message).finalize();
-    Sha256::new().chain_update(pad(0x5c)).chain_update(inner).finalize().to_vec()
-}
-
-/// The token an agent run gets in its environment (`runToken` of server/src/tokens.js).
-fn run_token(project: &str, response: &str) -> String {
-    let signature = hmac_sha256(common::SESSION_SECRET.as_bytes(), format!("project-run:{project}:{response}").as_bytes());
-    let hex: String = signature.iter().map(|b| format!("{b:02x}")).collect();
-    format!("pt_{project}.{response}.{}", &hex[..40])
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_run_asks_once_then_looks_at_the_screen() {
     let server = Server::start();
@@ -189,38 +186,22 @@ async fn an_agent_run_asks_once_then_looks_at_the_screen() {
     let host = Arc::new(FakeHost::default());
     shown.set_host(Some(host.clone()));
     wait_online(&shown_events);
-    let project = shown.create_project("Agents").await.unwrap();
-    let conversation = shown.create_conversation(&project.id, None).await.unwrap();
-    // A turn that runs long enough for the agent's calls.
-    let turn = shown.send(&conversation.id, "chunks=400 delay=50", &[], &[]).await.unwrap();
-    let response = turn.responses[0].id.clone();
-    shown_events.wait_for("the run to start", WAIT, |e| match e {
-        Event::Turn { turn: t, .. } if t.id == turn.id && t.responses[0].status == agenthub_core::api::Status::Running => Some(()),
-        _ => None,
-    });
-
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let look = |token: String| {
-        let url = server.url().join("/api/automation/devices/core-test-shown/look").unwrap();
-        async move {
-            let response = reqwest::Client::new().post(url).header("x-agenthub-project-token", token).json(&serde_json::json!({})).send().await.unwrap();
-            (response.status().as_u16(), response.json::<serde_json::Value>().await.unwrap())
-        }
-    };
-    let (status, answer) = look(run_token(&project.id, &response)).await;
+    let run = start_long_run(&shown, &shown_events).await;
+    let (project, response, turn) = (run.project.clone(), run.response.clone(), run.turn.clone());
+    let look = |token: String| agent_look(&server, token);
+    let (status, answer) = look(run_token(&project, &response)).await;
     assert_eq!(status, 200, "{answer}");
     let text = answer["text"].as_str().unwrap_or_default();
     assert!(text.contains("Fake") && text.contains("button \"OK\""), "{answer}");
     assert!(answer["picture"].as_str().is_some_and(|p| !p.is_empty()), "the picture came with the answer");
-    let (status, _) = look(run_token(&project.id, &response)).await;
+    let (status, _) = look(run_token(&project, &response)).await;
     assert_eq!(status, 200);
     let calls = host.calls.lock().unwrap().clone();
     assert!(matches!(&calls[..], [Call::Approve { .. }, Call::Look { edge: 1280 }, Call::Look { .. }]), "{calls:?}");
 
     // "Esc twice": the act under way ends at once, and Allow agents stays on.
     let act_url = server.url().join("/api/automation/devices/core-test-shown/act").unwrap();
-    let token = run_token(&project.id, &response);
+    let token = run_token(&project, &response);
     let act = tokio::spawn(async move {
         let body = serde_json::json!({"actions": [{"type": "wait", "ms": 10}]});
         let response = reqwest::Client::new().post(act_url).header("x-agenthub-project-token", token).json(&body).send().await.unwrap();
@@ -241,11 +222,65 @@ async fn an_agent_run_asks_once_then_looks_at_the_screen() {
     assert!(shown.devices().await.unwrap().iter().any(|d| d.id == "core-test-shown" && d.allow_agents));
     // The stop lasts: the run's approval is withdrawn, so it is refused without asking again.
     let asked_before = host.calls.lock().unwrap().iter().filter(|c| matches!(c, Call::Approve { .. })).count();
-    let (status, answer) = look(run_token(&project.id, &response)).await;
+    let (status, answer) = look(run_token(&project, &response)).await;
     assert_eq!(status, 403, "{answer}");
     let asked_after = host.calls.lock().unwrap().iter().filter(|c| matches!(c, Call::Approve { .. })).count();
     assert_eq!(asked_after, asked_before, "a stopped run is not asked about again");
-    shown.cancel(&turn.id).await.unwrap();
+    shown.cancel(&turn).await.unwrap();
+}
+
+/// A chat turn of the person that runs long enough for an agent's calls, and its run token's parts.
+struct LongRun {
+    project: String,
+    response: String,
+    turn: String,
+}
+
+async fn start_long_run(client: &agenthub_core::Client, events: &common::Events) -> LongRun {
+    let project = client.create_project("Agents").await.unwrap();
+    let conversation = client.create_conversation(&project.id, None).await.unwrap();
+    let turn = client.send(&conversation.id, "chunks=400 delay=50", &[], &[]).await.unwrap();
+    events.wait_for("the run to start", WAIT, |e| match e {
+        Event::Turn { turn: t, .. } if t.id == turn.id && t.responses[0].status == agenthub_core::api::Status::Running => Some(()),
+        _ => None,
+    });
+    LongRun { project: project.id, response: turn.responses[0].id.clone(), turn: turn.id.clone() }
+}
+
+/// `agenthub device look` of an agent run, as the server's automation route answers it.
+async fn agent_look(server: &Server, token: String) -> (u16, serde_json::Value) {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let url = server.url().join("/api/automation/devices/core-test-shown/look").unwrap();
+    let response = reqwest::Client::new().post(url).header("x-agenthub-project-token", token).json(&serde_json::json!({})).send().await.unwrap();
+    (response.status().as_u16(), response.json().await.unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_pressed_offline_reaches_the_server_after_a_restart() {
+    let server = Server::start();
+    let (shown, events, data_dir) = client(&server, "shown", device("core-test-shown", "Shown"));
+    sign_in(&shown).await;
+    shown.set_host(Some(Arc::new(FakeHost::default())));
+    wait_online_with_device_control(&shown, &events);
+    let run = start_long_run(&shown, &events).await;
+    assert_eq!(agent_look(&server, run_token(&run.project, &run.response)).await.0, 200, "the run is approved");
+
+    shown.set_device_connection(false);
+    events.wait_for("the socket to close", WAIT, |e| matches!(e, Event::Connection(ConnectionState::Disabled)).then_some(()));
+    shown.stop_agents();
+    drop(shown);
+
+    // The app starts again: the stop it could not send goes out right after hello.
+    let (again, events) = client_in(&server, &data_dir, device("core-test-shown", "Shown"));
+    let host = Arc::new(FakeHost::default());
+    again.set_host(Some(host.clone()));
+    wait_online(&events);
+    let (status, answer) = agent_look(&server, run_token(&run.project, &run.response)).await;
+    assert_eq!(status, 403, "{answer}");
+    assert!(host.calls.lock().unwrap().is_empty(), "the stopped run never reached the device again");
+    assert!(!data_dir.join("secrets/agents-stop").exists(), "the stop is no longer pending once sent");
+    again.cancel(&run.turn).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -275,4 +310,226 @@ async fn the_live_assistant_refuses_an_empty_instruction() {
     wait_online(&events);
     let started = shown.assist_start("core-test-shown", None, None, "  ").await;
     assert!(matches!(started, Err(Error::Refused(_))), "{started:?}");
+}
+
+// ------------------------------------------------------------------------------------------------ live assistant
+
+/// A scripted OpenAI-compatible endpoint (`/v1/chat/completions`, streamed). For the newest instruction it asks for
+/// one `act` (on the element named by the instruction: "Cancel" → 2, else 1), then says "Done."; an instruction with
+/// "slowly" is answered with slow text instead, so it can be corrected while the answer is being written.
+struct FakeModel {
+    port: u16,
+    requests: Arc<Mutex<Vec<ModelRequest>>>,
+}
+
+#[derive(Clone)]
+struct ModelRequest {
+    arrived: Instant,
+    answered: Option<Instant>,
+    messages: serde_json::Value,
+}
+
+/// The instructions (not the screen updates the server adds) among the messages, oldest first.
+fn instructions(messages: &serde_json::Value) -> Vec<String> {
+    let text = |m: &serde_json::Value| match &m["content"] {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(parts) => parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    };
+    messages.as_array().unwrap().iter().filter(|m| m["role"] == "user").map(text).filter(|t| !t.starts_with("The screen now")).collect()
+}
+
+fn acted_since_last_instruction(messages: &serde_json::Value) -> bool {
+    let list = messages.as_array().unwrap();
+    let last_instruction = list.iter().rposition(|m| m["role"] == "user" && !m["content"].as_str().is_some_and(|t| t.starts_with("The screen now")) && !m["content"].is_array());
+    let last_instruction = last_instruction.or_else(|| list.iter().rposition(|m| m["role"] == "user" && m["content"].is_array() && !m["content"][0]["text"].as_str().unwrap_or("").starts_with("The screen now")));
+    list.iter().skip(last_instruction.map_or(0, |i| i + 1)).any(|m| m["role"] == "tool")
+}
+
+enum Reply {
+    Act { element: u32 },
+    Text { pieces: Vec<&'static str>, pause: Duration },
+}
+
+impl FakeModel {
+    async fn start() -> FakeModel {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests: Arc<Mutex<Vec<ModelRequest>>> = Arc::default();
+        let log = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(serve(stream, log.clone()));
+            }
+        });
+        FakeModel { port, requests }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}/v1", self.port)
+    }
+}
+
+fn reply_for(messages: &serde_json::Value) -> Reply {
+    let said = instructions(messages);
+    let newest = said.last().cloned().unwrap_or_default();
+    if acted_since_last_instruction(messages) {
+        return Reply::Text { pieces: vec!["Done."], pause: Duration::ZERO };
+    }
+    if newest.contains("slowly") {
+        return Reply::Text { pieces: vec!["Looking "; 40], pause: Duration::from_millis(100) };
+    }
+    Reply::Act { element: if newest.contains("Cancel") { 2 } else { 1 } }
+}
+
+async fn serve(mut stream: tokio::net::TcpStream, log: Arc<Mutex<Vec<ModelRequest>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut data = Vec::new();
+    let mut buffer = [0u8; 65536];
+    let (head_end, length) = loop {
+        let Ok(n) = stream.read(&mut buffer).await else { return };
+        if n == 0 {
+            return;
+        }
+        data.extend_from_slice(&buffer[..n]);
+        if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&data[..end]).to_lowercase();
+            let length = head.lines().find_map(|l| l.strip_prefix("content-length:")).map_or(0, |v| v.trim().parse().unwrap());
+            break (end + 4, length);
+        }
+    };
+    while data.len() < head_end + length {
+        let Ok(n) = stream.read(&mut buffer).await else { return };
+        if n == 0 {
+            return;
+        }
+        data.extend_from_slice(&buffer[..n]);
+    }
+    // Only the chat endpoint is scripted (the server's account check may ask for other things).
+    let request_line = String::from_utf8_lossy(&data[..data.iter().position(|&b| b == b'\r').unwrap_or(0)]).to_string();
+    if !request_line.starts_with("POST ") || !request_line.contains("/chat/completions") {
+        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
+        return;
+    }
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&data[head_end..head_end + length]) else { return };
+    let index = {
+        let mut log = log.lock().unwrap();
+        log.push(ModelRequest { arrived: Instant::now(), answered: None, messages: body["messages"].clone() });
+        log.len() - 1
+    };
+    let event = |delta: serde_json::Value| format!("data: {}\n\n", serde_json::json!({"choices": [{"delta": delta}]}));
+    let mut out = String::from("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n");
+    match reply_for(&body["messages"]) {
+        Reply::Act { element } => {
+            let arguments = serde_json::json!({"actions": [{"type": "click", "element": element}]}).to_string();
+            out += &event(serde_json::json!({"tool_calls": [{"index": 0, "id": "call-1", "function": {"name": "act", "arguments": arguments}}]}));
+            out += "data: [DONE]\n\n";
+            if stream.write_all(out.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+        Reply::Text { pieces, pause } => {
+            if stream.write_all(out.as_bytes()).await.is_err() {
+                return;
+            }
+            for piece in pieces {
+                if stream.write_all(event(serde_json::json!({"content": piece})).as_bytes()).await.is_err() {
+                    return; // the server dropped the answer (a correction came)
+                }
+                tokio::time::sleep(pause).await;
+            }
+            if stream.write_all(b"data: [DONE]\n\n").await.is_err() {
+                return;
+            }
+        }
+    }
+    let _ = stream.shutdown().await;
+    log.lock().unwrap()[index].answered = Some(Instant::now());
+}
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_live_assistant_acts_takes_a_correction_and_keeps_a_record() {
+    let model = FakeModel::start().await;
+    let base_url = model.base_url();
+    let server = Server::start_with_env(&[
+        ("DEEPINFRA_ACCOUNTS", "chat"),
+        ("DEEPINFRA_CHAT_BASE_URL", &base_url),
+        ("DEEPINFRA_CHAT_API_KEY", "test-key"),
+        ("DEEPINFRA_CHAT_MODEL", "scripted"),
+    ]);
+    let (shown, events, _) = client(&server, "shown", device("core-test-shown", "Shown"));
+    sign_in(&shown).await;
+    let host = Arc::new(FakeHost::default());
+    host.quick_act.store(true, Ordering::SeqCst);
+    shown.set_host(Some(host.clone()));
+    wait_online_with_device_control(&shown, &events);
+    let account = shown.accounts().await.unwrap().into_iter().find(|a| a.provider == "deepinfra").expect("the scripted account");
+
+    // 1. An instruction: look, one act, "Done.", idle.
+    let started = Instant::now();
+    let assist = shown.assist_start("core-test-shown", Some(&account.id), None, "Press OK").await.unwrap();
+    let wait_idle = |what: &str| {
+        events.wait_for(what, WAIT, |e| match e {
+            Event::Assist { assist: id, event: AssistEvent::Idle { error } } if *id == assist => Some(error.clone()),
+            _ => None,
+        })
+    };
+    assert_eq!(wait_idle("the first instruction to be done"), None);
+    let calls = host.calls.lock().unwrap().clone();
+    assert!(matches!(&calls[..], [Call::Look { .. }, Call::Act { actions, .. }] if actions[0] == agenthub_core::Action::Click {
+        at: agenthub_core::Target::Element(1), button: MouseButton::Left, count: 1 }), "{calls:?}");
+    let requests = model.requests.lock().unwrap().clone();
+    let times = host.call_times.lock().unwrap().clone();
+    let (look, act) = (times[0], times[1]);
+    let model_time = requests[0].answered.unwrap() - requests[0].arrived;
+    let to_first_action = act.0 - started - model_time;
+    let start_to_look = look.0 - started;
+    let look_to_model = requests[0].arrived - look.1;
+    let model_to_act = act.0 - requests[0].answered.unwrap();
+    let act_to_model = requests[1].arrived - act.1;
+    println!(
+        "assistant: instruction to first action {:.1} ms without the model ({:.1} ms to the look, {:.1} ms look to model, {:.1} ms model to act); act answered to next model request {:.1} ms",
+        ms(to_first_action), ms(start_to_look), ms(look_to_model), ms(model_to_act), ms(act_to_model)
+    );
+
+    // 2. A correction while the answer is being written: the slow answer is dropped and asked again with it.
+    shown.assist_say(&assist, "Press OK slowly").unwrap();
+    events.wait_for("the slow answer to start", WAIT, |e| match e {
+        Event::Assist { assist: id, event: AssistEvent::Delta { .. } } if *id == assist => Some(()),
+        _ => None,
+    });
+    let corrected_at = Instant::now();
+    shown.assist_say(&assist, "No, press Cancel instead").unwrap();
+    assert_eq!(wait_idle("the corrected instruction to be done"), None);
+    let calls = host.calls.lock().unwrap().clone();
+    let acts: Vec<_> = calls.iter().filter_map(|c| match c { Call::Act { actions, .. } => Some(actions[0].clone()), _ => None }).collect();
+    assert_eq!(acts.len(), 2, "the slow answer led to no action: {calls:?}");
+    assert!(matches!(acts[1], agenthub_core::Action::Click { at: agenthub_core::Target::Element(2), .. }), "{acts:?}");
+    let requests = model.requests.lock().unwrap().clone();
+    let asked_again = requests.iter().find(|r| r.arrived > corrected_at).expect("asked again");
+    println!("assistant: correction to the model being asked again {:.1} ms", ms(asked_again.arrived - corrected_at));
+    assert!(instructions(&asked_again.messages).iter().any(|t| t.contains("Cancel instead")));
+
+    // 3. Stop, and the record in the person's project "Assistant".
+    shown.assist_stop(&assist).unwrap();
+    events.wait_for("the assistant to stop", WAIT, |e| match e {
+        Event::Assist { assist: id, event: AssistEvent::Stopped { .. } } if *id == assist => Some(()),
+        _ => None,
+    });
+    let project = shown.projects().await.unwrap().into_iter().find(|p| p.name == "Assistant").expect("the Assistant project");
+    let conversation = shown.conversations(&project.id).await.unwrap().into_iter().next().expect("the recorded conversation");
+    shown.open_conversation(&conversation.id).await.unwrap();
+    let recorded = events.wait_for("the recorded turns", WAIT, |e| match e {
+        Event::Conversation { id, change: agenthub_core::ConversationChange::Newest(page) } if *id == conversation.id => Some(page.turns.clone()),
+        _ => None,
+    });
+    let prompts: Vec<String> = recorded.iter().map(|t| t.prompt.to_string()).collect();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert_eq!(prompts[0], "Press OK");
+    assert!(prompts[1].contains("slowly") && prompts[1].contains("Cancel instead"), "{prompts:?}");
+    assert!(recorded.iter().all(|t| t.status == agenthub_core::api::Status::Done));
 }

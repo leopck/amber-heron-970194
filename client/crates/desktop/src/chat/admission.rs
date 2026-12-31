@@ -6,7 +6,10 @@
 //! viewport. The budget follows the machine: every frame that shaped new text tells how fast this machine shapes,
 //! and the budget is what fits in [`TARGET_MS`] at that speed.
 
-use std::time::Duration;
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
 
 /// Drawing-thread time per frame the new text may take. The rest of the 8 ms budget is for everything else.
 pub const TARGET_MS: f32 = 4.0;
@@ -53,6 +56,41 @@ impl ShapingBudget {
         let shaping_ms = (ms - self.base_ms).max(0.05);
         let observed = shaped as f32 / shaping_ms;
         self.bytes_per_ms += SMOOTHING * (observed - self.bytes_per_ms);
+    }
+}
+
+/// Times a frame of the conversation from its render to the end of its paint, shared with a paint callback.
+#[derive(Default)]
+pub struct FrameProbe {
+    started: Cell<Option<Instant>>,
+    shaping: Cell<usize>,
+    measured: Cell<Option<(usize, Duration)>>,
+    last_shaped: Cell<usize>,
+}
+
+impl FrameProbe {
+    /// The frame is being built; `shaped` bytes of new text were let in for it.
+    pub fn frame_started(&self, shaped: usize) {
+        self.started.set(Some(Instant::now()));
+        self.shaping.set(shaped);
+    }
+
+    /// The frame is painted.
+    pub fn painted(&self) {
+        if let Some(started) = self.started.take() {
+            self.measured.set(Some((self.shaping.get(), started.elapsed())));
+            self.last_shaped.set(self.shaping.get());
+        }
+    }
+
+    /// The last painted frame's new text and time, once.
+    pub fn take_measurement(&self) -> Option<(usize, Duration)> {
+        self.measured.take()
+    }
+
+    /// Bytes of new text the last painted frame shaped.
+    pub fn last_shaped(&self) -> usize {
+        self.last_shaped.get()
     }
 }
 

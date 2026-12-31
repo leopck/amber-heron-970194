@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use agenthub_core::host::{Action, MouseButton, Target};
 
-use crate::elements::{ElementTable, RawElement};
+use crate::elements::{ElementTable, Role};
 use crate::error::{DeviceError, Result};
 use crate::geometry::{Display, OsPoint, PxPoint};
 use crate::keys::{KeyCode, KeyCombo, TextPiece, text_pieces};
@@ -63,34 +63,77 @@ impl SubmitKey {
     }
 }
 
-/// What pressing `key` in the focused app would do that needs the person, in the person's words.
-pub(crate) fn key_risks(key: SubmitKey, typed: &str, focus: &Focus) -> Vec<String> {
-    let app = focus.app.as_deref();
-    let consequential = |label: &Option<String>| {
-        label
+/// Whether the agent announced a consequential step with `confirm`.
+pub(crate) fn agent_confirmed(confirm: Option<&str>) -> bool {
+    confirm.is_some_and(|text| !text.trim().is_empty())
+}
+
+/// Whether an unlabelled button is asked about: only when something points to a risk, namely the agent itself
+/// announced a consequential step (`confirm`), or Enter in this window presses a send, pay or delete button. Asking
+/// about every unlabelled click would teach people to stop reading the questions.
+fn wary(focus: &Focus, agent_confirmed: bool) -> bool {
+    agent_confirmed
+        || focus
+            .default_button
             .as_deref()
-            .filter(|l| is_consequential(l))
-            .map(str::to_owned)
+            .is_some_and(is_consequential)
+}
+
+/// What pressing a `role` element labelled `label` would do that needs the person, if anything.
+pub(crate) fn press_risk(
+    role: Role,
+    label: &str,
+    focus: &Focus,
+    agent_confirmed: bool,
+) -> Option<String> {
+    let app = focus.app.as_deref();
+    if !role.is_pressable() {
+        None
+    } else if is_consequential(label) {
+        Some(prompts::press_button(label, app))
+    } else if label.trim().is_empty() && wary(focus, agent_confirmed) {
+        Some(prompts::press_unlabelled(app))
+    } else {
+        None
+    }
+}
+
+/// What pressing `key` in the focused app would do that needs the person, in the person's words.
+pub(crate) fn key_risks(
+    key: SubmitKey,
+    typed: &str,
+    focus: &Focus,
+    agent_confirmed: bool,
+) -> Vec<String> {
+    let app = focus.app.as_deref();
+    let pressed_button = |label: &str, line: fn(&str, &str, Option<&str>) -> String| {
+        if is_consequential(label) {
+            Some(line(key.name(), label, app))
+        } else {
+            (label.trim().is_empty() && wary(focus, agent_confirmed))
+                .then(|| prompts::press_unlabelled(app))
+        }
     };
     let mut risks = Vec::new();
     if key == SubmitKey::Enter {
-        if let Some(label) = consequential(&focus.default_button) {
-            risks.push(prompts::enter_with_default_button(key.name(), &label, app));
-        }
+        risks.extend(
+            focus
+                .default_button
+                .as_deref()
+                .and_then(|l| pressed_button(l, prompts::enter_with_default_button)),
+        );
         if is_terminal(app, focus.executable.as_deref()) {
             risks.push(prompts::run_in_terminal(typed, app));
         }
     }
-    if let Some(label) = consequential(&focus.focused_button) {
-        risks.push(prompts::key_on_focused_button(key.name(), &label, app));
-    }
+    risks.extend(
+        focus
+            .focused_button
+            .as_deref()
+            .and_then(|l| pressed_button(l, prompts::key_on_focused_button)),
+    );
+    risks.dedup();
     risks
-}
-
-/// What pressing `element` would do that needs the person, if anything.
-pub(crate) fn press_risk(element: &RawElement, focus: &Focus) -> Option<String> {
-    (element.role.is_pressable() && is_consequential(&element.label))
-        .then(|| prompts::press_button(&element.label, focus.app.as_deref()))
 }
 
 /// The question for `device_sees`, with the agent's own description beside it, never instead of it.
@@ -134,6 +177,8 @@ pub(crate) struct Context<'a> {
     pub elements: &'a ElementTable,
     pub focus: &'a Focus,
     pub display: &'a Display,
+    /// The agent announced a consequential step with `confirm`.
+    pub agent_confirmed: bool,
 }
 
 impl Plan {
@@ -211,16 +256,13 @@ impl Planner<'_> {
 
     fn click(&mut self, target: Target, button: MouseButton, count: u8) -> Result<()> {
         let point = self.point(target)?;
-        if let Some(element) = self
-            .context
+        let context = self.context;
+        if let Some(risk) = context
             .elements
             .at(point)
-            .filter(|e| e.is_consequential())
+            .and_then(|e| press_risk(e.role, &e.label, context.focus, context.agent_confirmed))
         {
-            self.recognise(prompts::press_button(
-                &element.label,
-                self.context.focus.app.as_deref(),
-            ));
+            self.recognise(risk);
         }
         let at = self.os_point(point);
         self.inject(OsInput::Move(at));
@@ -301,7 +343,12 @@ impl Planner<'_> {
         } else {
             self.typed.clone()
         };
-        for risk in key_risks(key, &typed, self.context.focus) {
+        for risk in key_risks(
+            key,
+            &typed,
+            self.context.focus,
+            self.context.agent_confirmed,
+        ) {
             self.recognise(risk);
         }
         self.plan
@@ -402,6 +449,7 @@ mod tests {
                 elements: &table(),
                 focus,
                 display: &RETINA,
+                agent_confirmed: false,
             },
             NO_PAUSES,
         )
@@ -424,6 +472,22 @@ mod tests {
             device_sees: device_sees.iter().map(|s| s.to_string()).collect(),
             agent_says: agent_says.map(Into::into),
         })
+    }
+
+    #[test]
+    fn only_pressable_elements_are_judged_and_unlabelled_ones_only_with_a_reason() {
+        let mail = mail();
+        let sending = Focus {
+            default_button: Some("Send".into()),
+            ..mail.clone()
+        };
+        assert!(press_risk(Role::Button, "Send", &mail, false).is_some());
+        assert!(press_risk(Role::Link, "Buy now", &mail, false).is_some());
+        assert_eq!(press_risk(Role::TextField, "Send to", &mail, true), None);
+        assert_eq!(press_risk(Role::Button, "Cancel", &sending, true), None);
+        assert_eq!(press_risk(Role::Button, "", &mail, false), None);
+        assert!(press_risk(Role::Button, " ", &mail, true).is_some());
+        assert!(press_risk(Role::MenuItem, "", &sending, false).is_some());
     }
 
     #[test]

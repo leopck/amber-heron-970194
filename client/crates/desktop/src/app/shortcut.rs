@@ -41,9 +41,9 @@ pub enum ShortcutError {
     NotInstalled,
 }
 
-pub fn install(cx: &mut App) -> Result<(), ShortcutError> {
+/// Registers `hotkey` (the saved one, or [`default_hotkey`]) for the life of the app.
+pub fn install(hotkey: HotKey, cx: &mut App) -> Result<(), ShortcutError> {
     let manager = GlobalHotKeyManager::new()?;
-    let hotkey = default_hotkey();
     manager.register(hotkey)?;
     let id = Arc::new(AtomicU32::new(hotkey.id()));
     let (tx, rx) = async_channel::unbounded::<()>();

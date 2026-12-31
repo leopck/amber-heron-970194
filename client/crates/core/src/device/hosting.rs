@@ -10,6 +10,7 @@ use tokio::runtime::Handle;
 
 use super::outbox::Outbox;
 use super::protocol;
+use super::stop::PendingStop;
 use crate::config::{Capability, DeviceInfo};
 use crate::error::{Error, Result};
 use crate::event::{Event, SessionEvent};
@@ -53,6 +54,8 @@ struct HostingInner {
     /// The newest captured frame, for a viewer that was behind or has just come.
     latest: Mutex<Option<OwnedFrame>>,
     calls: Mutex<HashMap<u32, CancelToken>>,
+    /// A Stop not yet sent: every call is refused here meanwhile.
+    stop: Arc<PendingStop>,
     agent: Mutex<AgentPresence>,
     agent_generation: AtomicU64,
 }
@@ -180,7 +183,13 @@ impl FrameTarget for HostingInner {
 }
 
 impl Hosting {
-    pub(crate) fn new(outbox: Outbox, events: EventSink, runtime: Handle, device: Arc<Mutex<DeviceInfo>>) -> Self {
+    pub(crate) fn new(
+        outbox: Outbox,
+        events: EventSink,
+        runtime: Handle,
+        device: Arc<Mutex<DeviceInfo>>,
+        stop: Arc<PendingStop>,
+    ) -> Self {
         Self {
             inner: Arc::new(HostingInner {
                 outbox,
@@ -191,6 +200,7 @@ impl Hosting {
                 sessions: Mutex::new(HashMap::new()),
                 latest: Mutex::new(None),
                 calls: Mutex::new(HashMap::new()),
+                stop,
                 agent: Mutex::new(AgentPresence::default()),
                 agent_generation: AtomicU64::new(0),
             }),
@@ -343,6 +353,7 @@ impl Hosting {
         let refusal = match (&call, &host) {
             (Err(message), _) => Some(message.clone()),
             _ if !allowed => Some("Allow agents is off on this device".to_string()),
+            _ if self.inner.stop.is_pending() => Some(STOPPED_HERE.to_string()),
             (_, None) => Some("This device cannot be used by agents now".to_string()),
             _ => None,
         };
@@ -542,7 +553,9 @@ mod tests {
             allow_agents: false,
             push: PushRegistration::Keep,
         };
-        let hosting = Hosting::new(outbox, Arc::new(|_| {}), Handle::current(), Arc::new(Mutex::new(device)));
+        let secrets = Arc::new(crate::secret::FileSecretStore::new(std::env::temp_dir().join(format!("agenthub-hosting-{}", std::process::id()))));
+        let stop = Arc::new(PendingStop::load(Arc::new(crate::net::credentials::Credentials::load(secrets).unwrap())));
+        let hosting = Hosting::new(outbox, Arc::new(|_| {}), Handle::current(), Arc::new(Mutex::new(device)), stop);
         let host = Arc::new(CapturingHost::default());
         hosting.set_host(Some(host.clone()));
         hosting.accept(7, "Viewer".into(), false).unwrap();

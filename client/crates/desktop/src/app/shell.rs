@@ -1,15 +1,25 @@
-//! The main window's frame, after `.app`, `.sidebar` and `.main` in web/src/styles.css: a sidebar with the brand and
-//! the pages, and the page itself. The devices page and the live assistant come from `crate::devices`, which
-//! registers them with [`DevicesHooks::register`] at start.
-
-use gpui::{
-    AnyView, App, Context, FontWeight, Global, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
-};
+//! The main window's frame, after `.app`, `.sidebar` and `.main` in web/src/styles.css: a sidebar with the brand,
+//! the conversations and the pages, and the page itself. Signed out, the window shows the sign-in instead. The
+//! devices page and the live assistant come from `crate::devices`, which registers them with
+//! [`DevicesHooks::register`] once someone is signed in.
 
 use std::rc::Rc;
 
-use crate::theme::{size, theme};
+use gpui::{
+    AnyElement, AnyView, App, AppContext, Context, Entity, FontWeight, Global, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div,
+    prelude::FluentBuilder, px,
+};
+
+use crate::{
+    chat::{
+        library::{self, Library},
+        page::{ConversationPage, Opened},
+        sidebar::{ConversationList, ListEvent},
+    },
+    shell::{Session, inbox::NotificationsPage, settings::SettingsPage, signin::SignInView},
+    theme::theme,
+};
 
 const SIDEBAR_WIDTH: f32 = 272.0;
 
@@ -27,7 +37,6 @@ pub struct DevicesHooks {
 impl Global for DevicesHooks {}
 
 impl DevicesHooks {
-    #[expect(dead_code, reason = "called by crate::devices::init, which DesktopDevices is writing")]
     pub fn register(self, cx: &mut App) {
         cx.set_global(self);
     }
@@ -48,6 +57,8 @@ impl DevicesHooks {
 pub enum Page {
     Chats,
     Devices,
+    Notifications,
+    Settings,
 }
 
 impl Page {
@@ -55,23 +66,128 @@ impl Page {
         match self {
             Page::Chats => "Chats",
             Page::Devices => "Devices",
+            Page::Notifications => "Notifications",
+            Page::Settings => "Settings",
         }
     }
 }
 
+/// The parts of the window that belong to one sign-in.
+struct SignedIn {
+    library: Entity<Library>,
+    list: Entity<ConversationList>,
+    page: Entity<ConversationPage>,
+    devices: Option<AnyView>,
+    notifications: Option<AnyView>,
+    settings: Option<AnyView>,
+    _subscriptions: Vec<Subscription>,
+}
+
 pub struct Shell {
     page: Page,
-    devices: Option<AnyView>,
+    signed_in: Option<SignedIn>,
+    sign_in: Option<Entity<SignInView>>,
+    _session: Subscription,
 }
 
 impl Shell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self { page: Page::Chats, devices: DevicesHooks::page(window, cx) }
+        let session = cx.observe_global_in::<Session>(window, |this, window, cx| this.session_changed(window, cx));
+        let mut shell = Self { page: Page::Chats, signed_in: None, sign_in: None, _session: session };
+        shell.session_changed(window, cx);
+        if cx.has_global::<super::PendingConversation>() {
+            let pending = cx.remove_global::<super::PendingConversation>();
+            shell.open_conversation(&pending.0, window, cx);
+        }
+        shell
+    }
+
+    /// Follows sign-in and sign-out: the chat parts belong to the signed-in person's library.
+    fn session_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let library = library::sync_with_session(cx);
+        let same = matches!((&library, &self.signed_in), (Some(l), Some(s)) if l.entity_id() == s.library.entity_id());
+        if !same {
+            self.signed_in = library.map(|library| self.signed_in_parts(library, window, cx));
+            self.page = Page::Chats;
+        }
+        if self.signed_in.is_none() && self.sign_in.is_none() {
+            self.sign_in = Some(cx.new(|cx| SignInView::new(window, cx)));
+        }
+        if self.signed_in.is_some() {
+            self.sign_in = None;
+        }
+        if let Some(parts) = &mut self.signed_in
+            && parts.devices.is_none()
+        {
+            parts.devices = DevicesHooks::page(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn signed_in_parts(&self, library: Entity<Library>, window: &mut Window, cx: &mut Context<Self>) -> SignedIn {
+        let list = cx.new(|cx| ConversationList::new(library.clone(), window, cx));
+        let page = cx.new(|cx| ConversationPage::new(library.clone(), window, cx));
+        let subscriptions = vec![
+            cx.subscribe_in(&list, window, |this, _, event: &ListEvent, window, cx| this.list_event(event, window, cx)),
+            cx.observe(&page, |this, page, cx| {
+                let active = match page.read(cx).opened() {
+                    Opened::Conversation(c) => Some(c.id.clone()),
+                    _ => None,
+                };
+                if let Some(parts) = &this.signed_in {
+                    parts.list.update(cx, |list, cx| list.set_active(active, cx));
+                }
+            }),
+        ];
+        SignedIn { library, list, page, devices: None, notifications: None, settings: None, _subscriptions: subscriptions }
+    }
+
+    fn list_event(&mut self, event: &ListEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(parts) = &self.signed_in else { return };
+        let page = parts.page.clone();
+        match event {
+            ListEvent::Open(conversation) => page.update(cx, |page, cx| page.open(conversation.clone(), window, cx)),
+            ListEvent::OpenById(id) => page.update(cx, |page, cx| page.open_by_id(id, window, cx)),
+            ListEvent::New { project } => page.update(cx, |page, cx| page.start_new(project.clone(), window, cx)),
+        }
+        self.page = Page::Chats;
+        cx.notify();
+    }
+
+    /// Shows the Chats page on the conversation with this id.
+    pub fn open_conversation(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(parts) = &self.signed_in else { return };
+        parts.page.clone().update(cx, |page, cx| page.open_by_id(id, window, cx));
+        self.page = Page::Chats;
+        cx.notify();
+    }
+
+    fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = page;
+        if let Some(parts) = &mut self.signed_in {
+            match page {
+                Page::Notifications if parts.notifications.is_none() => {
+                    parts.notifications = Some(cx.new(|cx| NotificationsPage::new(window, cx)).into());
+                }
+                Page::Settings if parts.settings.is_none() => {
+                    parts.settings = Some(cx.new(|cx| SettingsPage::new(window, cx)).into());
+                }
+                _ => {}
+            }
+        }
+        cx.notify();
     }
 
     fn nav(&self, page: Page, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx);
         let active = self.page == page;
+        let label: SharedString = match page {
+            Page::Notifications => match Session::unread(cx) {
+                0 => page.label().into(),
+                n => format!("{} · {n}", page.label()).into(),
+            },
+            _ => page.label().into(),
+        };
         div()
             .id(SharedString::from(page.label()))
             .px(px(12.))
@@ -82,15 +198,33 @@ impl Shell {
             .text_color(if active { t.text } else { t.text_2 })
             .when(active, |d| d.bg(t.panel_3))
             .hover(|s| s.bg(t.panel_2))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.page = page;
-                cx.notify();
-            }))
-            .child(page.label())
+            .on_click(cx.listener(move |this, _, window, cx| this.show(page, window, cx)))
+            .child(label)
+    }
+
+    fn house_link(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if !crate::shell::house::is_offered(cx) {
+            return None;
+        }
+        let t = theme(cx);
+        Some(
+            div()
+                .id("house")
+                .px(px(12.))
+                .py(px(7.))
+                .rounded(px(8.))
+                .text_size(px(13.5))
+                .text_color(t.text_2)
+                .cursor_pointer()
+                .hover(|s| s.bg(t.panel_2))
+                .on_click(|_, _, cx| crate::shell::house::open(cx))
+                .child("House ↗"),
+        )
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx).clone();
+        let has_devices = self.signed_in.as_ref().is_some_and(|s| s.devices.is_some());
         div()
             .w(px(SIDEBAR_WIDTH))
             .flex_none()
@@ -102,6 +236,7 @@ impl Shell {
             .flex_col()
             .gap(px(4.))
             .px(px(12.))
+            .pb(px(12.))
             .child(
                 div()
                     .flex()
@@ -113,24 +248,29 @@ impl Shell {
                     .child(div().size(px(28.)).rounded(px(8.)).bg(t.accent))
                     .child(div().text_size(px(16.)).font_weight(FontWeight::BOLD).text_color(t.text).child("AgentHub")),
             )
+            .when_some(self.signed_in.as_ref().map(|s| s.list.clone()), |d, list| d.child(list))
+            .child(div().flex_none().h(px(1.)).bg(t.border).my(px(6.)))
             .child(self.nav(Page::Chats, cx))
-            .when(self.devices.is_some(), |d| d.child(self.nav(Page::Devices, cx)))
+            .when(has_devices, |d| d.child(self.nav(Page::Devices, cx)))
+            .child(self.nav(Page::Notifications, cx))
+            .child(self.nav(Page::Settings, cx))
+            .children(self.house_link(cx))
     }
 
-    fn main(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let t = theme(cx);
-        match (self.page, &self.devices) {
-            (Page::Devices, Some(view)) => view.clone().into_any_element(),
-            _ => div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(size::BODY))
-                .text_color(t.muted)
-                .child("Sign in to see your conversations.")
-                .into_any_element(),
-        }
+    fn main(&self) -> AnyElement {
+        let Some(parts) = &self.signed_in else {
+            return match &self.sign_in {
+                Some(view) => view.clone().into_any_element(),
+                None => div().into_any_element(),
+            };
+        };
+        let view = match self.page {
+            Page::Chats => Some(parts.page.clone().into()),
+            Page::Devices => parts.devices.clone(),
+            Page::Notifications => parts.notifications.clone(),
+            Page::Settings => parts.settings.clone(),
+        };
+        view.map_or_else(|| parts.page.clone().into_any_element(), |v: AnyView| v.into_any_element())
     }
 }
 
@@ -138,13 +278,14 @@ impl Render for Shell {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx);
         let (bg, text, font) = (t.bg, t.text, t.font.clone());
+        let signed_in = self.signed_in.is_some();
         div()
             .size_full()
             .flex()
             .bg(bg)
             .text_color(text)
             .font_family(font)
-            .child(self.sidebar(cx))
-            .child(div().flex_1().min_w_0().h_full().child(self.main(cx)))
+            .when(signed_in, |d| d.child(self.sidebar(cx)))
+            .child(div().flex_1().min_w_0().h_full().child(self.main()))
     }
 }

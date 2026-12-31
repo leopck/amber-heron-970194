@@ -1,7 +1,7 @@
 //! The frames of docs/DEVICES.md as Rust values.
 use serde_json::{Map, Value, json};
 
-use crate::api::{Device, Notification};
+use crate::api::{Device, Notification, NotificationStatus};
 use crate::config::{Capability, DeviceInfo, Platform, PushRegistration};
 use crate::event::AssistEvent;
 use crate::host::{Action, Call, CallAnswer, InputEvent, Mark, MouseButton, ScreenSize, Target};
@@ -137,7 +137,7 @@ pub(crate) fn notification(value: &Value) -> Notification {
         project_id: str_field(value, "projectId"),
         conversation_id: str_field(value, "conversationId"),
         turn_id: str_field(value, "turnId"),
-        read: value.get("status").and_then(Value::as_str).is_some_and(|s| s != "unread"),
+        status: NotificationStatus::parse(value.get("status").and_then(Value::as_str).unwrap_or("unread")),
         created_at: value.get("createdAt").and_then(Value::as_i64).unwrap_or(0),
     }
 }

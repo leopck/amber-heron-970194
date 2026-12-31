@@ -2,6 +2,7 @@
 //! devices' screens here.
 mod hosting;
 mod outbox;
+mod stop;
 pub(crate) mod protocol;
 pub(crate) mod socket;
 mod viewing;

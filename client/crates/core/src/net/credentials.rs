@@ -12,6 +12,8 @@ pub(crate) const SESSION_COOKIE: &str = "ah_session";
 pub(crate) const ACCESS_COOKIE: &str = "CF_Authorization";
 const SESSION_KEY: &str = "session";
 const ACCESS_KEY: &str = "cf-access";
+const AGENTS_STOP_KEY: &str = "agents-stop";
+const PUSH_CLEAR_KEY: &str = "push-clear";
 
 /// A cookie a web view needs to open the server's pages signed in.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,6 +82,34 @@ impl Credentials {
             }
         }
         Ok(())
+    }
+
+    /// The session cookie value now, to keep for after signing out (see `pending_push_clear`).
+    pub(crate) fn session_value(&self) -> Option<String> {
+        lock(&self.session).clone()
+    }
+
+    /// The `Cookie` header for a login that was signed out here but whose push registration the server still has.
+    pub(crate) fn pending_push_clear(&self) -> Result<Option<String>> {
+        let session = self.secrets.get(PUSH_CLEAR_KEY)?;
+        let access = lock(&self.access).clone();
+        Ok(session.map(|session| match access {
+            Some(access) => format!("{SESSION_COOKIE}={session}; {ACCESS_COOKIE}={access}"),
+            None => format!("{SESSION_COOKIE}={session}"),
+        }))
+    }
+
+    pub(crate) fn set_pending_push_clear(&self, session: Option<&str>) -> Result<()> {
+        store(&*self.secrets, PUSH_CLEAR_KEY, session)
+    }
+
+    /// A Stop of the agents that the server has not heard yet (see `device::stop`).
+    pub(crate) fn pending_agents_stop(&self) -> Result<bool> {
+        Ok(self.secrets.get(AGENTS_STOP_KEY)?.is_some())
+    }
+
+    pub(crate) fn set_pending_agents_stop(&self, pending: bool) -> Result<()> {
+        store(&*self.secrets, AGENTS_STOP_KEY, pending.then_some("1"))
     }
 
     pub(crate) fn web_cookies(&self, server: &Url) -> Vec<WebCookie> {

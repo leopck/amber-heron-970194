@@ -22,6 +22,7 @@ use url::Url;
 use super::hosting::Hosting;
 use super::outbox::Outbox;
 use super::protocol::{self, Incoming};
+use super::stop::{AGENTS_STOP, PendingStop};
 use super::viewing::{RemoteScreen, Viewing};
 use crate::api::Device;
 use crate::config::{DeviceInfo, PushRegistration};
@@ -67,6 +68,8 @@ struct Shared {
     device: Arc<Mutex<DeviceInfo>>,
     enabled: watch::Sender<bool>,
     outbox: Outbox,
+    /// A Stop of the agents the server has not heard yet.
+    stop: Arc<PendingStop>,
     hosting: Hosting,
     viewing: Viewing,
     opens: Mutex<HashMap<u32, PendingOpen>>,
@@ -82,8 +85,10 @@ impl DeviceSocket {
     pub(crate) fn start(server: Url, device: DeviceInfo, credentials: Arc<Credentials>, events: EventSink, runtime: Handle) -> Self {
         let outbox = Outbox::default();
         let device = Arc::new(Mutex::new(device));
+        let stop = Arc::new(PendingStop::load(credentials.clone()));
         let shared = Arc::new(Shared {
-            hosting: Hosting::new(outbox.clone(), events.clone(), runtime.clone(), device.clone()),
+            hosting: Hosting::new(outbox.clone(), events.clone(), runtime.clone(), device.clone(), stop.clone()),
+            stop,
             viewing: Viewing::new(outbox.clone(), events.clone(), runtime.clone()),
             server,
             credentials,
@@ -204,27 +209,14 @@ impl DeviceSocket {
         self.shared.outbox.send_json(&json!({"t": "assist.stop", "assist": assist}))
     }
 
-    /// Asks the server to forget this device's push registration; best effort, before signing out.
-    pub(crate) async fn clear_push(&self, wait: Duration) {
-        let hello = {
-            let mut device = lock(&self.shared.device);
-            device.push = PushRegistration::Clear;
-            let hello = protocol::hello(&device);
-            device.push = PushRegistration::Keep;
-            hello
-        };
-        if self.shared.outbox.send_json(&hello).is_ok() {
-            // The frame is queued; give the writer a moment to put it on the wire.
-            tokio::time::sleep(wait).await;
-        }
-    }
 }
 
 impl Shared {
     fn stop_agents(&self) {
+        self.stop.remember();
         self.hosting.end_agent_calls();
-        if let Err(e) = self.outbox.send_json(&json!({"t": "agents.stop"})) {
-            log::info!("agents.stop could not be sent ({e}); the next hello says whether agents are allowed");
+        if let Err(e) = self.outbox.send_text(AGENTS_STOP) {
+            log::info!("agents.stop waits for the connection ({e})");
         }
     }
 }
@@ -265,6 +257,14 @@ async fn run(shared: Arc<Shared>) {
     let mut enabled = shared.enabled.subscribe();
     let mut failures = 0u32;
     loop {
+        if *enabled.borrow() && !forget_old_push(&shared).await {
+            tokio::select! {
+                _ = tokio::time::sleep(backoff(failures)) => {}
+                _ = enabled.changed() => {}
+            }
+            failures = failures.saturating_add(1);
+            continue;
+        }
         if !*enabled.borrow_and_update() || !*signed_in.borrow_and_update() {
             emit(&shared, ConnectionState::Disabled);
             tokio::select! {
@@ -302,6 +302,58 @@ async fn run(shared: Arc<Shared>) {
             _ = signed_in.changed() => {}
         }
     }
+}
+
+/// A login signed out here may still have this device's push registration on the server (the logout happened
+/// offline, or the app quit first): connects once with that login and says `hello` with `push: null`. Returns false
+/// when it has to be tried again later.
+async fn forget_old_push(shared: &Shared) -> bool {
+    let cookie = match shared.credentials.pending_push_clear() {
+        Ok(Some(cookie)) => cookie,
+        Ok(None) => return true,
+        Err(e) => {
+            log::warn!("whether a push registration must be forgotten could not be read: {e}");
+            return true;
+        }
+    };
+    let forgotten = tokio::time::timeout(CONNECT_TIMEOUT, say_push_null(shared, cookie)).await;
+    let done = match forgotten {
+        Ok(Ok(())) => true,
+        // That login ended on the server: it cannot speak for the device any more. The server forgets its
+        // registration when the person's password changes; nothing more can be done from here.
+        Ok(Err(Error::SignedOut | Error::Server { status: 403 | 404, .. })) => true,
+        Ok(Err(e)) => {
+            log::info!("the old push registration is still to be forgotten: {e}");
+            false
+        }
+        Err(_) => false,
+    };
+    if done && let Err(e) = shared.credentials.set_pending_push_clear(None) {
+        log::warn!("the forgotten push registration could not be noted: {e}");
+    }
+    done
+}
+
+/// `hello` with `push: null` on a connection of its own, done once the server answered with `welcome`.
+async fn say_push_null(shared: &Shared, cookie: String) -> Result<()> {
+    let mut socket = handshake(shared, Some(cookie)).await?;
+    let hello = {
+        let mut device = lock(&shared.device).clone();
+        device.push = PushRegistration::Clear;
+        protocol::hello(&device)
+    };
+    socket.send(Message::text(hello.to_string())).await.map_err(|e| Error::Network(e.to_string()))?;
+    while let Some(message) = socket.next().await {
+        match message.map_err(|e| Error::Network(e.to_string()))? {
+            Message::Text(text) if matches!(protocol::parse_incoming(&text), Incoming::Welcome { .. }) => {
+                let _ = socket.close(None).await;
+                return Ok(());
+            }
+            Message::Close(frame) => return Err(Error::Refused(format!("closed: {frame:?}"))),
+            _ => {}
+        }
+    }
+    Err(Error::Network("the connection closed before welcome".into()))
 }
 
 /// Handles a close code after which the client does not reconnect by itself. Returns whether it was one.
@@ -369,11 +421,11 @@ fn socket_url(server: &Url) -> Result<Url> {
     Ok(url)
 }
 
-async fn handshake(shared: &Shared) -> Result<tokio_tungstenite::WebSocketStream<Box<dyn Io>>> {
+async fn handshake(shared: &Shared, cookie: Option<String>) -> Result<tokio_tungstenite::WebSocketStream<Box<dyn Io>>> {
     let url = socket_url(&shared.server)?;
     let stream = open_stream(&url).await?;
     let mut request = url.as_str().into_client_request().map_err(|e| Error::Protocol(e.to_string()))?;
-    if let Some(cookie) = shared.credentials.header() {
+    if let Some(cookie) = cookie {
         request.headers_mut().insert(COOKIE, cookie.parse().map_err(|_| Error::Protocol("bad cookie".into()))?);
     }
     let config = tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(MAX_FRAME_BYTES));
@@ -391,14 +443,17 @@ fn refused_upgrade(shared: &Shared, url: &Url, response: &tungstenite::http::Res
         emit(shared, ConnectionState::NeedsAccessLogin { url: target.clone() });
         return Error::NeedsAccessLogin(target);
     }
-    // A 401 here is not proof the login ended: a person still on a temporary password is refused too. The REST
-    // API (and close code 4401 on an open socket) tells for certain; until then this is a retry.
+    if status.as_u16() == 401 {
+        // Not proof the login ended: a person still on a temporary password is refused too. The REST API (and
+        // close code 4401 on an open socket) tells for certain; until then the main connection retries.
+        return Error::SignedOut;
+    }
     let body = response.body().as_deref().map(String::from_utf8_lossy).unwrap_or_default();
     Error::Server { status: status.as_u16(), message: body.chars().take(200).collect() }
 }
 
 async fn connect_and_serve(shared: &Arc<Shared>, failures: &mut u32) -> Ended {
-    let socket = match tokio::time::timeout(CONNECT_TIMEOUT, handshake(shared)).await {
+    let socket = match tokio::time::timeout(CONNECT_TIMEOUT, handshake(shared, shared.credentials.header())).await {
         Err(_) => return Ended::Lost("the server did not answer".into()),
         Ok(Err(e)) => return Ended::Lost(e.to_string()),
         Ok(Ok(socket)) => socket,
@@ -410,11 +465,19 @@ async fn connect_and_serve(shared: &Arc<Shared>, failures: &mut u32) -> Ended {
     if sender.send(Message::text(hello.to_string())).is_err() {
         return Ended::Lost("closed".into());
     }
+    // A Stop from while the device was offline goes out right after hello, before any call can be answered.
+    if shared.stop.is_pending() && sender.send(Message::text(AGENTS_STOP)).is_err() {
+        return Ended::Lost("closed".into());
+    }
     shared.outbox.connect(sender);
     let writer = async {
         while let Some(message) = outgoing.recv().await {
+            let is_stop = matches!(&message, Message::Text(text) if text.as_str() == AGENTS_STOP);
             if sink.send(message).await.is_err() {
                 break;
+            }
+            if is_stop {
+                shared.stop.sent();
             }
         }
     };
