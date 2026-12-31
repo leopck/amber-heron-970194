@@ -85,21 +85,16 @@ pub enum TrayError {
 
 /// Shows the icon and hands its menu choices and clicks to `on_action` on the UI thread.
 pub fn install(on_action: fn(TrayAction, &mut App), cx: &mut App) -> Result<(), TrayError> {
-    let icon = TrayIconBuilder::new()
-        .with_menu(Box::new(menu()?))
-        .with_tooltip(tooltip(0))
-        .with_icon(mark_icon(false)?)
-        .with_icon_as_template(cfg!(target_os = "macos"))
-        // Windows: a left click opens the window and a right click shows the menu; the Mac shows the menu on a click.
-        .with_menu_on_left_click(cfg!(target_os = "macos"))
-        .build()?;
+    let builder = with_mark(TrayIconBuilder::new().with_menu(Box::new(menu()?)).with_tooltip(tooltip(0)))?;
+    // Windows: a left click opens the window and a right click shows the menu; the Mac shows the menu on a click.
+    let icon = builder.with_menu_on_left_click(cfg!(target_os = "macos")).build()?;
     let (sender, receiver) = async_channel::unbounded::<TrayAction>();
     let menu_sender = sender.clone();
-    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
         if let Some(action) = TrayAction::from_id(&event.id) {
             let _ = menu_sender.try_send(action);
         }
-    }));
+    })));
     // Moves over the icon are reported too; only a finished left click wakes the UI thread.
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
         if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
@@ -148,6 +143,17 @@ fn menu() -> Result<Menu, tray_icon::menu::Error> {
         (item(TrayAction::Open), item(TrayAction::Assistant), item(TrayAction::StopSharing), item(TrayAction::Quit));
     let (first, second) = (PredefinedMenuItem::separator(), PredefinedMenuItem::separator());
     Menu::with_items(&[&open, &assistant, &first, &stop, &second, &quit])
+}
+
+/// The Mac's menu bar tints a template image itself, for light and dark menu bars.
+#[cfg(target_os = "macos")]
+fn with_mark(builder: TrayIconBuilder) -> Result<TrayIconBuilder, tray_icon::BadIcon> {
+    Ok(builder.with_icon_templated(mark_icon(false)?))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn with_mark(builder: TrayIconBuilder) -> Result<TrayIconBuilder, tray_icon::BadIcon> {
+    Ok(builder.with_icon(mark_icon(false)?))
 }
 
 fn mark_icon(unread_dot: bool) -> Result<Icon, tray_icon::BadIcon> {

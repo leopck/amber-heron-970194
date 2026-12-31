@@ -2,7 +2,10 @@
 
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use agenthub_core::{Client, api::Turn};
+use agenthub_core::{
+    Client,
+    api::{Part, Turn},
+};
 use gpui::SharedString;
 
 use super::{prepare::turn_state, row::TurnState};
@@ -34,6 +37,8 @@ pub trait TurnSource: Send + Sync + 'static {
     fn index(&self) -> SourceFuture<Vec<TurnSummary>>;
     /// These turns, in the order asked.
     fn load(&self, ids: Vec<SharedString>) -> SourceFuture<Vec<Arc<Turn>>>;
+    /// The whole output of a tool part the server sent shortened.
+    fn full_output(&self, turn: SharedString, part: SharedString) -> SourceFuture<Arc<str>>;
 }
 
 /// A conversation on the server, through the client's local store.
@@ -59,6 +64,16 @@ impl TurnSource for ClientTurns {
         Box::pin(async move {
             let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
             Ok(client.turns(&ids).await?)
+        })
+    }
+
+    fn full_output(&self, turn: SharedString, part: SharedString) -> SourceFuture<Arc<str>> {
+        let client = self.client.clone();
+        Box::pin(async move {
+            match client.full_part(&turn, &part).await? {
+                Part::Tool(tool) => Ok(tool.output.into()),
+                other => Err(SourceError(format!("part {} of turn {turn} is not a tool call", other.id()))),
+            }
         })
     }
 }

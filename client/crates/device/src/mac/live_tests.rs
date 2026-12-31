@@ -11,6 +11,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::thread;
@@ -28,7 +29,7 @@ use objc2_core_graphics::{
 };
 use serde_json::Value;
 
-use super::capture::{MacCapture, Pacing};
+use super::capture::{FrameCounts, MacCapture};
 use super::display::main_display;
 use super::elements::{element_at, focus, foreground, system_wide_focus};
 use super::input::Injector;
@@ -228,6 +229,9 @@ struct Arrival {
     probe: Option<[u8; 4]>,
 }
 
+/// The probe pixel and the changed rectangles of one arrival.
+type ProbeTrace = (Option<[u8; 4]>, Option<Vec<Rect>>);
+
 #[derive(Default)]
 struct Recorder {
     arrivals: Mutex<Vec<Arrival>>,
@@ -314,6 +318,15 @@ impl Recorder {
             .skip(1)
             .filter(|a| a.dirty.is_none())
             .count()
+    }
+
+    fn probes_since(&self, skip: usize) -> Vec<ProbeTrace> {
+        let arrivals = self.arrivals.lock().unwrap_or_else(PoisonError::into_inner);
+        arrivals
+            .iter()
+            .skip(skip)
+            .map(|a| (a.probe, a.dirty.clone()))
+            .collect()
     }
 
     fn last_probe(&self) -> Option<[u8; 4]> {
@@ -504,10 +517,151 @@ fn check_strip_changes(display: &Display, window: &mut TestWindow) -> (MacCaptur
         milliseconds(&mut to_encoded)
     ));
     report(format!(
-        "frames without changed rectangles after the first: {}",
-        recorder.without_rectangles()
+        "frames without changed rectangles after the first: {}; ScreenCaptureKit: {}",
+        recorder.without_rectangles(),
+        describe_counts(capture.counts())
     ));
     (capture, recorder)
+}
+
+fn describe_counts(counts: &FrameCounts) -> String {
+    let load = |n: &AtomicU32| n.load(Ordering::Relaxed);
+    let [complete, idle, blank, suspended, started, stopped] =
+        counts.by_status.each_ref().map(load);
+    format!(
+        "{complete} complete, {idle} idle, {blank} blank, {suspended} suspended, {started} started, {stopped} stopped; \
+         {} unreadable, {} complete with an empty list of changed rectangles",
+        load(&counts.unreadable),
+        load(&counts.no_rectangles)
+    )
+}
+
+#[test]
+#[ignore = "needs a disposable Mac desktop; see the module documentation"]
+fn pointer_moves_reach_frames_with_rectangles_around_the_pointer() {
+    require_disposable_mac();
+    let display = main_display().expect("the main display");
+    let window = TestWindow::open();
+    let (capture, recorder) = start_capture(&display);
+    let strip = window.frame("strip");
+    let mut injector = Injector::default();
+    let mut problems = Vec::new();
+    for step in 0..10 {
+        thread::sleep(Duration::from_millis(150));
+        let at = OsPoint {
+            x: strip.x + 20.0 + 25.0 * f64::from(step),
+            y: strip.y + strip.h / 2.0,
+        };
+        let pointer = display
+            .rect_to_px(OsRect {
+                x: at.x,
+                y: at.y,
+                w: 1.0,
+                h: 1.0,
+            })
+            .expect("on the display");
+        let before = recorder.count();
+        injector
+            .inject(&OsInput::Move(at))
+            .expect("the pointer moves");
+        match recorder.wait_for(before, |_| true) {
+            None => problems.push(format!("step {step}: no frame after the pointer moved")),
+            Some(arrival) if changed_around(&arrival, pointer).is_none() => problems.push(format!(
+                "step {step}: the frame's changed rectangles {:?} miss the pointer at {pointer:?}",
+                arrival.dirty
+            )),
+            Some(_) => {}
+        }
+    }
+    report(format!(
+        "pointer moves: {} problems; ScreenCaptureKit: {}",
+        problems.len(),
+        describe_counts(capture.counts())
+    ));
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+#[ignore = "needs a disposable Mac desktop; see the module documentation"]
+fn processor_time_while_an_animation_plays_with_and_without_a_frame_limit() {
+    require_disposable_mac();
+    let display = main_display().expect("the main display");
+    let mut window = TestWindow::open();
+    const SECONDS: u64 = 5;
+    for limit in [None, Some(60)] {
+        let recorder = Arc::new(Recorder::default());
+        let capture = match limit {
+            None => MacCapture::start(&display, &[], Arc::clone(&recorder) as _),
+            Some(per_second) => {
+                MacCapture::start_limited(&display, &[], Arc::clone(&recorder) as _, per_second)
+            }
+        }
+        .expect("the capture starts");
+        recorder.wait_for(0, |_| true).expect("a first frame");
+        window.command("animate");
+        window.next("animating");
+        thread::sleep(Duration::from_millis(300));
+        let (own, server, frames) = (
+            own_processor_time(),
+            processor_time_of("WindowServer"),
+            recorder.count(),
+        );
+        thread::sleep(Duration::from_secs(SECONDS));
+        let own = own_processor_time() - own;
+        let server = processor_time_of("WindowServer") - server;
+        let frames = recorder.count() - frames;
+        window.command("still");
+        window.next("still");
+        drop(capture);
+        let share = |time: Duration| 100.0 * time.as_secs_f64() / SECONDS as f64;
+        report(format!(
+            "animation, {}: {:.0} frames/s; this process {:.1} % of a core, WindowServer {:.1} %",
+            limit.map_or("no frame limit".to_owned(), |n| format!(
+                "at most {n} frames/s"
+            )),
+            frames as f64 / SECONDS as f64,
+            share(own),
+            share(server)
+        ));
+    }
+}
+
+/// Processor time this process used so far, user and system.
+fn own_processor_time() -> Duration {
+    // SAFETY: getrusage fills the zeroed struct it is given.
+    let usage = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_SELF, &mut usage);
+        usage
+    };
+    let time = |t: libc::timeval| {
+        Duration::from_secs(t.tv_sec as u64) + Duration::from_micros(t.tv_usec as u64)
+    };
+    time(usage.ru_utime) + time(usage.ru_stime)
+}
+
+/// Processor time of the processes called `name`, as `ps` reports it (minutes:seconds.hundredths).
+fn processor_time_of(name: &str) -> Duration {
+    let output = Command::new("ps")
+        .args(["-A", "-o", "time=,comm="])
+        .output()
+        .expect("ps runs");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.trim().split_once(' '))
+        .filter(|(_, command)| command.trim().rsplit('/').next() == Some(name))
+        .map(|(time, _)| parse_ps_time(time))
+        .sum()
+}
+
+fn parse_ps_time(time: &str) -> Duration {
+    time.split(':').fold(Duration::ZERO, |total, part| {
+        total * 60
+            + Duration::from_secs_f64(
+                part.parse::<f64>()
+                    .unwrap_or_else(|_| panic!("ps time {time:?}")),
+            )
+    })
 }
 
 /// The main display in a mode with two pixels per point, for this process only; macOS restores the mode when the
@@ -578,60 +732,58 @@ fn where_the_time_from_a_change_to_its_frame_goes() {
     let strip = display
         .rect_to_px(window.frame("strip"))
         .expect("the strip is on the main display");
-    for pacing in [Pacing::Limited, Pacing::DisplayRate] {
-        let recorder = Arc::new(Recorder::default());
-        let starting = Instant::now();
-        let capture = MacCapture::start_paced(&display, &[], Arc::clone(&recorder) as _, pacing)
-            .expect("the capture starts");
-        let started = starting.elapsed();
-        recorder.wait_for(0, |_| true).expect("a first frame");
-        report(format!(
-            "{pacing:?}: starting took {:.1} ms, first frame {:.1} ms after the start",
-            ms(started),
-            ms(starting.elapsed())
-        ));
-        let (mut drawing, mut to_display, mut delivery, mut total) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for _ in 0..ROUNDS * 2 {
-            thread::sleep(Duration::from_millis(137));
-            let before = recorder.count();
-            let sent = Instant::now();
-            window.command("flash");
-            let drawn = window.next("flashed")["drawn"]
-                .as_f64()
-                .map(instant_at_host_seconds)
-                .expect("the window says when it drew");
-            let arrival = recorder
-                .wait_for(before, |a| {
-                    a.dirty.is_some() && changed_around(a, strip).is_some()
-                })
-                .expect("the strip's frame");
-            let displayed = arrival
-                .displayed
-                .expect("ScreenCaptureKit says when the frame was displayed");
-            drawing.push(drawn.saturating_duration_since(sent));
-            to_display.push(displayed.saturating_duration_since(drawn));
-            delivery.push(arrival.at.saturating_duration_since(displayed));
-            total.push(arrival.at - sent);
-        }
-        report(format!(
-            "{pacing:?}: command to drawn in the window (test overhead): {}",
-            milliseconds(&mut drawing)
-        ));
-        report(format!(
-            "{pacing:?}: drawn to on the display (refresh wait and compositing): {}",
-            milliseconds(&mut to_display)
-        ));
-        report(format!(
-            "{pacing:?}: on the display to our callback (ScreenCaptureKit and our queue): {}",
-            milliseconds(&mut delivery)
-        ));
-        report(format!(
-            "{pacing:?}: command to frame in total: {}",
-            milliseconds(&mut total)
-        ));
-        drop(capture);
+    let recorder = Arc::new(Recorder::default());
+    let starting = Instant::now();
+    let capture =
+        MacCapture::start(&display, &[], Arc::clone(&recorder) as _).expect("the capture starts");
+    let started = starting.elapsed();
+    recorder.wait_for(0, |_| true).expect("a first frame");
+    report(format!(
+        "starting took {:.1} ms, first frame {:.1} ms after the start",
+        ms(started),
+        ms(starting.elapsed())
+    ));
+    let (mut drawing, mut to_display, mut delivery, mut total) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..ROUNDS * 2 {
+        thread::sleep(Duration::from_millis(137));
+        let before = recorder.count();
+        let sent = Instant::now();
+        window.command("flash");
+        let drawn = window.next("flashed")["drawn"]
+            .as_f64()
+            .map(instant_at_host_seconds)
+            .expect("the window says when it drew");
+        let arrival = recorder
+            .wait_for(before, |a| {
+                a.dirty.is_some() && changed_around(a, strip).is_some()
+            })
+            .expect("the strip's frame");
+        let displayed = arrival
+            .displayed
+            .expect("ScreenCaptureKit says when the frame was displayed");
+        drawing.push(drawn.saturating_duration_since(sent));
+        to_display.push(displayed.saturating_duration_since(drawn));
+        delivery.push(arrival.at.saturating_duration_since(displayed));
+        total.push(arrival.at - sent);
     }
+    report(format!(
+        "command to drawn in the window (test overhead): {}",
+        milliseconds(&mut drawing)
+    ));
+    report(format!(
+        "drawn to on the display (refresh wait and compositing): {}",
+        milliseconds(&mut to_display)
+    ));
+    report(format!(
+        "on the display to our callback (ScreenCaptureKit and our queue): {}",
+        milliseconds(&mut delivery)
+    ));
+    report(format!(
+        "command to frame in total: {}",
+        milliseconds(&mut total)
+    ));
+    drop(capture);
 }
 
 fn ms(duration: Duration) -> f64 {
@@ -870,7 +1022,7 @@ fn time_from_injected_click_to_changed_frame() {
     require_disposable_mac();
     let display = main_display().expect("the main display");
     let window = TestWindow::open();
-    let (_capture, recorder) = start_capture(&display);
+    let (capture, recorder) = start_capture(&display);
     let pad = window.frame("pad");
     let pad_px = display
         .rect_to_px(pad)
@@ -882,7 +1034,7 @@ fn time_from_injected_click_to_changed_frame() {
         .inject(&OsInput::Move(centre(pad)))
         .expect("the pointer moves");
     thread::sleep(Duration::from_millis(300));
-    let mut latencies = Vec::new();
+    let (mut latencies, mut misses) = (Vec::new(), Vec::new());
     for round in 0..ROUNDS {
         thread::sleep(Duration::from_millis(600));
         let colour = recorder
@@ -891,17 +1043,22 @@ fn time_from_injected_click_to_changed_frame() {
         let before = recorder.count();
         let clicked_at = Instant::now();
         click(&mut injector, centre(pad), MouseButton::Left, 1);
-        window.next("down");
-        let arrival = recorder.wait_for(before, |a| a.probe.is_some_and(|p| p != colour));
-        let arrival = arrival.unwrap_or_else(|| {
-            panic!("round {round}: the pad's colour {colour:?} never changed in a frame")
-        });
-        latencies.push(arrival.at - clicked_at);
+        let down = window.next("down");
+        match recorder.wait_for(before, |a| a.probe.is_some_and(|p| p != colour)) {
+            Some(arrival) => latencies.push(arrival.at - clicked_at),
+            None => misses.push(format!(
+                "round {round}: the window reported {down} but no frame changed the pad's colour {colour:?}; frames since \
+                 the click: {:?}",
+                recorder.probes_since(before)
+            )),
+        }
     }
     report(format!(
-        "injected click to captured frame showing its effect: {}",
-        milliseconds(&mut latencies)
+        "injected click to captured frame showing its effect: {}; ScreenCaptureKit: {}",
+        milliseconds(&mut latencies),
+        describe_counts(capture.counts())
     ));
+    assert!(misses.is_empty(), "{misses:#?}");
 }
 
 // ---------------------------------------------------------------- watching the person
@@ -999,12 +1156,13 @@ fn elements_include_the_fields_without_the_password_and_the_default_button() {
         .iter()
         .find(|e| e.role == Role::Button && e.label == "Send")
         .expect("the Send button");
-    let expected = window.frame("send");
-    assert!(
-        (send.frame.x - expected.x).abs() <= 2.0 && (send.frame.y - expected.y).abs() <= 2.0,
-        "{:?} vs {expected:?}",
-        send.frame
-    );
+    // AppKit's view frame includes the bezel's margin, so the Accessibility frame lies inside it.
+    let view = window.frame("send");
+    let inside = send.frame.x >= view.x - 1.0
+        && send.frame.y >= view.y - 1.0
+        && send.frame.x + send.frame.w <= view.x + view.w + 1.0
+        && send.frame.y + send.frame.h <= view.y + view.h + 1.0;
+    assert!(inside, "{:?} outside {view:?}", send.frame);
     assert!(
         !format!("{found:?}").contains("hunter2"),
         "the password appears nowhere"

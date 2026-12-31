@@ -1,6 +1,6 @@
 #![cfg(unix)]
 //! The client against a real local AgentHub (see tests/common). Each test boots its own server.
-mod common;
+use agenthub_testkit as common;
 
 use std::sync::Arc;
 use std::time::Duration;

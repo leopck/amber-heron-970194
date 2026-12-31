@@ -1,7 +1,7 @@
 #![cfg(unix)]
 //! The device socket against a real local AgentHub: one client shows its (synthetic) screen, another views and
 //! controls it, an agent looks at it, and the close codes of docs/DEVICES.md. No real screen or input is touched.
-mod common;
+use agenthub_testkit as common;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -95,6 +95,11 @@ fn wait_online(events: &common::Events) {
     events.wait_for("the device socket to be online", WAIT, |e| matches!(e, Event::Connection(ConnectionState::Online)).then_some(()));
 }
 
+fn wait_online_with_device_control(client: &agenthub_core::Client, events: &common::Events) {
+    wait_online(events);
+    assert!(client.server_allows_device_control(), "the test server runs with DEVICE_CONTROL=on");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_viewer_sees_and_controls_another_device() {
     let server = Server::start();
@@ -102,7 +107,7 @@ async fn a_viewer_sees_and_controls_another_device() {
     sign_in(&shown).await;
     let host = Arc::new(FakeHost::default());
     shown.set_host(Some(host.clone()));
-    wait_online(&shown_events);
+    wait_online_with_device_control(&shown, &shown_events);
     let (viewer, viewer_events, _) = client(&server, "viewer", device("core-test-viewer", "Viewer"));
     sign_in(&viewer).await;
     wait_online(&viewer_events);

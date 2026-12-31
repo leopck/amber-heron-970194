@@ -4,19 +4,24 @@
 //! Positions are anchored to list items, so loading or dropping turns away from the visible ones never moves what
 //! the reader sees.
 
-use std::sync::Arc;
+use std::{collections::HashMap, rc::Rc, sync::Arc};
 
 use gpui::{
-    App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, FollowMode, InteractiveElement,
-    IntoElement, KeyBinding, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Render, SharedString, Styled, Window, actions, canvas, div, list, px,
+    App, AppContext, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, FollowMode,
+    InteractiveElement, IntoElement, KeyBinding, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, SharedString, Styled, Subscription, Window,
+    actions, canvas, div, list, prelude::FluentBuilder, px,
 };
+use gpui_component::input::{InputEvent, InputState};
+use url::Url;
 
 use super::{
+    admission::{FrameProbe, ShapingBudget},
     items::{Item, Items, Splice},
+    links::{self, LinkBase, LinkTarget},
     prepare::estimate_row,
     render,
-    row::Row,
+    row::{Row, RowBody, RowKey},
     selection::{HitMap, SelectableRows, Selection, TextPoint},
 };
 use crate::images::ImageStore;
@@ -41,9 +46,20 @@ pub fn bind_keys(cx: &mut App) {
 /// What the reader did in the conversation; the owner of the turns acts on it.
 #[derive(Clone, Debug)]
 pub enum ChatEvent {
+    /// A tool group, thinking or file list opened or closed; `group` is its reader-state key.
     ToggleFold { turn: SharedString, group: SharedString },
-    #[expect(dead_code, reason = "read by the app window, which sends the answer; not written yet")]
-    Answer { turn: SharedString, response: SharedString, text: SharedString },
+    /// A tool call opened or closed.
+    ToggleStep { turn: SharedString, part: SharedString },
+    /// "Show all" or "Show less" on a long tool output.
+    ShowAll { turn: SharedString, part: SharedString },
+    /// The answer to the agent's question, sent as the next message.
+    Answer { text: SharedString },
+    /// Stop a running turn or remove a queued one.
+    Cancel { turn: SharedString },
+    /// Fetch a file from the server with the login: `path` on the server, saved as `name`.
+    Download { path: SharedString, name: SharedString },
+    /// Fetch a file of the conversation's project by its workspace path.
+    DownloadProjectFile { path: SharedString },
     /// Turns `first..=last` are visible: load what is near them, drop what is far.
     Viewport { first: usize, last: usize },
 }
@@ -55,6 +71,19 @@ enum Drag {
     Scrollbar,
 }
 
+/// What links in the conversation resolve against.
+#[derive(Clone, Debug)]
+struct LinkContext {
+    server: Url,
+    project: Option<SharedString>,
+}
+
+impl LinkContext {
+    fn base(&self) -> LinkBase<'_> {
+        LinkBase { server: &self.server, project: self.project.as_deref() }
+    }
+}
+
 pub struct ChatView {
     items: Items,
     list: ListState,
@@ -64,6 +93,16 @@ pub struct ChatView {
     images: Entity<ImageStore>,
     focus: FocusHandle,
     reported: Option<(usize, usize)>,
+    /// Rows of turns waiting to be let into the list, oldest first; see [`super::admission`].
+    incoming: Vec<(SharedString, Vec<Arc<Row>>)>,
+    budget: ShapingBudget,
+    probe: Rc<FrameProbe>,
+    links: Option<LinkContext>,
+    /// Where the link under the mouse leads, shown at the bottom of the conversation.
+    hovered_link: Option<SharedString>,
+    /// The turn whose question can be answered now.
+    answerable: Option<SharedString>,
+    reply: Option<(Entity<InputState>, Subscription)>,
 }
 
 impl EventEmitter<ChatEvent> for ChatView {}
@@ -97,7 +136,37 @@ impl ChatView {
             images,
             focus: cx.focus_handle(),
             reported: None,
+            incoming: Vec::new(),
+            budget: ShapingBudget::default(),
+            probe: Rc::default(),
+            links: None,
+            hovered_link: None,
+            answerable: None,
+            reply: None,
         }
+    }
+
+    /// Links resolve against `server`, relative ones as files of `project`.
+    pub fn set_link_base(&mut self, server: Url, project: Option<SharedString>) {
+        self.links = Some(LinkContext { server, project });
+    }
+
+    /// The turn whose question the person can answer now (the last one, when nothing runs).
+    pub fn set_answerable(&mut self, turn: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.answerable != turn {
+            self.answerable = turn;
+            cx.notify();
+        }
+    }
+
+    /// Bytes of new text let into the list for the frame drawn last; the shaping that frame did.
+    pub fn shaped_last_frame(&self) -> usize {
+        self.probe.last_shaped()
+    }
+
+    /// Whether rows are still waiting to be let in.
+    pub fn has_incoming(&self) -> bool {
+        !self.incoming.is_empty()
     }
 
     pub fn item_count(&self) -> usize {
@@ -125,7 +194,7 @@ impl ChatView {
     }
 
     pub fn is_loaded(&self, turn: usize) -> bool {
-        self.items.turn(turn).is_some_and(|t| t.loaded)
+        self.items.is_loaded(turn)
     }
 
     pub fn loaded_turns(&self) -> Vec<usize> {
@@ -135,10 +204,37 @@ impl ChatView {
     /// Shows a conversation of these turns (oldest first, with estimated heights), none loaded, at its end.
     pub fn reset(&mut self, turns: Vec<(SharedString, f32)>, cx: &mut Context<Self>) {
         self.items.reset(turns);
+        self.incoming.clear();
         self.list.reset(self.items.len());
         self.list.set_follow_mode(FollowMode::Tail);
         self.selection.clear();
         self.reported = None;
+        cx.notify();
+    }
+
+    /// The same conversation with a newer list of turns (more history arrived): loaded turns keep their rows and
+    /// the reader stays on the same row.
+    pub fn reindex(&mut self, turns: Vec<(SharedString, f32)>, cx: &mut Context<Self>) {
+        let following = self.list.is_following_tail();
+        let top = self.list.logical_scroll_top();
+        let anchor = self.items.len().checked_sub(1).map(|last| {
+            let ix = top.item_ix.min(last);
+            let turn = self.items.turn_of_item(ix);
+            (self.items.turn(turn).map(|t| t.id.clone()), ix - self.items.first_item(turn))
+        });
+        self.items.rebuild(turns);
+        self.list.reset(self.items.len());
+        self.selection.clear();
+        self.reported = None;
+        if following {
+            self.list.set_follow_mode(FollowMode::Tail);
+        } else if let Some((Some(id), into_turn)) = anchor
+            && let Some(turn) = self.items.turn_by_id(&id)
+        {
+            let items = self.items.items_of(turn);
+            let item_ix = (items.start + into_turn).min(items.end - 1);
+            self.list.scroll_to(ListOffset { item_ix, offset_in_item: top.offset_in_item });
+        }
         cx.notify();
     }
 
@@ -150,32 +246,88 @@ impl ChatView {
         turn
     }
 
-    /// Shows `rows` for `turn`. A turn already shown has only its changed rows replaced.
-    pub fn load_turn(&mut self, turn: usize, rows: Vec<Arc<Row>>, cx: &mut Context<Self>) {
-        if turn >= self.items.turn_count() {
-            return;
+    /// Shows `rows` for the turn `id` once the shaping budget lets them in; a newer version of rows still waiting
+    /// replaces the older one.
+    pub fn load_turn(&mut self, id: SharedString, rows: Vec<Arc<Row>>, cx: &mut Context<Self>) {
+        match self.incoming.iter_mut().find(|(waiting, _)| *waiting == id) {
+            Some(entry) => entry.1 = rows,
+            None => self.incoming.push((id, rows)),
         }
+        cx.notify();
+    }
+
+    /// Lets waiting rows into the list: those of turns away from the viewport freely (they are not laid out), those
+    /// near it while the frame's shaping budget lasts, and always at least one turn so the list makes progress.
+    fn admit_incoming(&mut self, window: &mut Window) {
+        let budget = self.budget.bytes();
+        let (first, last) = if self.items.turn_count() == 0 { (0, 0) } else { self.visible_turns() };
+        let viewport = self.list.viewport_bounds().size.height.as_f32();
+        let mut spent = 0;
+        let mut ix = 0;
+        while ix < self.incoming.len() {
+            let Some(turn) = self.items.turn_by_id(&self.incoming[ix].0) else {
+                self.incoming.remove(ix);
+                continue;
+            };
+            let near = turn + 1 >= first && turn <= last + 1;
+            let cost = if near { self.new_text_bytes(turn, &self.incoming[ix].1, viewport) } else { 0 };
+            if cost > 0 && spent > 0 && spent + cost > budget {
+                ix += 1;
+                continue;
+            }
+            let (_, rows) = self.incoming.remove(ix);
+            self.show_rows(turn, rows);
+            spent += cost;
+        }
+        self.probe.frame_started(spent);
+        if !self.incoming.is_empty() {
+            window.request_animation_frame();
+        }
+    }
+
+    /// Bytes of text `rows` would shape in a viewport of `viewport` pixels that the turn's current rows do not
+    /// already show.
+    fn new_text_bytes(&self, turn: usize, rows: &[Arc<Row>], viewport: f32) -> usize {
+        let old: HashMap<RowKey, &Arc<Row>> =
+            self.items.items_of(turn).filter_map(|ix| self.items.row(ix)).map(|r| (r.key, r)).collect();
+        let mut height = 0.;
+        let mut bytes = 0;
+        for row in rows {
+            if height > viewport {
+                break;
+            }
+            height += estimate_row(row);
+            if !old.get(&row.key).is_some_and(|o| same(o, row)) {
+                bytes += row.shaping_bytes();
+            }
+        }
+        bytes
+    }
+
+    /// Puts `rows` in place of what `turn` shows; a turn already shown has only its changed rows replaced.
+    fn show_rows(&mut self, turn: usize, rows: Vec<Arc<Row>>) {
         self.items.set_estimate(turn, super::prepare::estimate_rows(&rows));
         let anchor = self.list.logical_scroll_top();
         let before = self.items.items_of(turn);
         let old: Vec<Arc<Row>> = before.clone().filter_map(|ix| self.items.row(ix).cloned()).collect();
-        let was_loaded = self.items.turn(turn).is_some_and(|t| t.loaded);
+        let was_loaded = self.items.is_loaded(turn);
         let new_rows = rows.clone();
         let splice = self.items.load(turn, rows);
         let splice = if was_loaded { narrow(&old, &new_rows, splice) } else { Some(splice) };
         let Some(splice) = splice else { return };
         self.apply(splice.clone());
         self.keep_anchor(anchor, &splice, &new_rows, before.start);
-        cx.notify();
     }
 
-    /// Drops `turn`'s rows; it shows as a placeholder again.
-    pub fn unload_turn(&mut self, turn: usize, cx: &mut Context<Self>) {
-        if !self.is_loaded(turn) {
+    /// Drops the rows of `turns` (ascending); they show as placeholders again.
+    pub fn unload_turns(&mut self, turns: &[usize], cx: &mut Context<Self>) {
+        let loaded: Vec<usize> = turns.iter().copied().filter(|&t| self.items.is_loaded(t)).collect();
+        if loaded.is_empty() {
             return;
         }
-        let splice = self.items.unload(turn);
-        self.apply(splice);
+        for splice in self.items.unload_many(&loaded) {
+            self.apply(splice);
+        }
         cx.notify();
     }
 
@@ -279,11 +431,55 @@ impl ChatView {
         if drag != Drag::Selecting || !self.selection.is_empty() {
             return;
         }
-        let Some(TextPoint { row, offset }) = self.hits.point_at(event.position) else { return };
-        let link = self.items.row(row).and_then(|r| r.selectable_text()).and_then(|t| t.link_at(offset)).cloned();
-        if let Some(url) = link {
-            cx.open_url(&url);
+        let Some(href) = self.link_at(event.position) else { return };
+        let Some(base) = self.links.as_ref().map(LinkContext::base) else { return };
+        match links::resolve(&href, base) {
+            Ok(LinkTarget::Web(url)) => cx.open_url(url.as_str()),
+            Ok(LinkTarget::Download { path, name }) => cx.emit(ChatEvent::Download { path: path.into(), name: name.into() }),
+            Err(refused) => log::info!("not opening a link to {href}: {refused}"),
         }
+    }
+
+    /// The link target written in the answer under `position`.
+    fn link_at(&self, position: Point<Pixels>) -> Option<SharedString> {
+        let TextPoint { row, offset } = self.hits.point_at(position)?;
+        self.items.row(row)?.selectable_text()?.link_at(offset).cloned()
+    }
+
+    /// Shows where the link under the mouse leads, or that it will not be opened.
+    fn mouse_moved(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.drag != Drag::None {
+            return;
+        }
+        let described = self.link_at(event.position).and_then(|href| {
+            let base = self.links.as_ref()?.base();
+            Some(match links::resolve(&href, base) {
+                Ok(target) => SharedString::from(target.describe(base.server)),
+                Err(refused) => format!("Not opened — {href}: {refused}").into(),
+            })
+        });
+        if described != self.hovered_link {
+            self.hovered_link = described;
+            cx.notify();
+        }
+    }
+
+    /// The field under an answerable question, made when such a question first shows.
+    fn ensure_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.answerable.is_none() || self.reply.is_some() {
+            return;
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Type your answer…"));
+        let subscription = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                let text = input.read(cx).value();
+                if !text.trim().is_empty() {
+                    input.update(cx, |input, cx| input.set_value("", window, cx));
+                    this.emit_event(ChatEvent::Answer { text: text.trim().to_owned().into() }, cx);
+                }
+            }
+        });
+        self.reply = Some((input, subscription));
     }
 
     pub(super) fn emit_event(&mut self, event: ChatEvent, cx: &mut Context<Self>) {
@@ -348,6 +544,7 @@ impl ChatView {
         let continues = self.items.row(ix + 1).is_some_and(|next| render::continues_code(&row, next));
         let selected = row.selectable_text().and_then(|t| self.selection.range_in_row(ix, t.text.len()));
         let whole_selected = self.selection.range_in_row(ix, 1).is_some();
+        let answerable = matches!(row.body, RowBody::Question { .. }) && self.answerable.as_ref() == Some(&row.turn_id);
         render::row(
             render::RowContext {
                 ix,
@@ -355,6 +552,9 @@ impl ChatView {
                 continues_code: continues,
                 selected,
                 whole_selected,
+                answerable,
+                reply: self.reply.as_ref().map(|(input, _)| input),
+                links: self.links.as_ref().map(LinkContext::base),
                 hits: &self.hits,
                 images: &self.images,
             },
@@ -409,12 +609,18 @@ fn narrow(old: &[Arc<Row>], new: &[Arc<Row>], whole: Splice) -> Option<Splice> {
 }
 
 impl Render for ChatView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.hits.clear();
+        if let Some((shaped, took)) = self.probe.take_measurement() {
+            self.budget.frame_drawn(shaped, took);
+        }
+        self.admit_incoming(window);
         self.report_viewport(cx);
+        self.ensure_reply(window, cx);
         let theme = crate::theme::theme(cx);
-        let (bg, thumb_color) = (theme.bg, theme.border_2);
+        let (bg, thumb_color, status_bg, status_text) = (theme.bg, theme.border_2, theme.panel_3, theme.text_2);
         let bar = self.scrollbar();
+        let probe = self.probe.clone();
         div()
             .id("chat")
             .key_context("Chat")
@@ -424,6 +630,7 @@ impl Render for ChatView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, e, _, cx| this.mouse_up(e, cx)))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.drag = Drag::None))
+            .on_mouse_move(cx.listener(|this, e, _, cx| this.mouse_moved(e, cx)))
             .size_full()
             .relative()
             .bg(bg)
@@ -440,11 +647,27 @@ impl Render for ChatView {
                         .bg(thumb_color),
                 )
             })
+            .when_some(self.hovered_link.clone(), |d, target| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(8.))
+                        .bottom(px(6.))
+                        .max_w(px(640.))
+                        .truncate()
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(5.))
+                        .bg(status_bg)
+                        .text_size(px(11.5))
+                        .text_color(status_text)
+                        .child(target),
+                )
+            })
             .child(self.drag_listener(cx))
+            .child(canvas(|_, _, _| (), move |_, _, _, _| probe.painted()).absolute().size_0())
     }
 }
-
-use gpui::prelude::FluentBuilder;
 
 #[cfg(test)]
 mod tests {

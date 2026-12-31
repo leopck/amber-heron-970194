@@ -12,6 +12,7 @@ pub(crate) const SESSION_COOKIE: &str = "ah_session";
 pub(crate) const ACCESS_COOKIE: &str = "CF_Authorization";
 const SESSION_KEY: &str = "session";
 const ACCESS_KEY: &str = "cf-access";
+const AGENTS_STOP_KEY: &str = "agents-stop";
 
 /// A cookie a web view needs to open the server's pages signed in.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,6 +81,15 @@ impl Credentials {
             }
         }
         Ok(())
+    }
+
+    /// A Stop of the agents that the server has not heard yet (see `device::stop`).
+    pub(crate) fn pending_agents_stop(&self) -> Result<bool> {
+        Ok(self.secrets.get(AGENTS_STOP_KEY)?.is_some())
+    }
+
+    pub(crate) fn set_pending_agents_stop(&self, pending: bool) -> Result<()> {
+        store(&*self.secrets, AGENTS_STOP_KEY, pending.then_some("1"))
     }
 
     pub(crate) fn web_cookies(&self, server: &Url) -> Vec<WebCookie> {

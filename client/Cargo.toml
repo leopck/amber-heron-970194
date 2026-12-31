@@ -10,6 +10,7 @@ publish = false
 [workspace.dependencies]
 agenthub-core = { path = "crates/core" }
 agenthub-device = { path = "crates/device" }
+agenthub-testkit = { path = "crates/testkit" }
 
 [profile.release]
 lto = "thin"

@@ -10,9 +10,9 @@ use std::time::Instant;
 use agenthub_core::SessionInfo;
 use agenthub_core::AgentStopper;
 use agenthub_device::{ConfirmReply, OsRect, Overlay, Question, StopReason};
-use gpui::{App, AppContext, AsyncApp, Context, Entity};
+use gpui::{App, AsyncApp, Context};
 
-use question::{AnswerError, Choice, Questions};
+use question::{Answer, AnswerError, Choice, Questions};
 
 /// What crates/device asked the overlay, handed from its threads to the UI thread.
 pub enum OverlayRequest {
@@ -73,7 +73,7 @@ impl Overlay for DesktopOverlay {
 /// What the overlay windows show now.
 #[derive(Default)]
 pub struct OverlayState {
-    pub questions: Questions<ConfirmReply>,
+    pub questions: Questions,
     pub shown_text: String,
     pub marks: Vec<OsRect>,
     pub sessions: Vec<SessionInfo>,
@@ -91,7 +91,7 @@ impl OverlayState {
         cx.notify();
     }
 
-    pub fn ask(&mut self, question: &Question, reply: ConfirmReply, cx: &mut Context<Self>) {
+    pub fn ask(&mut self, question: &Question, reply: Box<dyn Answer>, cx: &mut Context<Self>) {
         self.questions.ask(question, reply, Instant::now());
         let armed = self.questions.armed_at();
         cx.notify();
@@ -152,8 +152,4 @@ pub fn forward_requests(
         }
     })
     .detach();
-}
-
-pub fn new_state(cx: &mut App) -> Entity<OverlayState> {
-    cx.new(|_| OverlayState::default())
 }

@@ -1,7 +1,6 @@
 //! The devices part of the app while signed in: this computer's settings and host, the person's devices, the open
 //! remote screens and the live assistant. Core's events reach it through [`DevicesState::on_event`].
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -28,6 +27,8 @@ pub struct DevicesState {
     persist: Persist,
     pub devices: Vec<Device>,
     pub connection: ConnectionState,
+    /// The server's master switch (`DEVICE_CONTROL`): off, it refuses sessions, agents and the assistant.
+    pub server_allows_control: bool,
     pub host: HostState,
     pub permissions: Option<Permissions>,
     pub hosting: Vec<SessionInfo>,
@@ -50,13 +51,15 @@ impl DevicesState {
         cx: &mut Context<Self>,
     ) -> Self {
         let devices = client.known_devices();
-        let assistant = cx.new(|_| AssistantState::default());
+        let assistant = cx.new(|_| AssistantState::new(client.clone()));
+        let server_allows_control = client.server_allows_device_control();
         Self {
             client,
             settings,
             persist,
             devices,
             connection: ConnectionState::Connecting,
+            server_allows_control,
             host,
             permissions: None,
             hosting: Vec::new(),
@@ -72,7 +75,10 @@ impl DevicesState {
     pub fn on_event(&mut self, event: &Event, cx: &mut Context<Self>) {
         match event {
             Event::Devices(devices) => self.devices = devices.clone(),
-            Event::Connection(state) => self.connection = state.clone(),
+            Event::Connection(state) => {
+                self.connection = state.clone();
+                self.server_allows_control = self.client.server_allows_device_control();
+            }
             Event::Session(SessionEvent::Hosting(sessions)) => self.hosting = sessions.clone(),
             Event::Session(SessionEvent::Picture { session } | SessionEvent::Resized { session, .. }) => {
                 self.picture_arrived(*session, cx);
@@ -183,7 +189,7 @@ impl DevicesState {
         }
         self.overlay.update(cx, |overlay, cx| match request {
             OverlayRequest::Show { text, marks } => overlay.show(text, marks, cx),
-            OverlayRequest::Ask(question, reply) => overlay.ask(&question, reply, cx),
+            OverlayRequest::Ask(question, reply) => overlay.ask(&question, Box::new(reply), cx),
             OverlayRequest::Withdraw => overlay.withdraw(cx),
             OverlayRequest::Sessions(sessions) => overlay.set_sessions(sessions, cx),
             OverlayRequest::Stopped(_) => overlay.stopped(cx),
@@ -226,15 +232,25 @@ impl DevicesState {
 
     /// Opens a window for `device`'s screen at once; it shows the screen, or why the device refused.
     pub fn open_screen(&mut self, device: &Device, control: bool, cx: &mut Context<Self>) {
-        let Some(window) = screen::open_window(device.name.clone().into(), device.platform, cx) else {
-            self.problem = Some("The window for the screen could not be opened".into());
-            cx.notify();
-            return;
-        };
-        self.windows.retain(|w| w.read(cx).is_ok());
-        self.windows.push(window);
+        let window = screen::open_window(device.name.clone().into(), device.platform, cx);
         let (client, id) = (self.client.clone(), device.id.clone());
         cx.spawn(async move |this, cx| {
+            let window = match window.await {
+                Ok(window) => window,
+                Err(e) => {
+                    this.update(cx, |this, cx| {
+                        this.problem = Some(format!("The window for the screen could not be opened: {e:#}").into());
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+            };
+            this.update(cx, |this, cx| {
+                this.windows.retain(|w| w.read(cx).is_ok());
+                this.windows.push(window);
+            })
+            .ok();
             let opened = client.open_device(&id, control).await;
             this.update(cx, |this, cx| this.screen_opened(window, opened, cx)).ok();
         })
@@ -271,5 +287,3 @@ impl DevicesState {
 }
 
 const PERMISSION_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
-
-pub type Shared = Rc<Entity<DevicesState>>;

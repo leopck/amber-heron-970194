@@ -4,7 +4,11 @@
 //! keeps an estimated height for placeholders and the scrollbar. Item positions and estimated offsets are kept in
 //! Fenwick trees, so finding a turn by item or by position costs O(log turns) even with 10,000 turns.
 
-use std::{ops::Range, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    ops::Range,
+    sync::Arc,
+};
 
 use gpui::SharedString;
 
@@ -22,7 +26,6 @@ pub enum Item {
 pub struct TurnEntry {
     pub id: SharedString,
     pub estimate: f32,
-    pub loaded: bool,
 }
 
 /// Items `range` were replaced by `new_len` items; the list and the selection apply the same change.
@@ -102,6 +105,8 @@ impl<T: Copy + Default + PartialOrd + std::ops::AddAssign + std::ops::Sub<Output
 #[derive(Default)]
 pub struct Items {
     turns: Vec<TurnEntry>,
+    by_id: HashMap<SharedString, usize>,
+    loaded: BTreeSet<usize>,
     items: Vec<Item>,
     /// Number of items of each turn.
     counts: Fenwick<i64>,
@@ -115,7 +120,38 @@ impl Items {
         self.items = vec![Item::Placeholder; turns.len()];
         self.counts = Fenwick::from_values(turns.iter().map(|_| 1i64));
         self.heights = Fenwick::from_values(turns.iter().map(|(_, h)| *h as f64));
-        self.turns = turns.into_iter().map(|(id, estimate)| TurnEntry { id, estimate, loaded: false }).collect();
+        self.by_id = turns.iter().enumerate().map(|(i, (id, _))| (id.clone(), i)).collect();
+        self.loaded.clear();
+        self.turns = turns.into_iter().map(|(id, estimate)| TurnEntry { id, estimate }).collect();
+    }
+
+    /// The conversation as `turns` (a newer index of it): turns that stay keep their rows and their measured
+    /// estimate, new ones are placeholders. Item positions change, so the list must be reset after.
+    pub fn rebuild(&mut self, turns: Vec<(SharedString, f32)>) {
+        let mut old = std::mem::take(self);
+        let mut items = Vec::with_capacity(turns.len());
+        let mut counts = Vec::with_capacity(turns.len());
+        let mut entries = Vec::with_capacity(turns.len());
+        for (i, (id, estimate)) in turns.into_iter().enumerate() {
+            let previous = old.by_id.get(&id).copied();
+            let rows: Vec<Item> = match previous {
+                Some(turn) if old.loaded.contains(&turn) => {
+                    self.loaded.insert(i);
+                    let range = old.items_of(turn);
+                    old.items[range].iter_mut().map(|item| std::mem::replace(item, Item::Placeholder)).collect()
+                }
+                _ => vec![Item::Placeholder],
+            };
+            counts.push(rows.len() as i64);
+            items.extend(rows);
+            let estimate = previous.map_or(estimate, |turn| old.turns[turn].estimate);
+            self.by_id.insert(id.clone(), i);
+            entries.push(TurnEntry { id, estimate });
+        }
+        self.counts = Fenwick::from_values(counts);
+        self.heights = Fenwick::from_values(entries.iter().map(|t| t.estimate as f64));
+        self.items = items;
+        self.turns = entries;
     }
 
     pub fn len(&self) -> usize {
@@ -142,7 +178,11 @@ impl Items {
     }
 
     pub fn turn_by_id(&self, id: &str) -> Option<usize> {
-        self.turns.iter().rposition(|t| t.id.as_ref() == id)
+        self.by_id.get(id).copied()
+    }
+
+    pub fn is_loaded(&self, turn: usize) -> bool {
+        self.loaded.contains(&turn)
     }
 
     /// The first item of `turn`.
@@ -176,14 +216,37 @@ impl Items {
     /// Puts `rows` in place of whatever `turn` showed.
     pub fn load(&mut self, turn: usize, rows: Vec<Arc<Row>>) -> Splice {
         let new: Vec<Item> = if rows.is_empty() { vec![Item::Placeholder] } else { rows.into_iter().map(Item::Row).collect() };
-        self.turns[turn].loaded = !matches!(new[0], Item::Placeholder);
+        if matches!(new[0], Item::Placeholder) {
+            self.loaded.remove(&turn);
+        } else {
+            self.loaded.insert(turn);
+        }
         self.replace(turn, new)
     }
 
-    /// Drops `turn`'s rows, leaving a placeholder.
-    pub fn unload(&mut self, turn: usize) -> Splice {
-        self.turns[turn].loaded = false;
-        self.replace(turn, vec![Item::Placeholder])
+    /// Drops the rows of `turns` (loaded turns, ascending), leaving a placeholder for each, in one pass over the
+    /// items. The splices come last first, so applying them in order keeps earlier positions valid.
+    pub fn unload_many(&mut self, turns: &[usize]) -> Vec<Splice> {
+        let mut splices: Vec<Splice> = turns.iter().map(|&t| Splice { range: self.items_of(t), new_len: 1 }).collect();
+        let mut kept = Vec::with_capacity(self.items.len());
+        let mut next = splices.iter().peekable();
+        for (ix, item) in std::mem::take(&mut self.items).into_iter().enumerate() {
+            match next.peek() {
+                Some(s) if s.range.start == ix => kept.push(Item::Placeholder),
+                Some(s) if s.range.contains(&ix) => {}
+                _ => kept.push(item),
+            }
+            if next.peek().is_some_and(|s| ix + 1 >= s.range.end) {
+                next.next();
+            }
+        }
+        self.items = kept;
+        for (&turn, splice) in turns.iter().zip(&splices) {
+            self.loaded.remove(&turn);
+            self.counts.add(turn, 1 - splice.range.len() as i64);
+        }
+        splices.reverse();
+        splices
     }
 
     fn replace(&mut self, turn: usize, new: Vec<Item>) -> Splice {
@@ -198,7 +261,8 @@ impl Items {
     pub fn push(&mut self, id: SharedString, estimate: f32) -> (usize, Splice) {
         let turn = self.turns.len();
         let at = self.items.len();
-        self.turns.push(TurnEntry { id, estimate, loaded: false });
+        self.by_id.insert(id.clone(), turn);
+        self.turns.push(TurnEntry { id, estimate });
         self.items.push(Item::Placeholder);
         self.counts.push(1);
         self.heights.push(estimate as f64);
@@ -214,7 +278,7 @@ impl Items {
 
     /// Loaded turns, in order.
     pub fn loaded_turns(&self) -> impl Iterator<Item = usize> + '_ {
-        self.turns.iter().enumerate().filter(|(_, t)| t.loaded).map(|(i, _)| i)
+        self.loaded.iter().copied()
     }
 }
 
@@ -270,13 +334,33 @@ mod tests {
     }
 
     #[test]
-    fn unloading_restores_one_placeholder() {
-        let mut items = items(3);
+    fn unloading_several_turns_restores_one_placeholder_each() {
+        let mut items = items(5);
         items.load(1, rows(3));
-        let splice = items.unload(1);
-        assert_eq!(splice, Splice { range: 1..4, new_len: 1 });
-        assert_eq!(items.len(), 3);
+        items.load(3, rows(2));
+        let splices = items.unload_many(&[1, 3]);
+        assert_eq!(splices, [Splice { range: 5..7, new_len: 1 }, Splice { range: 1..4, new_len: 1 }]);
+        assert_eq!(items.len(), 5);
         assert_eq!(items.loaded_turns().count(), 0);
+        assert!((0..5).all(|ix| matches!(items.item(ix), Some(Item::Placeholder))));
+        assert_eq!(items.items_of(4), 4..5);
+    }
+
+    #[test]
+    fn a_newer_index_keeps_loaded_rows_and_adds_placeholders() {
+        let mut items = items(3);
+        items.load(2, rows(4));
+        items.set_estimate(2, 333.);
+        let mut turns: Vec<(SharedString, f32)> = vec![("older".into(), 10.)];
+        turns.extend((0..3).map(|i| (SharedString::from(format!("t{i}")), 100.)));
+        items.rebuild(turns);
+        assert_eq!(items.turn_count(), 4);
+        assert_eq!(items.turn_by_id("t2"), Some(3));
+        assert!(items.is_loaded(3));
+        assert_eq!(items.items_of(3), 3..7);
+        assert!(matches!(items.item(3), Some(Item::Row(_))));
+        assert_eq!(items.turn(3).map(|t| t.estimate), Some(333.));
+        assert_eq!(items.estimated_total(), 10. + 200. + 333.);
     }
 
     #[test]

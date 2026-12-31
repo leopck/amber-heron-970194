@@ -153,6 +153,11 @@ impl Session {
         }
     }
 
+    /// Something on this side went wrong (the instruction could not be sent).
+    pub fn problem(&mut self, message: String) {
+        self.push(Step::Problem(message));
+    }
+
     fn add_words(&mut self, text: &str) {
         if let Some(Step::Says(said)) = self.steps.back_mut() {
             if said.len() + text.len() <= MAX_ANSWER_CHARS {

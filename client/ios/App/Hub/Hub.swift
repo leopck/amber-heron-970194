@@ -18,6 +18,8 @@ final class Hub {
 
     private(set) var phase: Phase = .starting
     private(set) var connection: HubConnectionState = .connecting
+    /// The server's DEVICE_CONTROL switch; viewing, agents and the assistant are refused while it is off.
+    private(set) var deviceControlAllowed = false
     private(set) var meta: HubMeta?
     /// Set when Cloudflare Access wants a login before the server can be reached.
     var accessLogin: URL?
@@ -140,6 +142,7 @@ final class Hub {
         switch event {
         case .connection(let state):
             connection = state
+            deviceControlAllowed = client?.serverAllowsDeviceControl() ?? false
             if case .needsAccessLogin(let url) = state { accessLogin = URL(string: url) }
         case .conversation(let id, let page):
             conversation(id)?.applyNewest(page)

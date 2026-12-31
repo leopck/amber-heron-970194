@@ -22,6 +22,7 @@ use url::Url;
 use super::hosting::Hosting;
 use super::outbox::Outbox;
 use super::protocol::{self, Incoming};
+use super::stop::{AGENTS_STOP, PendingStop};
 use super::viewing::{RemoteScreen, Viewing};
 use crate::api::Device;
 use crate::config::{DeviceInfo, PushRegistration};
@@ -67,11 +68,15 @@ struct Shared {
     device: Arc<Mutex<DeviceInfo>>,
     enabled: watch::Sender<bool>,
     outbox: Outbox,
+    /// A Stop of the agents the server has not heard yet.
+    stop: Arc<PendingStop>,
     hosting: Hosting,
     viewing: Viewing,
     opens: Mutex<HashMap<u32, PendingOpen>>,
     assists: Mutex<HashMap<u32, oneshot::Sender<Result<String>>>>,
     devices: Mutex<Vec<Device>>,
+    /// The server's master switch, from the last `welcome`.
+    device_control: std::sync::atomic::AtomicBool,
     next_req: AtomicU32,
 }
 
@@ -80,8 +85,10 @@ impl DeviceSocket {
     pub(crate) fn start(server: Url, device: DeviceInfo, credentials: Arc<Credentials>, events: EventSink, runtime: Handle) -> Self {
         let outbox = Outbox::default();
         let device = Arc::new(Mutex::new(device));
+        let stop = Arc::new(PendingStop::load(credentials.clone()));
         let shared = Arc::new(Shared {
-            hosting: Hosting::new(outbox.clone(), events.clone(), runtime.clone(), device.clone()),
+            hosting: Hosting::new(outbox.clone(), events.clone(), runtime.clone(), device.clone(), stop.clone()),
+            stop,
             viewing: Viewing::new(outbox.clone(), events.clone(), runtime.clone()),
             server,
             credentials,
@@ -92,6 +99,7 @@ impl DeviceSocket {
             opens: Mutex::default(),
             assists: Mutex::default(),
             devices: Mutex::default(),
+            device_control: std::sync::atomic::AtomicBool::new(false),
             next_req: AtomicU32::new(1),
         });
         runtime.spawn(run(shared.clone()));
@@ -155,6 +163,10 @@ impl DeviceSocket {
         self.shared.enabled.send_replace(enabled);
     }
 
+    pub(crate) fn server_allows_device_control(&self) -> bool {
+        self.shared.device_control.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn devices(&self) -> Vec<Device> {
         lock(&self.shared.devices).clone()
     }
@@ -215,9 +227,10 @@ impl DeviceSocket {
 
 impl Shared {
     fn stop_agents(&self) {
+        self.stop.remember();
         self.hosting.end_agent_calls();
-        if let Err(e) = self.outbox.send_json(&json!({"t": "agents.stop"})) {
-            log::info!("agents.stop could not be sent ({e}); the next hello says whether agents are allowed");
+        if let Err(e) = self.outbox.send_text(AGENTS_STOP) {
+            log::info!("agents.stop waits for the connection ({e})");
         }
     }
 }
@@ -403,11 +416,19 @@ async fn connect_and_serve(shared: &Arc<Shared>, failures: &mut u32) -> Ended {
     if sender.send(Message::text(hello.to_string())).is_err() {
         return Ended::Lost("closed".into());
     }
+    // A Stop from while the device was offline goes out right after hello, before any call can be answered.
+    if shared.stop.is_pending() && sender.send(Message::text(AGENTS_STOP)).is_err() {
+        return Ended::Lost("closed".into());
+    }
     shared.outbox.connect(sender);
     let writer = async {
         while let Some(message) = outgoing.recv().await {
+            let is_stop = matches!(&message, Message::Text(text) if text.as_str() == AGENTS_STOP);
             if sink.send(message).await.is_err() {
                 break;
+            }
+            if is_stop {
+                shared.stop.sent();
             }
         }
     };
@@ -451,7 +472,8 @@ fn closed(frame: Option<CloseFrame>) -> Ended {
 fn on_text(shared: &Shared, text: &str) -> bool {
     let events = &shared.events;
     match protocol::parse_incoming(text) {
-        Incoming::Welcome { devices } => {
+        Incoming::Welcome { devices, device_control } => {
+            shared.device_control.store(device_control, Ordering::SeqCst);
             emit(shared, ConnectionState::Online);
             set_devices(shared, devices);
             return true;

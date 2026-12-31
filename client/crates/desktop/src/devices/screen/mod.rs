@@ -4,11 +4,12 @@ pub mod keyboard;
 pub mod pictures;
 pub mod pointer;
 pub mod source;
+pub mod synthetic;
 pub mod tiles;
 pub mod view;
 
 use agenthub_core::{Platform, ScreenSize};
-use gpui::{App, AppContext, Bounds, SharedString, TitlebarOptions, WindowBounds, WindowHandle, WindowOptions, px, size};
+use gpui::{App, AppContext, Bounds, SharedString, Task, TitlebarOptions, WindowBounds, WindowHandle, WindowOptions, px, size};
 
 pub use view::RemoteScreenView;
 
@@ -17,7 +18,7 @@ const FIRST_SIZE: (f32, f32) = (1100., 720.);
 const DISPLAY_SHARE: f32 = 0.85;
 
 /// Opens a window for `device_name`'s screen, showing that it is opening.
-pub fn open_window(device_name: SharedString, target: Platform, cx: &mut App) -> Option<WindowHandle<RemoteScreenView>> {
+pub fn open_window(device_name: SharedString, target: Platform, cx: &mut App) -> Task<gpui::Result<WindowHandle<RemoteScreenView>>> {
     let bounds = Bounds::centered(None, size(px(FIRST_SIZE.0), px(FIRST_SIZE.1)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -26,8 +27,7 @@ pub fn open_window(device_name: SharedString, target: Platform, cx: &mut App) ->
         window_min_size: Some(size(px(360.), px(240.))),
         ..Default::default()
     };
-    let opened = cx.open_window(options, move |window, cx| cx.new(|cx| RemoteScreenView::new(device_name, target, window, cx)));
-    opened.map_err(|e| log::error!("a screen window could not be opened: {e:#}")).ok()
+    cx.open_window(options, move |window, cx| cx.new(|cx| RemoteScreenView::new(device_name, target, window, cx)))
 }
 
 /// Sizes the window so `screen` fits without borders, within most of the display.

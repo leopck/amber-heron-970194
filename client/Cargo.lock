@@ -89,6 +89,7 @@ version = "0.1.0"
 dependencies = [
  "agenthub-core",
  "agenthub-device",
+ "agenthub-testkit",
  "async-channel",
  "block2 0.6.2",
  "dirs 6.0.0",
@@ -122,6 +123,7 @@ dependencies = [
 name = "agenthub-core"
 version = "0.1.0"
 dependencies = [
+ "agenthub-testkit",
  "bytes",
  "fast_image_resize",
  "futures-util",
@@ -169,6 +171,14 @@ dependencies = [
  "thiserror 2.0.28",
  "url",
  "windows 0.62.2",
+]
+
+[[package]]
+name = "agenthub-testkit"
+version = "0.1.0"
+dependencies = [
+ "agenthub-core",
+ "url",
 ]
 
 [[package]]

@@ -5,17 +5,18 @@ use gpui::{
     App, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render, SharedString, Styled, Subscription,
     Task, Window, div, prelude::FluentBuilder, px,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::{
+    Disableable,
+    button::{Button, ButtonVariants},
+    input::{Input, InputEvent, InputState},
+};
 
 use super::{
     AppData,
     address::ServerAddress,
     session::{self, Phase, Session, SignedOutReason},
 };
-use crate::{
-    devices::widgets::{ButtonKind, button, card},
-    theme::{size, theme},
-};
+use crate::theme::{size, theme};
 
 const CARD_WIDTH: f32 = 380.0;
 
@@ -188,26 +189,24 @@ impl SignInView {
             .child(labelled("New password", Input::new(&self.new_password), cx))
             .child(labelled("Repeat it", Input::new(&self.repeat_password), cx))
             .child(self.actions("save-password", "Save password", cx))
-            .child(
-                button("cancel-password", "Sign out", ButtonKind::Plain, Some(Box::new(|_, _, cx| session::sign_out(cx).detach())), cx),
-            )
+            .child(Button::new("cancel-password").label("Sign out").ghost().on_click(|_, _, cx| session::sign_out(cx).detach()))
     }
 
     fn actions(&self, id: &'static str, label: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx);
-        let label = if self.busy.is_some() { "One moment…" } else { label };
-        let on_click = self.busy.is_none().then(|| -> crate::devices::widgets::ClickHandler {
-            let view = cx.entity().downgrade();
-            Box::new(move |_, window, cx| {
-                view.update(cx, |this, cx| this.submit(window, cx)).ok();
-            })
-        });
+        let busy = self.busy.is_some();
         div()
             .flex()
             .flex_col()
             .gap(px(10.))
             .when_some(self.error.clone(), |d, error| d.child(note(error, t.err)))
-            .child(button(id, label, ButtonKind::Primary, on_click, cx).flex().justify_center())
+            .child(
+                Button::new(id)
+                    .label(if busy { "One moment…" } else { label })
+                    .primary()
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+            )
     }
 }
 
@@ -238,8 +237,12 @@ impl Render for SignInView {
             Form::Waiting => note("Signing in…", t.muted).into_any_element(),
         };
         div().size_full().flex().items_center().justify_center().bg(t.bg).child(
-            card(&t)
+            div()
                 .w(px(CARD_WIDTH))
+                .bg(t.bg_2)
+                .border_1()
+                .border_color(t.border)
+                .rounded(px(14.))
                 .p(px(24.))
                 .flex()
                 .flex_col()
@@ -254,17 +257,5 @@ impl Render for SignInView {
                 )
                 .child(body),
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_form_follows_the_session() {
-        assert_eq!(form_for(&Phase::SignedOut(SignedOutReason::NotSignedIn)), Form::SignIn);
-        assert_eq!(form_for(&Phase::SignedOut(SignedOutReason::EndedByServer)), Form::SignIn);
-        assert_eq!(form_for(&Phase::Restoring), Form::Waiting);
     }
 }

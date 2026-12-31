@@ -37,9 +37,23 @@ pub(crate) trait FrameTarget: Send + Sync {
     fn push(&self, frame: &Frame<'_>);
 }
 
+/// A closure as a frame target, for [`FrameSink::from_fn`].
+struct FnTarget<F>(F);
+
+impl<F: Fn(&Frame<'_>) + Send + Sync> FrameTarget for FnTarget<F> {
+    fn push(&self, frame: &Frame<'_>) {
+        (self.0)(frame);
+    }
+}
+
 impl FrameSink {
     pub(crate) fn new(target: Arc<dyn FrameTarget>) -> Self {
         Self { target }
+    }
+
+    /// A sink that hands every frame to `receive`: for testing a [`DeviceHost`]'s capture without core.
+    pub fn from_fn(receive: impl Fn(&Frame<'_>) + Send + Sync + 'static) -> Self {
+        Self { target: Arc::new(FnTarget(receive)) }
     }
 
     /// Hands over one captured frame. Returns quickly: the frame is encoded at once when the viewer has room,

@@ -99,19 +99,27 @@ pub async fn sign_out(client: &Client) -> Result<(), LoginError> {
 
 #[cfg(test)]
 mod tests {
-    #[path = "../../../../../core/tests/common/mod.rs"]
-    mod common;
-
     use std::sync::Arc;
 
     use agenthub_core::{ClientConfig, SecretStore};
-    use common::{ADMIN, PASSWORD, Server, TEMP_PASSWORD};
+    #[cfg(unix)]
+    use agenthub_testkit::{ADMIN, PASSWORD, Server, TEMP_PASSWORD};
 
     use super::*;
     use crate::shell::secrets::MemorySecretStore;
 
+    fn test_device() -> agenthub_core::DeviceInfo {
+        crate::shell::session::device_info(&crate::shell::preferences::DevicePreferences {
+            id: "desktop-shell-test".into(),
+            name: "Test".into(),
+            allow_control: false,
+            allow_agents: false,
+        })
+    }
+
+    #[cfg(unix)]
     fn client(server: &Server, secrets: &Arc<MemorySecretStore>) -> Client {
-        let mut config = ClientConfig::new(server.url(), server.dir.join("desktop"), common::device("desktop-shell-test", "Test"));
+        let mut config = ClientConfig::new(server.url(), server.dir.join("desktop"), test_device());
         config.secrets = Some(secrets.clone() as Arc<dyn SecretStore>);
         Client::new(config, |_| {}).unwrap()
     }
@@ -121,7 +129,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("agenthub-login-{name}-{}", std::process::id()));
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let server = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
-        let mut config = ClientConfig::new(server, dir.clone(), common::device("desktop-shell-test", "Test"));
+        let mut config = ClientConfig::new(server, dir.clone(), test_device());
         config.secrets = Some(secrets.clone() as Arc<dyn SecretStore>);
         (Client::new(config, |_| {}).unwrap(), dir)
     }

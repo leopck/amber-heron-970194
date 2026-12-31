@@ -530,6 +530,12 @@ impl Client {
         .await
     }
 
+    /// Sync. Whether the server allows sessions and agent calls at all (its `DEVICE_CONTROL` switch), as its last
+    /// `welcome` said; false until the socket is [`crate::ConnectionState::Online`]. While false, offer no viewing.
+    pub fn server_allows_device_control(&self) -> bool {
+        self.inner.shared.socket.server_allows_device_control()
+    }
+
     /// Sync. The person's devices as the device socket last heard of them (also sent as [`Event::Devices`]).
     pub fn known_devices(&self) -> Vec<Device> {
         self.inner.shared.socket.devices()

@@ -174,7 +174,7 @@ export function createDeviceHub({ tiles }) {
     if (previous !== conn) {
       connections.set(id, conn);
       if (previous) previous.ws.close(4409, 'replaced');
-      send(conn, { t: 'welcome', devices: deviceList(), serverTime: now() });
+      send(conn, { t: 'welcome', devices: deviceList(), serverTime: now(), deviceControl: true });
     }
     tellDevices();
   }

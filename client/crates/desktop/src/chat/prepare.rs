@@ -10,12 +10,12 @@ use std::{
 
 use agenthub_core::{
     api::{Part, Response, Status, ToolPart, Turn},
-    markdown::{Block, CodeBlock, Inline, Style, TokenKind},
+    markdown::{Block, CodeBlock, Inline, MAX_BLOCK_LINES, Style, TokenKind},
 };
 use gpui::SharedString;
 
 use super::{
-    row::{Nesting, RichText, Row, RowBody, RowKey, TextKind, ToolStep, TurnState},
+    row::{AttachedFile, GeneratedFile, Nesting, OutputLength, RichText, Row, RowBody, RowKey, TextKind, ToolStep, TurnState},
     style::{Face, Ink, Run, RunStyle, Weight},
 };
 
@@ -26,21 +26,36 @@ mod gap {
     pub const CODE_PIECE: f32 = 0.0;
     pub const TURN: f32 = 26.0;
     pub const HEAD: f32 = 6.0;
+    pub const STEP: f32 = 6.0;
 }
 
 /// Tool groups up to this size are shown open, as on the website (`tools.length <= 2`).
 const FOLD_TOOLS_ABOVE: usize = 2;
+/// Characters of a tool's output shown before "Show all", as the website (`OUTPUT_CAP`).
+pub const OUTPUT_CAP: usize = 4000;
+/// Bytes per row of a tool output shown whole, so a huge output becomes many small rows.
+const OUTPUT_PIECE_BYTES: usize = 16 * 1024;
+/// File lists up to this length show as chips; longer ones fold into a summary (`FEW_FILES` on the website).
+pub const FEW_FILES: usize = 6;
 
-/// What the reader opened or closed by hand; rows are rebuilt with it.
-#[derive(Clone, Debug, Default)]
-pub struct Unfolded {
-    pub groups: HashSet<SharedString>,
+/// The key of a part's reader state. Part ids repeat between turns, so the turn is part of it.
+pub fn part_key(turn: &str, part: &str) -> SharedString {
+    format!("{turn}/{part}").into()
 }
 
-/// Everything a turn's rows depend on besides the turn.
-#[derive(Clone, Default)]
+/// What the reader opened, closed or fetched; rows are rebuilt with it.
+#[derive(Clone, Debug, Default)]
 pub struct PrepareContext {
-    pub unfolded: Unfolded,
+    /// Tool groups, thinking and file lists the reader toggled away from how they start.
+    pub toggled: HashSet<SharedString>,
+    /// Tool calls opened to show their input and output.
+    pub open_steps: HashSet<SharedString>,
+    /// Tool outputs shown whole instead of their first [`OUTPUT_CAP`] characters.
+    pub whole_outputs: HashSet<SharedString>,
+    /// Outputs the server shortened, fetched whole.
+    pub full_outputs: HashMap<SharedString, Arc<str>>,
+    /// Outputs being fetched.
+    pub fetching: HashSet<SharedString>,
 }
 
 /// Rows of a block from the last build, so an unchanged block (the same `Arc`) is not converted again.
@@ -87,18 +102,32 @@ impl Builder<'_> {
         let key = self.key(path);
         self.rows.push(Arc::new(Row { key, turn_id: self.turn_id.clone(), body, gap_after }));
     }
+
+    fn part_key(&self, part: &str) -> SharedString {
+        part_key(&self.turn_id, part)
+    }
+
+    /// Whether something that starts `open_by_default` is open, given what the reader toggled.
+    fn is_open(&self, key: &SharedString, open_by_default: bool) -> bool {
+        open_by_default != self.cx.toggled.contains(key)
+    }
 }
 
 /// All rows of a turn, reusing rows of blocks that did not change since `cache` was filled.
 pub fn turn_rows(turn: &Turn, cx: &PrepareContext, cache: &mut BlockCache) -> Vec<Arc<Row>> {
     let mut b = Builder { cx, turn_id: turn.id.as_str().into(), rows: Vec::new() };
-    let attachments = turn.attachments.iter().map(|a| SharedString::from(a.name.clone())).collect();
+    let attachments = turn
+        .attachments
+        .iter()
+        .map(|a| AttachedFile { name: a.name.clone().into(), url: a.url.clone().into() })
+        .collect();
     let prompt = plain(turn.prompt.clone().into(), Ink::Text);
     b.push(&[0], RowBody::Prompt { text: prompt, attachments, state: turn_state(&turn.status) }, gap::BLOCK);
     let mut next_cache = BlockCache::default();
     for (ri, response) in turn.responses.iter().enumerate() {
         response_rows(&mut b, ri, response, cache, &mut next_cache);
     }
+    files_row(&mut b, turn);
     if let Some(last) = b.rows.pop() {
         let mut last = Arc::unwrap_or_clone(last);
         last.gap_after = gap::TURN;
@@ -108,79 +137,194 @@ pub fn turn_rows(turn: &Turn, cx: &PrepareContext, cache: &mut BlockCache) -> Ve
     b.rows
 }
 
+fn response_label(response: &Response) -> SharedString {
+    match response.kind.as_str() {
+        "evaluation" | "verdict" => format!("Evaluation · judged by {}", response.label).into(),
+        _ => response.label.clone().into(),
+    }
+}
+
 fn response_rows(b: &mut Builder, ri: usize, response: &Response, cache: &BlockCache, next: &mut BlockCache) {
     let state = turn_state(&response.status);
     b.push(
         &[1, ri],
         RowBody::ResponseHead {
-            label: response.label.clone().into(),
+            label: response_label(response),
             model: response.model.clone().unwrap_or_default().into(),
             provider: response.provider.clone().into(),
             state,
         },
         gap::HEAD,
     );
-    let mut tools: Vec<&ToolPart> = Vec::new();
+    let running = state == TurnState::Running;
+    let mut tools: Vec<(usize, &ToolPart)> = Vec::new();
     for (pi, part) in response.parts.iter().enumerate() {
         if let Part::Tool(tool) = part {
-            tools.push(tool);
+            tools.push((pi, tool));
             continue;
         }
-        flush_tools(b, ri, pi, &mut tools, state == TurnState::Running);
+        flush_tools(b, ri, &mut tools, false);
         match part {
-            Part::Text { blocks, .. } => {
-                for (bi, block) in blocks.iter().enumerate() {
-                    let slot = BlockSlot { response: ri, part: pi, block: bi, ptr: Arc::as_ptr(block) as usize };
-                    let rows = match cache.entries.get(&slot) {
-                        Some((_, rows)) => rows.clone(),
-                        None => {
-                            let start = b.rows.len();
-                            block_rows(b, &[2, ri, pi, bi], block, &Nesting::default(), response);
-                            b.rows.drain(start..).collect()
-                        }
-                    };
-                    b.rows.extend(rows.iter().cloned());
-                    next.entries.insert(slot, (block.clone(), rows));
-                }
-            }
+            Part::Text { blocks, .. } => text_part_rows(b, ri, pi, blocks, response, cache, next),
             Part::Thinking { id, text } => {
-                let group: SharedString = id.clone().into();
-                let open = b.cx.unfolded.groups.contains(&group);
+                let part_id: SharedString = id.clone().into();
+                let open = b.is_open(&b.part_key(id), false);
                 let text = plain(text.clone().into(), Ink::Muted);
-                b.push(&[3, ri, pi], RowBody::Thinking { part_id: group, text, open }, gap::BLOCK);
+                b.push(&[3, ri, pi], RowBody::Thinking { part_id, text, open }, gap::BLOCK);
             }
             Part::Other { summary, .. } => b.push(&[4, ri, pi], RowBody::Note(summary.clone().into()), gap::BLOCK),
             Part::Tool(_) => unreachable!("tool parts are collected above"),
         }
     }
-    flush_tools(b, ri, response.parts.len(), &mut tools, state == TurnState::Running);
-    if let Some(error) = &response.error {
+    flush_tools(b, ri, &mut tools, running);
+    if let Some(error) = &response.error
+        && state != TurnState::Done
+    {
         b.push(&[5, ri], RowBody::Error(plain(error.clone().into(), Ink::Err)), gap::BLOCK);
     }
-    if state == TurnState::Running {
+    if running {
         b.push(&[6, ri], RowBody::Working, gap::BLOCK);
     }
 }
 
-/// Consecutive tool steps become one row: folded unless short, still running, or opened by the reader.
-fn flush_tools(b: &mut Builder, ri: usize, pi: usize, tools: &mut Vec<&ToolPart>, running: bool) {
-    if tools.is_empty() {
+fn text_part_rows(
+    b: &mut Builder,
+    ri: usize,
+    pi: usize,
+    blocks: &[Arc<Block>],
+    response: &Response,
+    cache: &BlockCache,
+    next: &mut BlockCache,
+) {
+    for (bi, block) in blocks.iter().enumerate() {
+        let slot = BlockSlot { response: ri, part: pi, block: bi, ptr: Arc::as_ptr(block) as usize };
+        let rows = match cache.entries.get(&slot) {
+            Some((_, rows)) => rows.clone(),
+            None => {
+                let start = b.rows.len();
+                block_rows(b, &[2, ri, pi, bi], block, &Nesting::default(), response);
+                b.rows.drain(start..).collect()
+            }
+        };
+        b.rows.extend(rows.iter().cloned());
+        next.entries.insert(slot, (block.clone(), rows));
+    }
+}
+
+/// Consecutive tool calls: one line each, under a folded summary line when there are many and the answer is done.
+/// The last group of a running answer stays open, as on the website.
+fn flush_tools(b: &mut Builder, ri: usize, tools: &mut Vec<(usize, &ToolPart)>, running: bool) {
+    let Some(&(first_pi, first)) = tools.first() else { return };
+    let foldable = !running && tools.len() > FOLD_TOOLS_ABOVE;
+    if foldable {
+        let group = b.part_key(&first.id);
+        let open = b.is_open(&group, false);
+        let failed = tools.iter().filter(|(_, t)| t.status == Status::Error).count();
+        b.push(&[7, ri, first_pi], RowBody::ToolGroup { group, count: tools.len(), failed, open }, gap::STEP);
+        if !open {
+            tools.clear();
+            return;
+        }
+    }
+    for (pi, tool) in tools.drain(..) {
+        tool_rows(b, ri, pi, tool);
+    }
+    if let Some(last) = b.rows.last_mut() {
+        Arc::make_mut(last).gap_after = gap::BLOCK;
+    }
+}
+
+fn tool_rows(b: &mut Builder, ri: usize, pi: usize, tool: &ToolPart) {
+    let key = b.part_key(&tool.id);
+    let open = b.cx.open_steps.contains(&key);
+    let step = ToolStep {
+        part_id: tool.id.clone().into(),
+        name: tool.name.clone().into(),
+        input: first_line(&tool.input).into(),
+        state: turn_state(&tool.status),
+    };
+    b.push(&[8, ri, pi], RowBody::ToolStep { step, open }, gap::STEP);
+    if !open {
         return;
     }
-    let steps: Arc<[ToolStep]> = tools
-        .drain(..)
-        .map(|t| ToolStep {
-            part_id: t.id.clone().into(),
-            name: t.name.clone().into(),
-            input: first_line(&t.input).into(),
-            output: t.output.clone().into(),
-            state: turn_state(&t.status),
-            truncated: t.truncated,
-        })
-        .collect();
-    let group: SharedString = steps[0].part_id.clone();
-    let open = running || steps.len() <= FOLD_TOOLS_ABOVE || b.cx.unfolded.groups.contains(&group);
-    b.push(&[7, ri, pi], RowBody::Tools { group, steps, open }, gap::BLOCK);
+    if !tool.input.is_empty() {
+        let text = plain(tool.input.clone().into(), Ink::Text2);
+        b.push(&[9, ri, pi, 0], RowBody::ToolOutput { label: Some("Input".into()), text, last: tool.output.is_empty() }, gap::CODE_PIECE);
+    }
+    output_rows(b, ri, pi, tool, &key);
+    if let Some(last) = b.rows.last_mut() {
+        Arc::make_mut(last).gap_after = gap::STEP;
+    }
+}
+
+fn output_rows(b: &mut Builder, ri: usize, pi: usize, tool: &ToolPart, key: &SharedString) {
+    let fetched = b.cx.full_outputs.get(key);
+    let output: &str = fetched.map_or(tool.output.as_str(), |o| o.as_ref());
+    if output.is_empty() {
+        return;
+    }
+    let whole = b.cx.whole_outputs.contains(key) && (fetched.is_some() || !tool.truncated);
+    let shown = if whole { output } else { prefix_chars(output, OUTPUT_CAP) };
+    let pieces = split_pieces(shown);
+    let count = pieces.len();
+    for (k, piece) in pieces.into_iter().enumerate() {
+        let label = (k == 0).then(|| SharedString::from("Output"));
+        let text = plain(SharedString::from(piece.to_owned()), Ink::Text2);
+        b.push(&[9, ri, pi, k + 1], RowBody::ToolOutput { label, text, last: k + 1 == count }, gap::CODE_PIECE);
+    }
+    let total = tool.output_length.max(output.chars().count() as u64);
+    if total as usize <= OUTPUT_CAP {
+        return;
+    }
+    let length = if b.cx.fetching.contains(key) {
+        OutputLength::Fetching
+    } else if whole {
+        OutputLength::Whole
+    } else {
+        OutputLength::Shortened { total }
+    };
+    b.push(&[10, ri, pi], RowBody::ShowAll { part_id: tool.id.clone().into(), length }, gap::STEP);
+}
+
+/// The first `chars` characters of `text`.
+fn prefix_chars(text: &str, chars: usize) -> &str {
+    text.char_indices().nth(chars).map_or(text, |(end, _)| &text[..end])
+}
+
+/// `text` in pieces of at most [`MAX_BLOCK_LINES`] lines and about [`OUTPUT_PIECE_BYTES`] bytes, cut after a newline
+/// where one is near.
+fn split_pieces(text: &str) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut end = rest.len().min(OUTPUT_PIECE_BYTES);
+        if let Some((line_end, _)) = rest.match_indices('\n').nth(MAX_BLOCK_LINES - 1) {
+            end = end.min(line_end + 1);
+        }
+        if end < rest.len()
+            && let Some(newline) = rest[..end].rfind('\n')
+            && newline > 0
+        {
+            end = end.min(newline + 1);
+        }
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        let (piece, tail) = rest.split_at(end.max(1).min(rest.len()));
+        pieces.push(piece.strip_suffix('\n').unwrap_or(piece));
+        rest = tail;
+    }
+    pieces
+}
+
+fn files_row(b: &mut Builder, turn: &Turn) {
+    if turn.files.is_empty() {
+        return;
+    }
+    let group = b.part_key("files");
+    let open = b.is_open(&group, turn.files.len() <= FEW_FILES);
+    let files: Arc<[GeneratedFile]> = turn.files.iter().map(|f| GeneratedFile { path: f.path.clone().into(), size: f.size }).collect();
+    b.push(&[11], RowBody::Files { group, files, open }, gap::BLOCK);
 }
 
 fn first_line(text: &str) -> String {
@@ -227,10 +371,8 @@ fn block_rows(b: &mut Builder, path: &[usize], block: &Block, nesting: &Nesting,
         Block::Rule => b.push(path, RowBody::Rule, gap::BLOCK),
         Block::Question(q) => {
             let body = RowBody::Question {
-                response_id: response.id.clone().into(),
                 question: q.question.clone().into(),
                 options: q.options.iter().map(|o| SharedString::from(o.clone())).collect(),
-                live: response.status == Status::Running,
             };
             b.push(path, body, gap::BLOCK);
         }
@@ -282,7 +424,8 @@ mod metric {
     pub const CODE_HEAD: f32 = 36.0;
     pub const TABLE_ROW: f32 = 34.0;
     pub const SMALL_ROW: f32 = 22.0;
-    pub const TOOL_STEP: f32 = 64.0;
+    pub const TOOL_STEP: f32 = 32.0;
+    pub const FILE_CHIP_ROW: f32 = 40.0;
     /// Prompt bubble padding, response head and gaps of a typical turn.
     pub const TURN_OVERHEAD: f32 = 110.0;
 }
@@ -301,14 +444,19 @@ pub fn estimate_row(row: &Row) -> f32 {
         RowBody::Code { text, first, .. } => {
             text.text.lines().count().max(1) as f32 * CODE_LINE + if *first { CODE_HEAD + 12.0 } else { 0.0 } + 12.0
         }
+        RowBody::ToolOutput { text, label, .. } => {
+            text.text.lines().count().max(1) as f32 * CODE_LINE + if label.is_some() { SMALL_ROW } else { 0.0 }
+        }
         RowBody::Table { rows, header, .. } => (rows.len() + usize::from(header.is_some())) as f32 * TABLE_ROW,
         RowBody::Image { .. } => super::render::IMAGE_HEIGHT,
-        RowBody::Tools { steps, open: true, .. } => SMALL_ROW + steps.len() as f32 * TOOL_STEP,
+        RowBody::ToolStep { .. } => TOOL_STEP,
         RowBody::Thinking { text, open: true, .. } => SMALL_ROW + text_lines(text.text.len(), CHARS_PER_LINE) * 20.0,
-        RowBody::Question { options, .. } => 90.0 + (options.len() as f32 / 3.0).ceil() * 36.0,
+        RowBody::Question { options, .. } => 130.0 + (options.len() as f32 / 3.0).ceil() * 36.0,
+        RowBody::Files { files, open, .. } => SMALL_ROW + if *open { (files.len() as f32 / 3.0).ceil() * FILE_CHIP_ROW } else { FILE_CHIP_ROW },
         RowBody::Error(text) => text_lines(text.text.len(), CHARS_PER_LINE) * 20.0 + 20.0,
         RowBody::ResponseHead { .. }
-        | RowBody::Tools { .. }
+        | RowBody::ToolGroup { .. }
+        | RowBody::ShowAll { .. }
         | RowBody::Thinking { .. }
         | RowBody::Rule
         | RowBody::Note(_)
@@ -492,6 +640,94 @@ mod tests {
         assert!(Arc::ptr_eq(&before[2], &after[2]), "the finished first paragraph is the same row");
         assert_eq!(before[2].key, after[2].key);
         assert!(!Arc::ptr_eq(&before[3], &after[3]), "the growing paragraph is rebuilt");
+    }
+
+    fn tool(id: &str, output: &str, output_length: u64, truncated: bool) -> Part {
+        Part::Tool(ToolPart {
+            id: id.into(),
+            name: "Bash".into(),
+            input: "ls".into(),
+            output: output.into(),
+            status: Status::Done,
+            truncated,
+            output_length,
+        })
+    }
+
+    fn with_tools(tools: Vec<Part>) -> Turn {
+        let mut t = turn("Done.", Status::Done);
+        let text = t.responses[0].parts.remove(0);
+        t.responses[0].parts = tools;
+        t.responses[0].parts.push(text);
+        t
+    }
+
+    #[test]
+    fn many_tool_calls_fold_into_one_line_until_opened() {
+        let t = with_tools((0..3).map(|i| tool(&format!("t{i}"), "ok", 2, false)).collect());
+        let folded = turn_rows(&t, &context(), &mut BlockCache::default());
+        assert!(matches!(folded[2].body, RowBody::ToolGroup { count: 3, open: false, .. }));
+        assert!(!folded.iter().any(|r| matches!(r.body, RowBody::ToolStep { .. })));
+        let mut cx = context();
+        cx.toggled.insert(part_key("t1", "t0"));
+        let opened = turn_rows(&t, &cx, &mut BlockCache::default());
+        assert_eq!(opened.iter().filter(|r| matches!(r.body, RowBody::ToolStep { .. })).count(), 3);
+    }
+
+    #[test]
+    fn a_long_output_shows_its_start_and_offers_the_rest() {
+        let output = "x".repeat(OUTPUT_CAP + 10);
+        let t = with_tools(vec![tool("t0", &output, 50_000, true)]);
+        let mut cx = context();
+        cx.open_steps.insert(part_key("t1", "t0"));
+        let rows = turn_rows(&t, &cx, &mut BlockCache::default());
+        let shown: usize = rows
+            .iter()
+            .filter_map(|r| match &r.body {
+                RowBody::ToolOutput { label: Some(l), text, .. } if l.as_ref() == "Output" => Some(text.text.len()),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(shown, OUTPUT_CAP);
+        assert!(rows.iter().any(|r| matches!(r.body, RowBody::ShowAll { length: OutputLength::Shortened { total: 50_000 }, .. })));
+    }
+
+    #[test]
+    fn a_fetched_whole_output_comes_in_small_pieces() {
+        let line = "a line of output\n";
+        let whole: Arc<str> = line.repeat(MAX_BLOCK_LINES * 3).into();
+        let t = with_tools(vec![tool("t0", "short preview", whole.len() as u64, true)]);
+        let key = part_key("t1", "t0");
+        let mut cx = context();
+        cx.open_steps.insert(key.clone());
+        cx.whole_outputs.insert(key.clone());
+        cx.full_outputs.insert(key, whole.clone());
+        let rows = turn_rows(&t, &cx, &mut BlockCache::default());
+        let pieces: Vec<&RichText> = rows
+            .iter()
+            .filter_map(|r| match &r.body {
+                RowBody::ToolOutput { text, label, .. } if label.as_deref() != Some("Input") => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pieces.len(), 3);
+        assert!(pieces.iter().all(|p| p.text.lines().count() <= MAX_BLOCK_LINES));
+        let joined: String = pieces.iter().map(|p| format!("{}\n", p.text)).collect();
+        assert_eq!(joined, whole.as_ref());
+        assert!(rows.iter().any(|r| matches!(r.body, RowBody::ShowAll { length: OutputLength::Whole, .. })));
+    }
+
+    #[test]
+    fn many_generated_files_fold_and_a_few_show() {
+        let file = |i: usize| agenthub_core::api::GeneratedFile { path: format!("docs/f{i}.md"), size: Some(10) };
+        let mut few = turn("Done.", Status::Done);
+        few.files = (0..FEW_FILES).map(file).collect();
+        let rows = turn_rows(&few, &context(), &mut BlockCache::default());
+        assert!(matches!(rows.last().map(|r| &r.body), Some(RowBody::Files { open: true, .. })));
+        let mut many = few.clone();
+        many.files = (0..FEW_FILES + 1).map(file).collect();
+        let rows = turn_rows(&many, &context(), &mut BlockCache::default());
+        assert!(matches!(rows.last().map(|r| &r.body), Some(RowBody::Files { open: false, .. })));
     }
 
     #[test]

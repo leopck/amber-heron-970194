@@ -154,11 +154,13 @@ mod tests {
     #[test]
     fn saved_preferences_come_back_unchanged() {
         let dir = temp_dir("roundtrip");
-        let mut preferences = Preferences::default();
-        preferences.server = Some(Url::parse("https://hub.example.invalid/").unwrap());
-        preferences.theme = ThemeChoice::Dark;
-        preferences.assistant_shortcut = Some("shift+super+Space".into());
-        preferences.device.allow_agents = true;
+        let defaults = Preferences::default();
+        let preferences = Preferences {
+            server: Some(Url::parse("https://hub.example.invalid/").unwrap()),
+            theme: ThemeChoice::Dark,
+            assistant_shortcut: Some("shift+super+Space".into()),
+            device: DevicePreferences { allow_agents: true, ..defaults.device },
+        };
         preferences.save(&dir).unwrap();
         assert_eq!(Preferences::load(&dir).unwrap(), preferences);
         fs::remove_dir_all(dir).unwrap();

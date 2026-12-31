@@ -30,6 +30,7 @@ tray-icon = { version = "0.29", default-features = false }
 [dev-dependencies]
 sha2 = "0.10"
 pollster = "0.4"
+agenthub-testkit.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

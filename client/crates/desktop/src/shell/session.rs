@@ -6,7 +6,7 @@ use gpui::{App, AsyncApp, Global, Task};
 use url::Url;
 
 use super::{
-    Places,
+    AppData,
     login::{self, LoginError, Restored, SignedIn},
     preferences::DevicePreferences,
     secrets,
@@ -59,6 +59,12 @@ impl Session {
             Phase::SignedIn { client, .. } => Some(client.clone()),
             _ => None,
         }
+    }
+
+    /// Tells the signed-in client apart from earlier ones; `None` unless signed in.
+    pub fn client_id(cx: &App) -> Option<ClientId> {
+        let session = cx.try_global::<Session>()?;
+        matches!(session.phase, Phase::SignedIn { .. }).then_some(session.client_id)
     }
 
     pub fn user(cx: &App) -> Option<User> {
@@ -115,8 +121,8 @@ pub type EventHandler = fn(ClientId, Event, &mut App);
 /// events to `on_event` on the UI thread, one by one, as they come.
 fn start_client(server: Url, on_event: EventHandler, cx: &mut App) -> Task<Result<(ClientId, Client), ClientStartError>> {
     let id = Session::next_client_id(cx);
-    let places = cx.global::<Places>();
-    let config = client_config(&server, places, &places.preferences.device);
+    let data = cx.global::<AppData>();
+    let config = client_config(&server, data, &data.preferences.device);
     let (sender, receiver) = async_channel::unbounded::<Event>();
     let created = cx.background_executor().spawn(async move {
         Client::new(config, move |event| {
@@ -136,13 +142,13 @@ fn start_client(server: Url, on_event: EventHandler, cx: &mut App) -> Task<Resul
     })
 }
 
-fn client_config(server: &Url, places: &Places, device: &DevicePreferences) -> ClientConfig {
+fn client_config(server: &Url, data: &AppData, device: &DevicePreferences) -> ClientConfig {
     let mut config = ClientConfig::new(
         server.clone(),
-        places.data_dir.join("servers").join(secrets::origin_slug(server)),
+        data.dir.join("servers").join(secrets::origin_slug(server)),
         device_info(device),
     );
-    config.secrets = Some(secrets::store_for(server, places.secret_files_dir().as_deref()));
+    config.secrets = Some(secrets::store_for(server, data.secret_files_dir().as_deref()));
     config
 }
 
@@ -160,7 +166,7 @@ pub fn device_info(device: &DevicePreferences) -> DeviceInfo {
 
 /// Restores the login saved for the last server, if any.
 pub(super) fn restore_saved(on_event: EventHandler, cx: &mut App) {
-    let Some(server) = cx.global::<Places>().preferences.server.clone() else { return };
+    let Some(server) = cx.global::<AppData>().preferences.server.clone() else { return };
     Session::set_phase(Phase::Restoring, cx);
     let started = start_client(server, on_event, cx);
     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -193,12 +199,27 @@ pub(super) fn restore_saved(on_event: EventHandler, cx: &mut App) {
     .detach();
 }
 
+/// A sign-in that did not work, with the client it tried, if one started (the Access login needs it).
+pub struct SignInFailure {
+    pub client: Option<Client>,
+    pub error: LoginError,
+}
+
 /// Signs in to `server`; on success the session holds the new client (or asks for a new password first).
-pub fn sign_in(server: Url, username: String, password: String, on_event: EventHandler, cx: &mut App) -> Task<Result<(), LoginError>> {
+pub(super) fn sign_in(
+    server: Url,
+    username: String,
+    password: String,
+    on_event: EventHandler,
+    cx: &mut App,
+) -> Task<Result<(), SignInFailure>> {
     let started = start_client(server.clone(), on_event, cx);
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let (id, client) = started.await.map_err(|e| LoginError::Refused(e.to_string()))?;
-        let signed_in = login::sign_in(&client, &username, &password).await?;
+        let (id, client) = started.await.map_err(|e| SignInFailure { client: None, error: LoginError::Refused(e.to_string()) })?;
+        let signed_in = match login::sign_in(&client, &username, &password).await {
+            Ok(signed_in) => signed_in,
+            Err(error) => return Err(SignInFailure { client: Some(client), error }),
+        };
         cx.update(|cx| {
             if !Session::is_current(id, cx) {
                 return;

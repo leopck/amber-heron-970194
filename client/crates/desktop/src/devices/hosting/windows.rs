@@ -8,7 +8,7 @@ use agenthub_device::OsRect;
 use agenthub_device::prompts::{ALLOW, REFUSE};
 use gpui::{
     App, AppContext, Bounds, Context, Entity, FontWeight, IntoElement, ParentElement, Pixels, Render, Styled, Subscription,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, point, prelude::FluentBuilder, px, size,
+    TaskExt, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, point, prelude::FluentBuilder, px, size,
 };
 
 use super::OverlayState;
@@ -80,16 +80,14 @@ fn open_overlay_window<V: Render + 'static>(
         ..Default::default()
     };
     let numbers = numbers.clone();
-    let opened = cx.open_window(options, move |window, cx| {
+    cx.open_window(options, move |window, cx| {
         native::make_overlay(window, clicks);
         if let Some(number) = native::window_number(window) {
             numbers.lock().unwrap_or_else(PoisonError::into_inner).push(number);
         }
         cx.new(|cx| build(window, cx))
-    });
-    if let Err(e) = opened {
-        log::error!("an overlay window could not be opened: {e:#}");
-    }
+    })
+    .detach_and_log_err(cx);
 }
 
 /// Keeps a window's visibility in step with whether its view has anything to show.
@@ -106,7 +104,7 @@ fn follow_state<V: 'static>(
     })
 }
 
-struct MarksView {
+pub struct MarksView {
     state: Entity<OverlayState>,
     _follow: Subscription,
 }
@@ -154,7 +152,7 @@ impl Render for MarksView {
     }
 }
 
-struct IndicatorView {
+pub struct IndicatorView {
     state: Entity<OverlayState>,
     stop: Arc<dyn Fn(&mut App)>,
     _follow: Subscription,
@@ -201,7 +199,7 @@ impl Render for IndicatorView {
     }
 }
 
-struct QuestionView {
+pub struct QuestionView {
     state: Entity<OverlayState>,
     _follow: Subscription,
 }
