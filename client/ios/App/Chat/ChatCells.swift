@@ -55,7 +55,7 @@ final class PromptCell: ChatCell {
     private let bubble = UIView()
 
     override func setUp() {
-        bubble.backgroundColor = .tintColor.withAlphaComponent(0.15)
+        bubble.backgroundColor = Palette.accentSoft
         bubble.layer.cornerRadius = ChatLayout.bubbleRadius
         bubble.layer.cornerCurve = .continuous
         label.numberOfLines = 0
@@ -139,7 +139,7 @@ final class PreformattedCell: ChatCell {
         let box = UIStackView(arrangedSubviews: [caption, scroll])
         box.axis = .vertical
         box.spacing = 2
-        scroll.backgroundColor = .secondarySystemBackground
+        scroll.backgroundColor = Palette.panelRaised
         scroll.layer.cornerRadius = 8
         pin(box)
         let copy = UIContextMenuInteraction(delegate: self)
@@ -166,17 +166,29 @@ extension PreformattedCell: UIContextMenuInteractionDelegate {
 }
 
 final class ImageBlockCell: ChatCell {
+    /// Pictures in answers are shown at most this wide, so one does not fill a whole iPad screen.
+    static let maxWidth: CGFloat = 480
     private let picture = UIImageView()
     private var aspect: NSLayoutConstraint?
     private var loading: Task<Void, Never>?
 
     override func setUp() {
         picture.contentMode = .scaleAspectFit
-        picture.backgroundColor = .secondarySystemBackground
+        picture.backgroundColor = Palette.panelRaised
         picture.layer.cornerRadius = 8
         picture.clipsToBounds = true
         picture.isAccessibilityElement = true
-        pin(picture)
+        picture.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(picture)
+        let fullWidth = picture.widthAnchor.constraint(equalTo: contentView.widthAnchor, constant: -2 * ChatLayout.margin)
+        fullWidth.priority = .defaultHigh
+        NSLayoutConstraint.activate([
+            picture.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: ChatLayout.margin),
+            picture.topAnchor.constraint(equalTo: contentView.topAnchor, constant: ChatLayout.rowSpacing / 2),
+            picture.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -ChatLayout.rowSpacing / 2),
+            picture.widthAnchor.constraint(lessThanOrEqualToConstant: Self.maxWidth),
+            fullWidth,
+        ])
         setAspect(0.6)
     }
 
@@ -334,7 +346,8 @@ struct QuestionCard: View {
             }
         }
         .padding(12)
-        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(.hubPanel, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color(Palette.border)))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("question-card")
     }

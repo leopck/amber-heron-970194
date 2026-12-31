@@ -16,6 +16,9 @@ final class ChatListController: UIViewController, UICollectionViewDelegate, UITe
     private var dataSource: UICollectionViewDiffableDataSource<Int, ChatRowID>!
     private var shownRows: [ChatRow] = []
     private var didScrollToEnd = false
+    #if DEBUG
+    private var frameRecorder: FrameRecorder?
+    #endif
 
     init(model: ConversationModel, renderer: BlockRenderer, images: ImageLoader, openURL: @escaping (URL) -> Void) {
         self.model = model
@@ -32,7 +35,7 @@ final class ChatListController: UIViewController, UICollectionViewDelegate, UITe
         super.viewDidLoad()
         collectionView = UICollectionView(frame: view.bounds, collectionViewLayout: Self.layout())
         collectionView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        collectionView.backgroundColor = .systemBackground
+        collectionView.backgroundColor = Palette.background
         collectionView.keyboardDismissMode = .interactive
         collectionView.delegate = self
         collectionView.selfSizingInvalidation = .enabledIncludingConstraints
@@ -40,16 +43,24 @@ final class ChatListController: UIViewController, UICollectionViewDelegate, UITe
         view.addSubview(collectionView)
         dataSource = makeDataSource()
         observeRows()
+        #if DEBUG
+        if UserDefaults.standard.bool(forKey: "AgentHubFrameLog") { frameRecorder = FrameRecorder(reportingIn: view) }
+        #endif
     }
 
+    /// Lines stay readable on an iPad or a wide window: the chat column is at most this wide, centred.
+    private static let maxColumnWidth: CGFloat = 820
+
     private static func layout() -> UICollectionViewLayout {
-        let size = NSCollectionLayoutSize(widthDimension: .fractionalWidth(1), heightDimension: .estimated(44))
-        let item = NSCollectionLayoutItem(layoutSize: size)
-        let group = NSCollectionLayoutGroup.vertical(layoutSize: size, subitems: [item])
-        let section = NSCollectionLayoutSection(group: group)
-        section.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 0, bottom: 12, trailing: 0)
-        let configuration = UICollectionViewCompositionalLayoutConfiguration()
-        return UICollectionViewCompositionalLayout(section: section, configuration: configuration)
+        UICollectionViewCompositionalLayout { _, environment in
+            let size = NSCollectionLayoutSize(widthDimension: .fractionalWidth(1), heightDimension: .estimated(44))
+            let item = NSCollectionLayoutItem(layoutSize: size)
+            let group = NSCollectionLayoutGroup.vertical(layoutSize: size, subitems: [item])
+            let section = NSCollectionLayoutSection(group: group)
+            let side = max(0, (environment.container.effectiveContentSize.width - maxColumnWidth) / 2)
+            section.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: side, bottom: 12, trailing: side)
+            return section
+        }
     }
 
     // MARK: Rows
@@ -138,7 +149,7 @@ final class ChatListController: UIViewController, UICollectionViewDelegate, UITe
         }
         let image = UICollectionView.CellRegistration<ImageBlockCell, ChatRowID> { [unowned self] cell, _, id in
             if case .block(let block, _)? = model.content(of: id), case .image(let url, let alt) = renderer.render(block) {
-                let width = collectionView.bounds.width - 2 * ChatLayout.margin
+                let width = min(ImageBlockCell.maxWidth, min(collectionView.bounds.width, Self.maxColumnWidth) - 2 * ChatLayout.margin)
                 cell.show(url: url, alt: alt, images: images, width: width) { [weak self] in self?.reload(id) }
             }
         }
@@ -243,6 +254,16 @@ final class ChatListController: UIViewController, UICollectionViewDelegate, UITe
             }])
         })
     }
+
+    #if DEBUG
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        frameRecorder?.start()
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        frameRecorder?.pause()
+    }
+    #endif
 
     func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem, defaultAction: UIAction) -> UIAction? {
         guard case .link(let url) = textItem.content else { return defaultAction }

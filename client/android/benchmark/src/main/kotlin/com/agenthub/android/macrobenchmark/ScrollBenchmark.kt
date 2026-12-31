@@ -56,8 +56,8 @@ class ScrollBenchmark {
         if (!device.hasObject(By.res("sign-in"))) return
         find(By.res("server")).text = arguments.getString("server") ?: error("Pass -e server <address of the stand-in>")
         find(By.res("username")).text = arguments.getString("username") ?: "person"
+        // Text set this way opens no keyboard, so nothing covers the button (and Back would leave the app).
         find(By.res("password")).text = arguments.getString("password") ?: "standin-password"
-        device.pressBack()
         find(By.res("sign-in")).click()
     }
 

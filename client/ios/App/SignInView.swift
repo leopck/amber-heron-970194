@@ -47,8 +47,10 @@ struct SignInView: View {
                     .accessibilityIdentifier("sign-in")
                 }
             }
+            .hubListStyle()
             .frame(maxWidth: 560) // a readable form on iPad and in wide windows
             .frame(maxWidth: .infinity)
+            .background(.hubBackground)
             .navigationTitle("AgentHub")
             .onAppear { server = hub.server?.absoluteString ?? server }
         }
@@ -97,6 +99,7 @@ struct SettingsView: View {
                 Button("Sign out", role: .destructive) { Task { await hub.signOut() } }
             }
         }
+        .hubListStyle()
         .navigationTitle("Settings")
     }
 

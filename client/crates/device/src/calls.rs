@@ -218,6 +218,7 @@ impl Calls {
                 }
                 Step::Inject(input) => {
                     self.gate.admit(input, &held.keys)?;
+                    self.feed.input_injected();
                     self.platform.inject(std::slice::from_ref(input))?;
                     held.note(input);
                     ran |= !matches!(input, OsInput::Move(_));
@@ -226,6 +227,7 @@ impl Calls {
                 Step::Pause(duration) => Ok(interrupt.sleep(*duration)?),
                 Step::Open(target) => {
                     ran = true;
+                    self.feed.input_injected();
                     self.platform.open(target)
                 }
             }

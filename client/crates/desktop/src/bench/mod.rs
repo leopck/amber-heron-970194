@@ -553,7 +553,12 @@ pub fn run(options: Options, cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1280.), px(860.)), cx);
     let unbounded = options.unbounded_shaping;
     let open = cx.open_window(
-        WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), focus: true, ..Default::default() },
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(gpui::TitlebarOptions { title: Some("AgentHub scroll benchmark".into()), ..Default::default() }),
+            focus: true,
+            ..Default::default()
+        },
         move |window, cx| {
             let images = cx.new(|_| ImageStore::new(Arc::new(BenchImages), PICTURE_BUDGET_BYTES));
             let chat = cx.new(|cx| {

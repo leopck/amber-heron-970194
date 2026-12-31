@@ -13,7 +13,7 @@ pub struct TopWindow {
     pub own: bool,
 }
 
-pub use imp::{click, press_key, top_window_at, window_id};
+pub use imp::{click, press_escape, press_key, top_window_at, window_id};
 
 #[cfg(target_os = "macos")]
 mod imp {
@@ -44,8 +44,9 @@ mod imp {
     const MOUSE_MOVED: u32 = 5;
     const LEFT_BUTTON: u32 = 0;
     const HID_EVENT_TAP: u32 = 0;
-    /// kVK_ANSI_K.
+    /// kVK_ANSI_K and kVK_Escape.
     const K_KEY: u16 = 0x28;
+    const ESCAPE_KEY: u16 = 0x35;
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
@@ -97,11 +98,19 @@ mod imp {
         }
     }
 
-    pub fn press_key() {
+    fn press(key: u16) {
         for down in [true, false] {
             // SAFETY: creating an event from plain values.
-            post(unsafe { CGEventCreateKeyboardEvent(std::ptr::null(), K_KEY, down) });
+            post(unsafe { CGEventCreateKeyboardEvent(std::ptr::null(), key, down) });
         }
+    }
+
+    pub fn press_key() {
+        press(K_KEY);
+    }
+
+    pub fn press_escape() {
+        press(ESCAPE_KEY);
     }
 }
 
@@ -119,6 +128,7 @@ mod imp {
     use super::{TopWindow, WindowId};
 
     const K_KEY: u16 = b'K' as u16;
+    const ESCAPE_KEY: u16 = 0x1b;
 
     pub fn window_id(window: &Window) -> Option<WindowId> {
         let handle = HasWindowHandle::window_handle(window).ok()?;
@@ -160,10 +170,18 @@ mod imp {
         send(&[button(MOUSEEVENTF_LEFTDOWN), button(MOUSEEVENTF_LEFTUP)]);
     }
 
+    fn press(key: u16) {
+        let input =
+            |flags| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: key, dwFlags: flags, ..Default::default() } } };
+        send(&[input(0), input(KEYEVENTF_KEYUP)]);
+    }
+
     pub fn press_key() {
-        let key =
-            |flags| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: K_KEY, dwFlags: flags, ..Default::default() } } };
-        send(&[key(0), key(KEYEVENTF_KEYUP)]);
+        press(K_KEY);
+    }
+
+    pub fn press_escape() {
+        press(ESCAPE_KEY);
     }
 }
 

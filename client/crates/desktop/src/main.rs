@@ -63,6 +63,21 @@ fn address(value: Option<String>, flag: &'static str) -> Result<Url, ArgsError> 
     Url::parse(&value).map_err(|_| ArgsError::BadServer(value))
 }
 
+/// `--tour`, `--tour-on-screen`, `--tour-theme`, `--tour-scenario`.
+#[cfg(all(debug_assertions, feature = "window-pictures"))]
+struct TourArgs {
+    pictures: Option<app::tour::Pictures>,
+    mode: theme::Mode,
+    scenario: app::tour::Scenario,
+}
+
+#[cfg(all(debug_assertions, feature = "window-pictures"))]
+impl Default for TourArgs {
+    fn default() -> Self {
+        Self { pictures: None, mode: theme::Mode::Light, scenario: app::tour::Scenario::Repository }
+    }
+}
+
 /// Everything the command line says, before deciding what to run.
 #[derive(Default)]
 struct Parsed {
@@ -74,7 +89,7 @@ struct Parsed {
     #[cfg(feature = "window-pictures")]
     shell_pictures: Option<PathBuf>,
     #[cfg(all(debug_assertions, feature = "window-pictures"))]
-    tour: Option<(PathBuf, theme::Mode)>,
+    tour: TourArgs,
     #[cfg(debug_assertions)]
     overlay_live_test: bool,
 }
@@ -118,16 +133,24 @@ fn parse_args(
             #[cfg(debug_assertions)]
             "--overlay-live-test" => parsed.overlay_live_test = true,
             #[cfg(all(debug_assertions, feature = "window-pictures"))]
-            "--tour" => parsed.tour = Some((path(args.next(), "--tour")?, theme::Mode::Light)),
+            "--tour" => parsed.tour.pictures = Some(app::tour::Pictures::Offscreen(path(args.next(), "--tour")?)),
+            #[cfg(all(debug_assertions, feature = "window-pictures"))]
+            "--tour-on-screen" => parsed.tour.pictures = Some(app::tour::Pictures::OnScreen(path(args.next(), "--tour-on-screen")?)),
             #[cfg(all(debug_assertions, feature = "window-pictures"))]
             "--tour-theme" => {
-                let mode = match args.next().as_deref() {
+                parsed.tour.mode = match args.next().as_deref() {
                     Some("light") => theme::Mode::Light,
                     Some("dark") => theme::Mode::Dark,
                     _ => return Err(ArgsError::Missing("--tour-theme light|dark")),
-                };
-                let tour = parsed.tour.as_mut().ok_or(ArgsError::Missing("--tour before --tour-theme"))?;
-                tour.1 = mode;
+                }
+            }
+            #[cfg(all(debug_assertions, feature = "window-pictures"))]
+            "--tour-scenario" => {
+                parsed.tour.scenario = match args.next().as_deref() {
+                    Some("repository") => app::tour::Scenario::Repository,
+                    Some("standin") => app::tour::Scenario::Standin,
+                    _ => return Err(ArgsError::Missing("--tour-scenario repository|standin")),
+                }
             }
             other => return Err(ArgsError::Unknown(other.to_owned())),
         }
@@ -135,13 +158,29 @@ fn parse_args(
     command(parsed)
 }
 
+/// The offscreen tour is a command of its own; the on-screen tour runs inside the app, so it goes into its options.
+#[cfg(all(debug_assertions, feature = "window-pictures"))]
+fn take_tour(mut parsed: Parsed) -> Result<Result<Command, Parsed>, ArgsError> {
+    let Some(pictures) = parsed.tour.pictures.take() else { return Ok(Err(parsed)) };
+    let data_dir = parsed.app.data_dir.clone().ok_or(ArgsError::Missing("--tour needs --data-dir"))?;
+    let sign_in = parsed.app.sign_in.clone().ok_or(ArgsError::Missing("--tour needs --sign-in"))?;
+    let TourArgs { mode, scenario, .. } = parsed.tour;
+    let options = app::tour::TourOptions { pictures: pictures.clone(), mode, scenario, data_dir, sign_in };
+    match pictures {
+        app::tour::Pictures::Offscreen(_) => Ok(Ok(Command::Tour(options))),
+        app::tour::Pictures::OnScreen(_) => {
+            parsed.app.tour = Some(options);
+            Ok(Err(parsed))
+        }
+    }
+}
+
 fn command(parsed: Parsed) -> Result<Command, ArgsError> {
     #[cfg(all(debug_assertions, feature = "window-pictures"))]
-    if let Some((pictures, mode)) = parsed.tour {
-        let data_dir = parsed.app.data_dir.ok_or(ArgsError::Missing("--tour needs --data-dir"))?;
-        let sign_in = parsed.app.sign_in.ok_or(ArgsError::Missing("--tour needs --sign-in"))?;
-        return Ok(Command::Tour(app::tour::TourOptions { pictures, mode, data_dir, sign_in }));
-    }
+    let parsed = match take_tour(parsed)? {
+        Ok(command) => return Ok(command),
+        Err(parsed) => parsed,
+    };
     #[cfg(debug_assertions)]
     if parsed.overlay_live_test {
         return Ok(Command::OverlayLiveTest);
@@ -188,13 +227,7 @@ fn main() -> ExitCode {
             }
         }
         #[cfg(all(debug_assertions, feature = "window-pictures"))]
-        Command::Tour(options) => {
-            if let Err(e) = app::tour::run(options) {
-                println!("tour: FAILED: {e}");
-                return ExitCode::from(1);
-            }
-            println!("tour: done");
-        }
+        Command::Tour(options) => app::tour::finish(app::tour::run_offscreen(options)),
     }
     ExitCode::SUCCESS
 }

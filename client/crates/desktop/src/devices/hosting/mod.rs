@@ -97,8 +97,16 @@ pub struct OverlayState {
     pub sessions: Vec<SessionInfo>,
     /// Said for a moment after the person stopped everything.
     pub notice: Option<&'static str>,
+    /// Where the open question's buttons were last laid out, in display coordinates: the live test clicks them there.
+    pub question_buttons: Option<QuestionButtons>,
     /// Counts `show`s, so an old one's timeout leaves a newer one alone.
     shown_generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QuestionButtons {
+    pub allow: gpui::Bounds<gpui::Pixels>,
+    pub refuse: gpui::Bounds<gpui::Pixels>,
 }
 
 /// How long an agent's `show` stays on the screen, as on Android.
@@ -140,10 +148,12 @@ impl OverlayState {
             return;
         }
         let armed = self.questions.armed_at();
-        // Redraw once the buttons take clicks, so they look it.
+        // Redraw once the buttons take clicks, so they look it. A timer may fire a little early: wait out the rest.
         cx.spawn(async move |this, cx| {
             if let Some(at) = armed {
-                cx.background_executor().timer(at.saturating_duration_since(Instant::now())).await;
+                while let Some(left) = at.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) {
+                    cx.background_executor().timer(left).await;
+                }
             }
             this.update(cx, |_, cx| cx.notify()).ok();
         })

@@ -1,13 +1,16 @@
-// End-to-end run of the desktop app against a real AgentHub server with a scripted agent.
+// End-to-end run of the desktop app against a server with a scripted agent.
 //
 //   AGENTHUB_REPO=<agenthub checkout> node client/crates/desktop/e2e/run.mjs <agenthub binary> <pictures dir>
+//   E2E_SERVER=standin E2E_ON_SCREEN=1 node client/crates/desktop/e2e/run.mjs <agenthub binary> <pictures dir>
 //
-// The binary must be a debug build with `--features window-pictures`. It boots the server from the checkout (temporary
-// data, a free port, the agent of ./runner.mjs), seeds a project with a conversation (tool calls, a long tool output,
-// a picture, generated files), then runs the app's tour (src/app/tour.rs) in light and in dark: the app signs in
-// through `--sign-in`, lists, opens, sends, streams, stops, attaches, answers a question, searches, and goes offline
-// and back when this script stops and restarts the server at the tour's request. The tour saves pictures of its own
-// window and fails on anything it does not see.
+// The binary must be a debug build with `--features window-pictures`. The server is either the AgentHub server of
+// the checkout at AGENTHUB_REPO (E2E_SERVER=repository, the default: temporary data, the agent of ./runner.mjs, seeded
+// with a conversation that has tool calls, a long tool output, a picture and generated files) or client/ci/standin
+// (E2E_SERVER=standin: its own fixed data, for machines without the repository). Then the app's tour
+// (src/app/tour.rs) runs once per theme in E2E_THEMES (light,dark): the app signs in through `--sign-in`, lists,
+// opens, sends, streams, stops, attaches, answers a question, searches, and goes offline and back when this script
+// stops and restarts the server at the tour's request (repository server only). Pictures are rendered offscreen by
+// the app, or with E2E_ON_SCREEN=1 (Windows CI) taken as screenshots of the real window when the tour asks.
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -17,13 +20,17 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+const kind = process.env.E2E_SERVER || 'repository';
+const onScreen = process.env.E2E_ON_SCREEN === '1';
 const repo = process.env.AGENTHUB_REPO;
 const [binary, picturesDir] = process.argv.slice(2);
-if (!repo || !binary || !picturesDir) {
-  console.error('usage: AGENTHUB_REPO=<checkout> node run.mjs <agenthub binary> <pictures dir>');
+if (!binary || !picturesDir || !['repository', 'standin'].includes(kind) || (kind === 'repository' && !repo)) {
+  console.error('usage: [E2E_SERVER=repository|standin] [E2E_ON_SCREEN=1] AGENTHUB_REPO=<checkout> node run.mjs <agenthub binary> <pictures dir>');
   process.exit(2);
 }
 const ADMIN = { username: 'admin', temp: 'temp-pass-1', password: 'e2e-admin-password' };
+const STANDIN = { username: 'person', password: 'standin-password' };
+const login = kind === 'repository' ? { username: ADMIN.username, password: ADMIN.password } : STANDIN;
 
 const freePort = () => new Promise((resolve, reject) => {
   const s = net.createServer();
@@ -49,7 +56,11 @@ const url = `http://127.0.0.1:${port}`;
 let server = null;
 let serverLog = '';
 
-async function startServer() {
+function spawnServer() {
+  if (kind === 'standin') {
+    const env = { ...process.env, STANDIN_PORT: String(port), STANDIN_HOST: '127.0.0.1' };
+    return spawn(process.execPath, [path.join(here, '../../../ci/standin/server.mjs')], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  }
   const env = {
     ...process.env, AGENTHUB_REPO: repo,
     PATH: `${bin}${path.delimiter}${process.env.PATH}`,
@@ -60,13 +71,17 @@ async function startServer() {
     AUTO_ROUTING: 'off', ADMIN_USERNAME: ADMIN.username, ADMIN_PASSWORD: ADMIN.temp,
   };
   for (const k of Object.keys(env)) if (/_(API_KEY|OAUTH_TOKEN)$/.test(k)) delete env[k];
-  server = spawn(process.execPath, [path.join(here, 'server.mjs')], { cwd: path.join(repo, 'server'), env, stdio: ['ignore', 'pipe', 'pipe'] });
+  return spawn(process.execPath, [path.join(here, 'server.mjs')], { cwd: path.join(repo, 'server'), env, stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+async function startServer() {
+  server = spawnServer();
   server.stdout.on('data', (d) => {
     serverLog += d;
     for (const line of String(d).split('\n')) if (line.startsWith('[e2e]')) console.log(line);
   });
   server.stderr.on('data', (d) => { serverLog += d; });
-  for (let i = 0; i < 200; i++) {
+  for (let i = 0; i < 400; i++) {
     if (server.exitCode != null) break;
     try { if ((await fetch(url + '/api/health')).ok) return; } catch {}
     await new Promise((r) => setTimeout(r, 50));
@@ -96,6 +111,7 @@ async function finished(turnId) {
   throw new Error(`turn ${turnId} did not finish`);
 }
 
+// The repository server's data for the tour; the stand-in brings its own.
 async function seed() {
   cookie = (await call('POST', '/api/auth/login', { username: ADMIN.username, password: ADMIN.temp })).setCookie.split(';')[0];
   cookie = (await call('PATCH', '/api/me', { newPassword: ADMIN.password })).setCookie.split(';')[0];
@@ -121,11 +137,34 @@ function cpuPercent(pid) {
   return Number(out) || 0;
 }
 
-// Runs the app's tour; stops and restarts the server when the tour asks for it.
+// A screenshot of the whole screen as `<dir>/<name>.png`, written under another name first so the tour, which waits
+// for the file, never reads half of it. Only on Windows, which is where on-screen tours run (CI).
+const SCREENSHOT_PS1 = `
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+$screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+$bitmap = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
+[System.Drawing.Graphics]::FromImage($bitmap).CopyFromScreen($screen.Left, $screen.Top, 0, 0, $bitmap.Size)
+$bitmap.Save($env:SHOT_PATH)
+`;
+function screenshot(name) {
+  if (process.platform !== 'win32') throw new Error('on-screen pictures are taken on Windows only');
+  const target = path.join(picturesDir, `${name}.png`);
+  const partial = path.join(picturesDir, `${name}.partial.png`);
+  const shot = spawnSync('powershell', ['-NoProfile', '-Command', SCREENSHOT_PS1], { env: { ...process.env, SHOT_PATH: partial }, encoding: 'utf8' });
+  if (shot.status !== 0) throw new Error(`screenshot ${name}: ${shot.stderr}`);
+  fs.renameSync(partial, target);
+}
+
+function tourArgs(theme) {
+  const pictures = onScreen ? ['--tour-on-screen', picturesDir] : ['--tour', picturesDir];
+  return ['--data-dir', path.join(tmp, `app-${theme}`), '--sign-in', url, login.username, ...pictures, '--tour-theme', theme, '--tour-scenario', kind];
+}
+
+// Runs the app's tour; stops and restarts the server and takes screenshots when the tour asks for it.
 function tour(theme) {
   return new Promise((resolve, reject) => {
-    const app = spawn(binary, ['--data-dir', path.join(tmp, `app-${theme}`), '--sign-in', url, ADMIN.username, '--tour', picturesDir, '--tour-theme', theme], {
-      env: { ...process.env, AGENTHUB_PASSWORD: ADMIN.password, RUST_LOG: process.env.RUST_LOG || 'warn' },
+    const app = spawn(binary, tourArgs(theme), {
+      env: { ...process.env, AGENTHUB_PASSWORD: login.password, RUST_LOG: process.env.RUST_LOG || 'warn' },
       stdio: ['ignore', 'pipe', 'inherit'],
     });
     let sampler = null;
@@ -133,6 +172,7 @@ function tour(theme) {
     readline.createInterface({ input: app.stdout }).on('line', async (line) => {
       console.log(`[app ${theme}] ${line}`);
       try {
+        if (line.startsWith('tour: picture ')) screenshot(line.slice('tour: picture '.length));
         if (line === 'tour: stop the server') { await stopServer(); console.log('[e2e] server stopped'); }
         if (line === 'tour: start the server') { await startServer(); console.log('[e2e] server started'); }
         if (line.startsWith('tour: idling')) {
@@ -158,7 +198,7 @@ try {
     dataDir = path.join(tmp, `data-${theme}`);
     fs.mkdirSync(dataDir);
     await startServer();
-    await seed();
+    if (kind === 'repository') await seed();
     await tour(theme);
   }
   console.log(`[e2e] passed; pictures in ${picturesDir}`);
