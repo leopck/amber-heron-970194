@@ -60,7 +60,8 @@ class ScrollBenchmark {
         find(By.res("username")).text = arguments.getString("username") ?: "person"
         // Text set this way opens no keyboard, so nothing covers the button (and Back would leave the app).
         find(By.res("password")).text = arguments.getString("password") ?: "standin-password"
-        find(By.res("sign-in")).click()
+        // The button takes a press only once the form shows the typed fields; a press before that does nothing.
+        find(By.res("sign-in").enabled(true)).click()
     }
 
     /** From wherever the last iteration left the app; Back only while there is a screen to go back from. */
