@@ -5,13 +5,16 @@
 //! UI Automation runs on a thread of its own in the multithreaded apartment, per-monitor DPI aware so bounds are
 //! physical pixels, and with connection and transaction timeouts so an app that hangs costs seconds, not forever.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError, mpsc};
 
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, VARIANT_FALSE, VARIANT_TRUE, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, VARIANT_FALSE, VARIANT_TRUE, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_I4, VariantClear};
 use windows::Win32::UI::Accessibility::{
-    AutomationElementMode_None, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition,
+    AutomationElementMode, AutomationElementMode_Full, AutomationElementMode_None, CUIAutomation8, IUIAutomation, IUIAutomation2,
+    IUIAutomationCacheRequest, IUIAutomationCondition, IUIAutomationTreeWalker,
     IUIAutomationElement, TreeScope_Descendants, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_HasKeyboardFocusPropertyId,
     UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId, UIA_PROPERTY_ID,
     UIA_ValueValuePropertyId,
@@ -23,8 +26,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::BOOL;
 
 use super::display::PhysicalPixels;
-use super::elements::{UiaElement, control_type, is_pressable, raw_elements, without_access_key};
+use super::elements::{UiaElement, control_type, element_under_click, is_pressable, raw_elements, without_access_key};
 use super::process;
+use crate::elements::RawElement;
 use crate::geometry::OsRect;
 use crate::platform::{Focus, Foreground};
 
@@ -33,6 +37,10 @@ const CONNECTION_TIMEOUT_MS: u32 = 2000;
 const TRANSACTION_TIMEOUT_MS: u32 = 3000;
 /// Longest window title passed on, in UTF-16 units.
 const MAX_TITLE_UNITS: usize = 512;
+/// How many parents `element_at` looks through: a label inside a link inside a list item is about as deep as it gets.
+const MAX_CLIMB: usize = 4;
+/// Processes whose names `focus` remembers before starting over.
+const MAX_REMEMBERED_PROCESSES: usize = 256;
 /// The window class of standard Win32 dialogs, the only windows whose `DM_GETDEFID` is known to mean "default button".
 const DIALOG_CLASS: &str = "#32770";
 /// How long a dialog may take to name its default button; a hung app must not stall the agent.
@@ -66,6 +74,11 @@ impl Automation {
     /// The app in front and the buttons that Enter or Space would press there, read without walking any tree.
     pub fn focus(&self) -> Result<Focus, UiaError> {
         self.run(Session::focus)
+    }
+
+    /// The button, link or menu item a click at `point` (virtual-desktop pixels) would press, if any.
+    pub fn element_at(&self, point: POINT) -> Result<Option<RawElement>, UiaError> {
+        self.run(move |session| session.element_at(point))
     }
 
     /// Runs `work` on the UI Automation thread and waits for its answer.
@@ -158,10 +171,24 @@ fn uia_element(element: &IUIAutomationElement) -> windows::core::Result<UiaEleme
     }
 }
 
+/// A program's name for a person and its file name, the two things `focus` reports about it.
+#[derive(Clone)]
+struct ProcessNames {
+    display: Option<String>,
+    executable: Option<String>,
+}
+
 struct Session {
     automation: IUIAutomation,
+    /// For snapshots: no live references to the elements.
     cache: IUIAutomationCacheRequest,
+    /// For `element_at`, which walks from the element to its parents and so needs live references.
+    walk_cache: IUIAutomationCacheRequest,
+    walker: IUIAutomationTreeWalker,
     condition: IUIAutomationCondition,
+    /// Names by process id and start time, so the focus check before every click or Enter reads no program file. Only
+    /// this thread uses it.
+    names: RefCell<HashMap<(u32, u64), ProcessNames>>,
 }
 
 impl Session {
@@ -173,14 +200,16 @@ impl Session {
             let timeouts: IUIAutomation2 = windows::core::Interface::cast(&automation)?;
             timeouts.SetConnectionTimeout(CONNECTION_TIMEOUT_MS)?;
             timeouts.SetTransactionTimeout(TRANSACTION_TIMEOUT_MS)?;
-            let cache = Self::cache_request(&automation)?;
+            let cache = Self::cache_request(&automation, AutomationElementMode_None)?;
+            let walk_cache = Self::cache_request(&automation, AutomationElementMode_Full)?;
+            let walker = automation.ControlViewWalker()?;
             let condition = Self::condition(&automation)?;
-            Ok(Self { automation, cache, condition })
+            Ok(Self { automation, cache, walk_cache, walker, condition, names: RefCell::default() })
         }
     }
 
-    /// Every property `uia_element` reads, and no live references to the elements: an answer is a snapshot.
-    unsafe fn cache_request(automation: &IUIAutomation) -> windows::core::Result<IUIAutomationCacheRequest> {
+    /// Every property `uia_element` reads, with live references to the elements or without them (`mode`).
+    unsafe fn cache_request(automation: &IUIAutomation, mode: AutomationElementMode) -> windows::core::Result<IUIAutomationCacheRequest> {
         // SAFETY: calls on a valid automation object.
         unsafe {
             let cache = automation.CreateCacheRequest()?;
@@ -196,7 +225,7 @@ impl Session {
             ] {
                 cache.AddProperty(property)?;
             }
-            cache.SetAutomationElementMode(AutomationElementMode_None)?;
+            cache.SetAutomationElementMode(mode)?;
             Ok(cache)
         }
     }
@@ -236,13 +265,42 @@ impl Session {
     fn focus(&self) -> Result<Focus, UiaError> {
         // SAFETY: plain query.
         let front = unsafe { GetForegroundWindow() };
-        let pid = window_process(front);
-        Ok(Focus {
-            app: pid.and_then(process::display_name),
-            executable: pid.and_then(process::executable_name),
-            default_button: dialog_default_button(front),
-            focused_button: self.focused_button(),
-        })
+        let names = window_process(front).map(|pid| self.process_names(pid));
+        let (app, executable) = names.map_or((None, None), |names| (names.display, names.executable));
+        Ok(Focus { app, executable, default_button: dialog_default_button(front), focused_button: self.focused_button() })
+    }
+
+    /// The names of process `pid`, remembered by id and start time: a later process with the same id (ids are reused)
+    /// is looked up afresh, which matters because the terminal check goes by the executable's name.
+    fn process_names(&self, pid: u32) -> ProcessNames {
+        let read = || ProcessNames { display: process::display_name(pid), executable: process::executable_name(pid) };
+        let Some(started) = process::start_time(pid) else { return read() };
+        let mut names = self.names.borrow_mut();
+        if names.len() > MAX_REMEMBERED_PROCESSES {
+            names.clear();
+        }
+        names.entry((pid, started)).or_insert_with(read).clone()
+    }
+
+    /// What a click at `point` (virtual-desktop pixels) would press: the element there and up to [`MAX_CLIMB`] of its
+    /// parents, chosen by `element_under_click`.
+    fn element_at(&self, point: POINT) -> Result<Option<RawElement>, UiaError> {
+        let mut path = Vec::with_capacity(MAX_CLIMB + 1);
+        // SAFETY: calls on valid UI Automation objects of this thread, reading properties the cache request asked for.
+        unsafe {
+            let mut element = self.automation.ElementFromPointBuildCache(point, &self.walk_cache)?;
+            for _ in 0..=MAX_CLIMB {
+                if let Ok(properties) = uia_element(&element) {
+                    path.push(properties);
+                }
+                // The root has no parent; then the path is complete.
+                match self.walker.GetParentElementBuildCache(&element, &self.walk_cache) {
+                    Ok(parent) => element = parent,
+                    Err(_) => break,
+                }
+            }
+        }
+        Ok(element_under_click(path))
     }
 
     /// The label of the focused element when Enter or Space would press it; one cached request.

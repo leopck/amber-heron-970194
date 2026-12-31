@@ -46,7 +46,16 @@ fun DevicesScreen(core: CoreApi, navigation: Navigation) {
     }
     // The connection's list follows every change; the fetched one covers the time before its first update.
     val others = live.ifEmpty { fetched }.filter { it.id != app.settings.deviceId }
+    // Read again whenever the device list changes: the core learns the switch with each welcome.
+    val serverAllows = remember(live) { core.serverAllowsDeviceControl() }
     Scaffold(topBar = { BackBar("Your devices", navigation) }) { padding ->
+        if (!serverAllows) {
+            Text(
+                "Viewing and controlling devices is turned off on your AgentHub server (DEVICE_CONTROL). Ask its administrator to turn it on.",
+                Modifier.padding(padding).padding(24.dp),
+            )
+            return@Scaffold
+        }
         if (others.isEmpty()) {
             Text("No other device of yours is known yet. Install AgentHub on it and sign in.", Modifier.padding(padding).padding(24.dp))
             return@Scaffold

@@ -72,6 +72,8 @@ struct Shared {
     opens: Mutex<HashMap<u32, PendingOpen>>,
     assists: Mutex<HashMap<u32, oneshot::Sender<Result<String>>>>,
     devices: Mutex<Vec<Device>>,
+    /// The server's master switch, from the last `welcome`.
+    device_control: std::sync::atomic::AtomicBool,
     next_req: AtomicU32,
 }
 
@@ -92,6 +94,7 @@ impl DeviceSocket {
             opens: Mutex::default(),
             assists: Mutex::default(),
             devices: Mutex::default(),
+            device_control: std::sync::atomic::AtomicBool::new(false),
             next_req: AtomicU32::new(1),
         });
         runtime.spawn(run(shared.clone()));
@@ -108,6 +111,9 @@ impl DeviceSocket {
             let mut device = lock(&self.shared.device);
             change(&mut device);
             let allow_control = device.allow_control;
+            if !device.allow_agents {
+                self.shared.hosting.end_agent_calls();
+            }
             let hello = protocol::hello(&device);
             // The registration was said; later hellos keep it.
             device.push = PushRegistration::Keep;
@@ -130,8 +136,16 @@ impl DeviceSocket {
         self.shared.hosting.sessions()
     }
 
-    pub(crate) fn stop_agent_calls(&self) {
-        self.shared.hosting.stop_agent_calls();
+    /// The person stopped the agents: calls under way end here, and the server refuses every run approved or
+    /// waiting here and stops the live assistant (`agents.stop`). Later runs ask anew.
+    pub(crate) fn stop_agents(&self) {
+        self.shared.stop_agents();
+    }
+
+    /// A handle a [`crate::DeviceHost`] can keep to stop the agents itself (Esc twice, real input), without keeping
+    /// the client alive.
+    pub(crate) fn agent_stopper(&self) -> AgentStopper {
+        AgentStopper { shared: Arc::downgrade(&self.shared) }
     }
 
     /// Ends a session on this device (the indicator's "Stop").
@@ -142,6 +156,10 @@ impl DeviceSocket {
     /// `false`: disconnect and stay away until `true` (another process owns this device id).
     pub(crate) fn set_enabled(&self, enabled: bool) {
         self.shared.enabled.send_replace(enabled);
+    }
+
+    pub(crate) fn server_allows_device_control(&self) -> bool {
+        self.shared.device_control.load(Ordering::SeqCst)
     }
 
     pub(crate) fn devices(&self) -> Vec<Device> {
@@ -199,6 +217,36 @@ impl DeviceSocket {
             // The frame is queued; give the writer a moment to put it on the wire.
             tokio::time::sleep(wait).await;
         }
+    }
+}
+
+impl Shared {
+    fn stop_agents(&self) {
+        self.hosting.end_agent_calls();
+        if let Err(e) = self.outbox.send_json(&json!({"t": "agents.stop"})) {
+            log::info!("agents.stop could not be sent ({e}); the next hello says whether agents are allowed");
+        }
+    }
+}
+
+/// Stops the agents on this device, as [`crate::Client::stop_agents`] does. Cheap to clone; does nothing once the
+/// client is gone.
+#[derive(Clone)]
+pub struct AgentStopper {
+    shared: std::sync::Weak<Shared>,
+}
+
+impl AgentStopper {
+    pub fn stop(&self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.stop_agents();
+        }
+    }
+}
+
+impl std::fmt::Debug for AgentStopper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AgentStopper")
     }
 }
 
@@ -410,7 +458,8 @@ fn closed(frame: Option<CloseFrame>) -> Ended {
 fn on_text(shared: &Shared, text: &str) -> bool {
     let events = &shared.events;
     match protocol::parse_incoming(text) {
-        Incoming::Welcome { devices } => {
+        Incoming::Welcome { devices, device_control } => {
+            shared.device_control.store(device_control, Ordering::SeqCst);
             emit(shared, ConnectionState::Online);
             set_devices(shared, devices);
             return true;
@@ -451,8 +500,11 @@ fn on_opened(shared: &Shared, req: u32, session: u32, control: bool, screen: Scr
         let _ = shared.outbox.send_json(&json!({"t": "session.close", "session": session}));
         return;
     };
-    let remote = shared.viewing.open(device, session, control, screen);
-    if let Err(Ok(remote)) = sender.send(Ok(remote)) {
+    let opened = shared.viewing.open(device, session, control, screen);
+    if opened.is_err() {
+        let _ = shared.outbox.send_json(&json!({"t": "session.close", "session": session}));
+    }
+    if let Err(Ok(remote)) = sender.send(opened) {
         remote.close();
     }
 }

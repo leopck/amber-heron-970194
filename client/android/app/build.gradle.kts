@@ -20,7 +20,10 @@ fun envSigning(): Triple<String, String, String>? {
 
 android {
     namespace = "com.agenthub.android"
-    compileSdk = 37
+    // Compose 1.13 needs the Android 17 QPR1 APIs (37.1).
+    compileSdk {
+        version = release(37) { minorApiLevel = 1 }
+    }
 
     defaultConfig {
         applicationId = "com.agenthub.android"

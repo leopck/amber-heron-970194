@@ -2,6 +2,7 @@
 mod app;
 mod bench;
 mod chat;
+mod devices;
 mod images;
 mod metrics;
 mod pictures;

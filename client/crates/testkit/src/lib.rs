@@ -1,6 +1,7 @@
-//! A real AgentHub server for the tests: `tests/e2e/mock/server.mjs` of the repository (the server with a scripted
-//! agent instead of a model), on a free port with its own data directory, as `tests/e2e/fixtures.mjs` boots it.
-#![allow(dead_code)]
+//! A real AgentHub server for the clients' tests: `tests/e2e/mock/server.mjs` of the repository (the server with a
+//! scripted agent instead of a model), on a free port with its own data directory, as `tests/e2e/fixtures.mjs` boots
+//! it. Only a dev-dependency; Unix only, since the server's fake agent CLI is a shell script.
+#![cfg(unix)]
 
 use std::io::Read;
 use std::net::TcpListener;
@@ -19,7 +20,7 @@ pub const SESSION_SECRET: &str = "core-test-session-secret";
 
 fn repo_root() -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let root = root.canonicalize().expect("the repository is three levels above crates/core");
+    let root = root.canonicalize().expect("the repository is three levels above crates/testkit");
     assert!(root.join("server/src/index.js").exists(), "these tests need the AgentHub repository around client/ (server/src/index.js)");
     root
 }
@@ -82,6 +83,7 @@ impl Server {
             .env("DEEPINFRA_ACCOUNTS", "")
             .env("GEMINI_ACCOUNTS", "")
             .env("AUTO_ROUTING", "off")
+            .env("DEVICE_CONTROL", "on")
             .env("ADMIN_USERNAME", ADMIN)
             .env("ADMIN_PASSWORD", TEMP_PASSWORD)
             .env_remove("ANTHROPIC_API_KEY")

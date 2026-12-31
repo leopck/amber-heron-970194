@@ -15,6 +15,10 @@ use crate::overlay::Overlay;
 use crate::person::PersonMonitor;
 use crate::platform::{CaptureMethod, OsInput, Permission, Permissions, Platform};
 
+/// Why a viewer's input is not injected while the person is being asked.
+const QUESTION_OPEN: &str =
+    "the person is being asked something on this device; remote input waits until they answer";
+
 /// This computer as a device: its screen, input and elements for viewers and agents of its owner.
 pub struct DesktopHost {
     platform: Arc<dyn Platform>,
@@ -177,6 +181,9 @@ impl DeviceHost for DesktopHost {
 
     fn input(&self, events: &[InputEvent]) -> agenthub_core::Result<()> {
         self.require(Permission::Control)?;
+        if self.calls.is_asking() {
+            return Err(DeviceError::Blocked(QUESTION_OPEN.into()).into());
+        }
         let display = self.platform.display()?;
         let mut inputs = Vec::with_capacity(events.len());
         for event in events {

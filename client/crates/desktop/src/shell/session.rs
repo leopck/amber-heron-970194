@@ -1,0 +1,313 @@
+//! Who is signed in, to which server, and the core [`Client`] that belongs to it. [`Session`] is a gpui global;
+//! observe it to hear about sign-in, sign-out and the server ending the login.
+
+use agenthub_core::{Capability, Client, ClientConfig, DeviceInfo, Event, Platform, PushRegistration, api::{Meta, User}};
+use gpui::{App, AsyncApp, Global, Task};
+use url::Url;
+
+use super::{
+    AppData,
+    login::{self, LoginError, Restored, SignedIn},
+    preferences::DevicePreferences,
+    secrets,
+};
+
+/// Why nobody is signed in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignedOutReason {
+    /// Never signed in on this computer, or signed out here.
+    NotSignedIn,
+    /// The server ended the login (password changed elsewhere, signed out everywhere, or it ran out).
+    EndedByServer,
+}
+
+#[derive(Clone)]
+pub enum Phase {
+    SignedOut(SignedOutReason),
+    /// Checking the saved login with the server at start.
+    Restoring,
+    /// Signed in with a temporary password that must be replaced first.
+    MustChangePassword { client: Client, user: User },
+    /// `user` and `meta` are `None` until the server answered (it may be out of reach for a while).
+    SignedIn { client: Client, user: Option<User>, meta: Option<Meta> },
+}
+
+/// Tells one client's events apart from those of the client before it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClientId(u64);
+
+pub struct Session {
+    phase: Phase,
+    client_id: ClientId,
+    unread: u32,
+}
+
+impl Global for Session {}
+
+impl Session {
+    pub(super) fn install(cx: &mut App) {
+        cx.set_global(Session { phase: Phase::SignedOut(SignedOutReason::NotSignedIn), client_id: ClientId(0), unread: 0 });
+    }
+
+    pub fn phase(cx: &App) -> &Phase {
+        &cx.global::<Session>().phase
+    }
+
+    /// The client of the signed-in person; `None` while signed out or before a temporary password is replaced.
+    pub fn client(cx: &App) -> Option<Client> {
+        match &cx.try_global::<Session>()?.phase {
+            Phase::SignedIn { client, .. } => Some(client.clone()),
+            _ => None,
+        }
+    }
+
+    /// Tells the signed-in client apart from earlier ones; `None` unless signed in.
+    pub fn client_id(cx: &App) -> Option<ClientId> {
+        let session = cx.try_global::<Session>()?;
+        matches!(session.phase, Phase::SignedIn { .. }).then_some(session.client_id)
+    }
+
+    pub fn user(cx: &App) -> Option<User> {
+        match &cx.try_global::<Session>()?.phase {
+            Phase::SignedIn { user, .. } => user.clone(),
+            Phase::MustChangePassword { user, .. } => Some(user.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn meta(cx: &App) -> Option<Meta> {
+        match &cx.try_global::<Session>()?.phase {
+            Phase::SignedIn { meta, .. } => meta.clone(),
+            _ => None,
+        }
+    }
+
+    pub fn unread(cx: &App) -> u32 {
+        cx.try_global::<Session>().map_or(0, |s| s.unread)
+    }
+
+    pub(super) fn set_unread(unread: u32, cx: &mut App) {
+        if Session::unread(cx) != unread {
+            cx.global_mut::<Session>().unread = unread;
+        }
+    }
+
+    pub(super) fn is_current(id: ClientId, cx: &App) -> bool {
+        cx.global::<Session>().client_id == id
+    }
+
+    fn set_phase(phase: Phase, cx: &mut App) {
+        cx.global_mut::<Session>().phase = phase;
+    }
+
+    fn next_client_id(cx: &mut App) -> ClientId {
+        let session = cx.global_mut::<Session>();
+        session.client_id.0 += 1;
+        session.client_id
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("starting the connection to {server}: {source}")]
+pub struct ClientStartError {
+    server: Url,
+    source: agenthub_core::Error,
+}
+
+/// Receives each client's events on the UI thread.
+pub type EventHandler = fn(ClientId, Event, &mut App);
+
+/// Creates a client for `server` off the UI thread (it opens its store and reads the Keychain) and delivers its
+/// events to `on_event` on the UI thread, one by one, as they come.
+fn start_client(server: Url, on_event: EventHandler, cx: &mut App) -> Task<Result<(ClientId, Client), ClientStartError>> {
+    let id = Session::next_client_id(cx);
+    let data = cx.global::<AppData>();
+    let config = client_config(&server, data, &data.preferences.device);
+    let (sender, receiver) = async_channel::unbounded::<Event>();
+    let created = cx.background_executor().spawn(async move {
+        Client::new(config, move |event| {
+            // Only fails once the UI side is gone, when nobody needs the event any more.
+            let _ = sender.try_send(event);
+        })
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let client = created.await.map_err(|source| ClientStartError { server, source })?;
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            while let Ok(event) = receiver.recv().await {
+                cx.update(|cx| on_event(id, event, cx));
+            }
+        })
+        .detach();
+        Ok((id, client))
+    })
+}
+
+fn client_config(server: &Url, data: &AppData, device: &DevicePreferences) -> ClientConfig {
+    let mut config = ClientConfig::new(
+        server.clone(),
+        data.dir.join("servers").join(secrets::origin_slug(server)),
+        device_info(device),
+    );
+    config.secrets = Some(secrets::store_for(server, data.secret_files_dir().as_deref()));
+    config
+}
+
+pub fn device_info(device: &DevicePreferences) -> DeviceInfo {
+    DeviceInfo {
+        id: device.id.clone(),
+        name: device.name.clone(),
+        platform: if cfg!(target_os = "macos") { Platform::Mac } else { Platform::Windows },
+        caps: vec![Capability::Screen, Capability::Input, Capability::Elements],
+        allow_control: device.allow_control,
+        allow_agents: device.allow_agents,
+        push: PushRegistration::Keep,
+    }
+}
+
+/// Restores the login saved for the last server, if any.
+pub(super) fn restore_saved(on_event: EventHandler, cx: &mut App) {
+    let Some(server) = cx.global::<AppData>().preferences.server.clone() else { return };
+    Session::set_phase(Phase::Restoring, cx);
+    let started = start_client(server, on_event, cx);
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let (id, client) = match started.await {
+            Ok(started) => started,
+            Err(e) => {
+                log::error!("{e}");
+                cx.update(|cx| Session::set_phase(Phase::SignedOut(SignedOutReason::NotSignedIn), cx));
+                return;
+            }
+        };
+        let restored = login::restore(&client).await;
+        cx.update(|cx| {
+            if !Session::is_current(id, cx) {
+                return;
+            }
+            let phase = match restored {
+                Ok(Restored::SignedIn(SignedIn::Ready(user))) => Phase::SignedIn { client: client.clone(), user: Some(user), meta: None },
+                Ok(Restored::SignedIn(SignedIn::MustChangePassword(user))) => Phase::MustChangePassword { client, user },
+                Ok(Restored::Unchecked) => Phase::SignedIn { client: client.clone(), user: None, meta: None },
+                Ok(Restored::SignedOut) => Phase::SignedOut(SignedOutReason::NotSignedIn),
+                Err(e) => {
+                    log::error!("checking the saved login: {e}");
+                    Phase::SignedOut(SignedOutReason::NotSignedIn)
+                }
+            };
+            enter(phase, cx);
+        });
+    })
+    .detach();
+}
+
+/// A sign-in that did not work, with the client it tried, if one started (the Access login needs it).
+pub struct SignInFailure {
+    pub client: Option<Client>,
+    pub error: LoginError,
+}
+
+/// Signs in to `server`; on success the session holds the new client (or asks for a new password first).
+pub(super) fn sign_in(
+    server: Url,
+    username: String,
+    password: String,
+    on_event: EventHandler,
+    cx: &mut App,
+) -> Task<Result<(), SignInFailure>> {
+    let started = start_client(server.clone(), on_event, cx);
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let (id, client) = started.await.map_err(|e| SignInFailure { client: None, error: LoginError::Refused(e.to_string()) })?;
+        let signed_in = match login::sign_in(&client, &username, &password).await {
+            Ok(signed_in) => signed_in,
+            Err(error) => return Err(SignInFailure { client: Some(client), error }),
+        };
+        cx.update(|cx| {
+            if !Session::is_current(id, cx) {
+                return;
+            }
+            super::remember_server(server, cx);
+            enter(
+                match signed_in {
+                    SignedIn::Ready(user) => Phase::SignedIn { client, user: Some(user), meta: None },
+                    SignedIn::MustChangePassword(user) => Phase::MustChangePassword { client, user },
+                },
+                cx,
+            );
+        });
+        Ok(())
+    })
+}
+
+/// Replaces the temporary password of the person in [`Phase::MustChangePassword`].
+pub fn replace_temporary_password(new: String, repeated: String, cx: &mut App) -> Task<Result<(), LoginError>> {
+    let Phase::MustChangePassword { client, .. } = Session::phase(cx).clone() else {
+        return Task::ready(Err(LoginError::Refused("Not waiting for a new password.".into())));
+    };
+    let id = cx.global::<Session>().client_id;
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let user = login::replace_temporary_password(&client, &new, &repeated).await?;
+        cx.update(|cx| {
+            if Session::is_current(id, cx) {
+                enter(Phase::SignedIn { client, user: Some(user), meta: None }, cx);
+            }
+        });
+        Ok(())
+    })
+}
+
+/// Signs out here and on the server. The local copy and the saved login are gone afterwards, even when the server
+/// cannot be told.
+pub fn sign_out(cx: &mut App) -> Task<()> {
+    let client = match Session::phase(cx) {
+        Phase::SignedIn { client, .. } | Phase::MustChangePassword { client, .. } => client.clone(),
+        Phase::SignedOut(_) | Phase::Restoring => return Task::ready(()),
+    };
+    leave(SignedOutReason::NotSignedIn, cx);
+    cx.spawn(async move |_: &mut AsyncApp| {
+        if let Err(e) = login::sign_out(&client).await {
+            log::error!("signing out: {e}");
+        }
+    })
+}
+
+/// The server said the login is over (`Event::SignedOut`).
+pub(super) fn ended_by_server(cx: &mut App) {
+    if matches!(Session::phase(cx), Phase::SignedIn { .. } | Phase::MustChangePassword { .. }) {
+        leave(SignedOutReason::EndedByServer, cx);
+    }
+}
+
+/// Fetches who is signed in and what the server offers (House, unread notifications), e.g. once back online.
+pub(super) fn refresh_meta(cx: &mut App) {
+    let Some(client) = Session::client(cx) else { return };
+    let id = cx.global::<Session>().client_id;
+    cx.spawn(async move |cx: &mut AsyncApp| match client.meta().await {
+        Ok(meta) => cx.update(|cx| {
+            if !Session::is_current(id, cx) {
+                return;
+            }
+            Session::set_unread(meta.unread_notifications, cx);
+            if let Phase::SignedIn { client, .. } = Session::phase(cx).clone() {
+                let user = meta.user.clone();
+                Session::set_phase(Phase::SignedIn { client, user, meta: Some(meta) }, cx);
+            }
+        }),
+        Err(e) => log::info!("reading the server's meta: {e}"),
+    })
+    .detach();
+}
+
+fn enter(phase: Phase, cx: &mut App) {
+    let signed_in = matches!(phase, Phase::SignedIn { .. });
+    Session::set_phase(phase, cx);
+    if signed_in {
+        super::signed_in(cx);
+        refresh_meta(cx);
+    }
+}
+
+fn leave(reason: SignedOutReason, cx: &mut App) {
+    super::signing_out(cx);
+    Session::next_client_id(cx);
+    Session::set_unread(0, cx);
+    Session::set_phase(Phase::SignedOut(reason), cx);
+}

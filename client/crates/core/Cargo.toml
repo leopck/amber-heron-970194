@@ -39,6 +39,7 @@ zune-jpeg = "0.5"
 uniffi = { version = "0.33", optional = true, features = ["tokio"] }
 
 [dev-dependencies]
+agenthub-testkit.workspace = true
 
 [[bin]]
 name = "uniffi-bindgen"

@@ -55,6 +55,7 @@ fun SettingsScreen(core: CoreApi, navigation: Navigation) {
     fun apply() {
         app.settings.allowControl = allowControl
         app.settings.allowAgents = allowAgents
+        // With agents off the core ends their calls here and the server refuses their runs on this phone for good.
         core.setDevice(allowControl, allowAgents)
     }
 
@@ -109,6 +110,7 @@ fun SettingsScreen(core: CoreApi, navigation: Navigation) {
                         } catch (e: CoreException) {
                             android.util.Log.i("AgentHub", "Sign-out on the server failed: ${e.message}")
                         }
+                        clearWebLogin()
                         app.connection.stop()
                     }
                 },

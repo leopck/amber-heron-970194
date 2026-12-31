@@ -73,5 +73,6 @@ jobs:
           name: ios-test-results
           path: |
             ${{ runner.temp }}/ios-results/*.xcresult
+            ${{ runner.temp }}/ios-results/build.log
             ${{ runner.temp }}/ios-results/standin.log
           retention-days: 3

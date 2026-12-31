@@ -630,6 +630,12 @@ impl From<api::Device> for HubDevice {
     }
 }
 
+#[derive(uniffi::Record)]
+pub struct HubDownload {
+    pub bytes: u64,
+    pub filename: Option<String>,
+}
+
 /// A decoded picture: premultiplied RGBA, rows packed.
 #[derive(uniffi::Record)]
 pub struct HubImage {
@@ -1525,6 +1531,17 @@ impl HubClient {
         Ok(self.client.upload(&conversation, std::path::Path::new(&path), report).await?.into())
     }
 
+    /// Saves a server path to `dest` with the login; returns the bytes written and the suggested name.
+    pub async fn download(&self, path: String, dest: String, progress: Option<Arc<dyn HubProgress>>) -> FfiResult<HubDownload> {
+        let report = move |written: u64| {
+            if let Some(progress) = &progress {
+                progress.on_progress(written);
+            }
+        };
+        let saved = self.client.download(&path, std::path::Path::new(&dest), report).await?;
+        Ok(HubDownload { bytes: saved.bytes, filename: saved.filename })
+    }
+
     /// Premultiplied RGBA, scaled so the longest side is at most `max_px`.
     pub async fn image(&self, url: String, max_px: u32) -> FfiResult<HubImage> {
         let image = self.client.image(&url, max_px, PixelFormat::Rgba).await?;
@@ -1533,6 +1550,11 @@ impl HubClient {
 
     pub async fn devices(&self) -> FfiResult<Vec<HubDevice>> {
         Ok(self.client.devices().await?.into_iter().map(Into::into).collect())
+    }
+
+    /// Whether the server allows sessions and agent calls at all (`DEVICE_CONTROL`); known once online.
+    pub fn server_allows_device_control(&self) -> bool {
+        self.client.server_allows_device_control()
     }
 
     pub fn known_devices(&self) -> Vec<HubDevice> {
@@ -1551,8 +1573,9 @@ impl HubClient {
         self.client.set_device_name(&name);
     }
 
-    pub fn stop_agent_calls(&self) {
-        self.client.stop_agent_calls();
+    /// Stop, Esc twice: ends agent calls, refuses the runs approved here, stops the live assistant on this device.
+    pub fn stop_agents(&self) {
+        self.client.stop_agents();
     }
 
     pub fn set_push(&self, push: HubPush) {
@@ -1619,6 +1642,11 @@ impl HubDeviceLink {
             move |event| listener.on_event(hub_event(event, &cache)),
         )?;
         Ok(Arc::new(Self { link }))
+    }
+
+    /// Stops the agents on this device, as `HubClient.stop_agents`.
+    pub fn stop_agents(&self) {
+        self.link.stop_agents();
     }
 
     /// Ends every session and the connection.

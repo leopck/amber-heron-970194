@@ -24,7 +24,10 @@ object AgentPrompts {
 
     private class Pending(val answer: PersonAnswer, val latch: CountDownLatch = CountDownLatch(1))
 
-    fun ask(context: Context, content: PromptContent, cancelled: () -> Boolean): Boolean {
+    /** While it asks, nothing is injected on the phone (Gates.injection), so no agent or viewer can answer. */
+    fun ask(context: Context, content: PromptContent, cancelled: () -> Boolean): Boolean = Gates.injection.asking { askNow(context, content, cancelled) }
+
+    private fun askNow(context: Context, content: PromptContent, cancelled: () -> Boolean): Boolean {
         if (context.getSystemService(KeyguardManager::class.java).isKeyguardLocked) return false
         val request = synchronized(this) { Pending(PersonAnswer(SystemClock.uptimeMillis())).also { pending = it } }
         val service = ControlService.instance
@@ -101,10 +104,14 @@ class PromptAnswerReceiver : BroadcastReceiver() {
 
         fun stopAllIntent(context: Context) = intent(context, ACTION_STOP_ALL)
 
-        /** Ends every session in which another device or an agent uses this phone, and any question it is asking. */
+        /**
+         * Ends every session in which another device or an agent uses this phone, and any question it is asking.
+         * Agents' calls are withdrawn through the core (which also tells the server, so their approval ends too).
+         */
         fun stopAll(context: Context) {
             AgentPrompts.answerCurrent(false)
             val core = context.app.connection.core.value ?: return
+            core.stopAgents()
             for (session in core.hostedSessions()) core.endHostedSession(session.id)
         }
     }

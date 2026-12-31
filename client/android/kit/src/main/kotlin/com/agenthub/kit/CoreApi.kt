@@ -86,9 +86,14 @@ interface CoreApi {
     fun setDevice(allowControl: Boolean, allowAgents: Boolean)
     /** Ends one session in which another device or an agent uses this phone. */
     fun endHostedSession(session: Long)
-    /** Withdraws every agent call running on this phone now (a person took over). */
-    fun stopAgentCalls()
+    /**
+     * A person stopped the agents: calls under way here end, and the server cancels its calls and refuses every run
+     * approved on this phone for good (`agents.stop`).
+     */
+    fun stopAgents()
     fun hostedSessions(): List<SessionInfo>
+    /** The server allows viewing, agents' calls and the assistant (DEVICE_CONTROL); false until it said so. */
+    fun serverAllowsDeviceControl(): Boolean
     suspend fun openDevice(deviceId: String, control: Boolean): RemoteScreen
     suspend fun assistStart(deviceId: String, text: String): String
     fun assistSay(assistId: String, text: String)

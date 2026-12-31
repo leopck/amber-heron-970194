@@ -139,8 +139,9 @@ private fun ChatRowView(core: CoreApi, state: ConversationState, row: ChatRow, m
         is ChatRowId.Tool -> (state.response(id.turn, id.response)?.parts?.firstOrNull { it.id == id.part })?.let { ToolView(it) }
         is ChatRowId.Question -> Unit
         is ChatRowId.Footer -> state.response(id.turn, id.response)?.let { response ->
-            if (response.error != null) {
-                Text(response.error, color = MaterialTheme.colorScheme.error)
+            val error = response.error
+            if (error != null) {
+                Text(error, color = MaterialTheme.colorScheme.error)
             } else {
                 OutlinedButton(onClick = { model.cancel(id.turn) }, modifier = Modifier.testTag("stop")) { Text("Stop") }
             }

@@ -23,6 +23,7 @@ use gpui::{
 use crate::{
     chat::{
         model::ConversationModel,
+        row::TurnState,
         source::{SourceError, SourceFuture, TurnSource, TurnSummary},
         view::ChatView,
     },
@@ -407,7 +408,11 @@ impl TurnSource for GeneratedTurns {
             Ok((0..count)
                 .map(|i| {
                     let (prompt, answer) = turn_text(i);
-                    TurnSummary { id: format!("{TURN_ID_PREFIX}{i}").into(), weight: (prompt.len() + answer.len()) as u32 }
+                    TurnSummary {
+                        id: format!("{TURN_ID_PREFIX}{i}").into(),
+                        weight: (prompt.len() + answer.len()) as u32,
+                        state: TurnState::Done,
+                    }
                 })
                 .collect())
         })
@@ -424,6 +429,10 @@ impl TurnSource for GeneratedTurns {
                 })
                 .collect()
         })
+    }
+
+    fn full_output(&self, turn: SharedString, part: SharedString) -> SourceFuture<Arc<str>> {
+        Box::pin(async move { Err(SourceError(format!("generated tool outputs are whole; {turn}/{part} has no more"))) })
     }
 }
 

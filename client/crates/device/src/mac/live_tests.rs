@@ -21,20 +21,21 @@ use agenthub_core::screen::{DEFAULT_QUALITY, Rect, ScreenEncoder};
 use objc2_core_foundation::{CFBoolean, CFDictionary};
 use objc2_core_graphics::{
     CGBeginDisplayConfiguration, CGCompleteDisplayConfiguration, CGConfigureDisplayWithDisplayMode,
-    CGConfigureOption, CGDisplayConfigRef, CGDisplayCopyAllDisplayModes, CGDisplayMode, CGError,
-    CGEvent, CGEventField, CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGEventType,
-    CGMainDisplayID, CGMouseButton, CGPreflightListenEventAccess,
+    CGConfigureOption, CGDisplayConfigRef, CGDisplayCopyAllDisplayModes, CGDisplayCopyDisplayMode,
+    CGDisplayMode, CGError, CGEvent, CGEventField, CGEventSource, CGEventSourceStateID,
+    CGEventTapLocation, CGEventType, CGMainDisplayID, CGMouseButton, CGPreflightListenEventAccess,
     CGRestorePermanentDisplayConfiguration, kCGDisplayShowDuplicateLowResolutionModes,
 };
 use serde_json::Value;
 
-use super::MacPlatform;
 use super::capture::MacCapture;
 use super::display::main_display;
-use super::elements::{focus, foreground, system_wide_focus};
+use super::elements::{element_at, focus, foreground, system_wide_focus};
 use super::input::Injector;
 use super::permissions;
 use super::watch::EventTapWatch;
+use super::{MacPlatform, instant_at_host_seconds};
+use crate::clock::SystemClock;
 use crate::elements::Role;
 use crate::error::DeviceError;
 use crate::feed::ScreenFeed;
@@ -218,12 +219,17 @@ fn assert_near(actual: &Value, expected: f64, what: &str) {
 #[derive(Clone)]
 struct Arrival {
     at: Instant,
+    /// When the system says the frame was on the display.
+    displayed: Option<Instant>,
     dirty: Option<Vec<Rect>>,
     width: u32,
     height: u32,
     /// The BGRA pixel at the recorder's probe, when one is set.
     probe: Option<[u8; 4]>,
 }
+
+/// The probe pixel and the changed rectangles of one arrival.
+type ProbeTrace = (Option<[u8; 4]>, Option<Vec<Rect>>);
 
 #[derive(Default)]
 struct Recorder {
@@ -252,6 +258,7 @@ impl FrameReceiver for Recorder {
             });
         let arrival = Arrival {
             at: Instant::now(),
+            displayed: frame.displayed_at(),
             dirty: view.dirty.map(<[Rect]>::to_vec),
             width: view.width,
             height: view.height,
@@ -310,6 +317,15 @@ impl Recorder {
             .skip(1)
             .filter(|a| a.dirty.is_none())
             .count()
+    }
+
+    fn probes_since(&self, skip: usize) -> Vec<ProbeTrace> {
+        let arrivals = self.arrivals.lock().unwrap_or_else(PoisonError::into_inner);
+        arrivals
+            .iter()
+            .skip(skip)
+            .map(|a| (a.probe, a.dirty.clone()))
+            .collect()
     }
 
     fn last_probe(&self) -> Option<[u8; 4]> {
@@ -562,6 +578,78 @@ impl Drop for DoubleScale {
 
 #[test]
 #[ignore = "needs a disposable Mac desktop; see the module documentation"]
+fn where_the_time_from_a_change_to_its_frame_goes() {
+    require_disposable_mac();
+    let display = main_display().expect("the main display");
+    let refresh = CGDisplayCopyDisplayMode(CGMainDisplayID())
+        .map(|mode| CGDisplayMode::refresh_rate(Some(&mode)));
+    report(format!(
+        "display refresh rate: {refresh:?} Hz (0 means the display does not say)"
+    ));
+    let mut window = TestWindow::open();
+    let strip = display
+        .rect_to_px(window.frame("strip"))
+        .expect("the strip is on the main display");
+    let recorder = Arc::new(Recorder::default());
+    let starting = Instant::now();
+    let capture =
+        MacCapture::start(&display, &[], Arc::clone(&recorder) as _).expect("the capture starts");
+    let started = starting.elapsed();
+    recorder.wait_for(0, |_| true).expect("a first frame");
+    report(format!(
+        "starting took {:.1} ms, first frame {:.1} ms after the start",
+        ms(started),
+        ms(starting.elapsed())
+    ));
+    let (mut drawing, mut to_display, mut delivery, mut total) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..ROUNDS * 2 {
+        thread::sleep(Duration::from_millis(137));
+        let before = recorder.count();
+        let sent = Instant::now();
+        window.command("flash");
+        let drawn = window.next("flashed")["drawn"]
+            .as_f64()
+            .map(instant_at_host_seconds)
+            .expect("the window says when it drew");
+        let arrival = recorder
+            .wait_for(before, |a| {
+                a.dirty.is_some() && changed_around(a, strip).is_some()
+            })
+            .expect("the strip's frame");
+        let displayed = arrival
+            .displayed
+            .expect("ScreenCaptureKit says when the frame was displayed");
+        drawing.push(drawn.saturating_duration_since(sent));
+        to_display.push(displayed.saturating_duration_since(drawn));
+        delivery.push(arrival.at.saturating_duration_since(displayed));
+        total.push(arrival.at - sent);
+    }
+    report(format!(
+        "command to drawn in the window (test overhead): {}",
+        milliseconds(&mut drawing)
+    ));
+    report(format!(
+        "drawn to on the display (refresh wait and compositing): {}",
+        milliseconds(&mut to_display)
+    ));
+    report(format!(
+        "on the display to our callback (ScreenCaptureKit and our queue): {}",
+        milliseconds(&mut delivery)
+    ));
+    report(format!(
+        "command to frame in total: {}",
+        milliseconds(&mut total)
+    ));
+    drop(capture);
+}
+
+fn ms(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1000.0
+}
+
+#[test]
+#[ignore = "needs a disposable Mac desktop; see the module documentation"]
 fn excluded_windows_stay_out_of_the_capture() {
     require_disposable_mac();
     let display = main_display().expect("the main display");
@@ -599,7 +687,7 @@ fn the_capture_ends_after_the_idle_time_following_a_call() {
     require_disposable_mac();
     let mut window = TestWindow::open();
     let platform: Arc<dyn Platform> = Arc::new(MacPlatform::new(Box::new(Vec::new)));
-    let feed = ScreenFeed::with_linger(platform, Duration::from_secs(1));
+    let feed = ScreenFeed::with(platform, Duration::from_secs(1), Arc::new(SystemClock));
     let interrupt = Interrupt::new(CancelToken::new());
     {
         let _call = feed.begin_call().expect("the capture starts");
@@ -804,7 +892,7 @@ fn time_from_injected_click_to_changed_frame() {
         .inject(&OsInput::Move(centre(pad)))
         .expect("the pointer moves");
     thread::sleep(Duration::from_millis(300));
-    let mut latencies = Vec::new();
+    let (mut latencies, mut misses) = (Vec::new(), Vec::new());
     for round in 0..ROUNDS {
         thread::sleep(Duration::from_millis(600));
         let colour = recorder
@@ -813,17 +901,21 @@ fn time_from_injected_click_to_changed_frame() {
         let before = recorder.count();
         let clicked_at = Instant::now();
         click(&mut injector, centre(pad), MouseButton::Left, 1);
-        window.next("down");
-        let arrival = recorder.wait_for(before, |a| a.probe.is_some_and(|p| p != colour));
-        let arrival = arrival.unwrap_or_else(|| {
-            panic!("round {round}: the pad's colour {colour:?} never changed in a frame")
-        });
-        latencies.push(arrival.at - clicked_at);
+        let down = window.next("down");
+        match recorder.wait_for(before, |a| a.probe.is_some_and(|p| p != colour)) {
+            Some(arrival) => latencies.push(arrival.at - clicked_at),
+            None => misses.push(format!(
+                "round {round}: the window reported {down} but no frame changed the pad's colour {colour:?}; frames since \
+                 the click: {:?}",
+                recorder.probes_since(before)
+            )),
+        }
     }
     report(format!(
         "injected click to captured frame showing its effect: {}",
         milliseconds(&mut latencies)
     ));
+    assert!(misses.is_empty(), "{misses:#?}");
 }
 
 // ---------------------------------------------------------------- watching the person
@@ -921,12 +1013,13 @@ fn elements_include_the_fields_without_the_password_and_the_default_button() {
         .iter()
         .find(|e| e.role == Role::Button && e.label == "Send")
         .expect("the Send button");
-    let expected = window.frame("send");
-    assert!(
-        (send.frame.x - expected.x).abs() <= 2.0 && (send.frame.y - expected.y).abs() <= 2.0,
-        "{:?} vs {expected:?}",
-        send.frame
-    );
+    // AppKit's view frame includes the bezel's margin, so the Accessibility frame lies inside it.
+    let view = window.frame("send");
+    let inside = send.frame.x >= view.x - 1.0
+        && send.frame.y >= view.y - 1.0
+        && send.frame.x + send.frame.w <= view.x + view.w + 1.0
+        && send.frame.y + send.frame.h <= view.y + view.h + 1.0;
+    assert!(inside, "{:?} outside {view:?}", send.frame);
     assert!(
         !format!("{found:?}").contains("hunter2"),
         "the password appears nowhere"
@@ -936,4 +1029,15 @@ fn elements_include_the_fields_without_the_password_and_the_default_button() {
     report(format!("focus: {focused:?}"));
     assert_eq!(focused.executable.as_deref(), Some(WINDOW_NAME));
     assert_eq!(focused.default_button.as_deref(), Some("Send"));
+
+    let under =
+        element_at(centre(window.frame("send"))).expect("the element under the point is read");
+    report(format!("element at the Send button's centre: {under:?}"));
+    let under = under.expect("an element under the Send button");
+    assert_eq!((under.role, under.label.as_str()), (Role::Button, "Send"));
+    let pad = element_at(centre(window.frame("pad"))).expect("the element under the point is read");
+    assert!(
+        pad.as_ref().is_none_or(|e| !e.role.is_pressable()),
+        "the pad is no button: {pad:?}"
+    );
 }

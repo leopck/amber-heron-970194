@@ -6,6 +6,7 @@
 //! for the person; each operating system implements the `Platform` trait in `mac` or `windows`.
 
 mod calls;
+mod clock;
 mod elements;
 mod error;
 mod feed;

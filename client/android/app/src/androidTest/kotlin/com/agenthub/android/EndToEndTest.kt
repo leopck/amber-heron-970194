@@ -128,6 +128,33 @@ class EndToEndTest {
         assertTrue("a tap reaches the desktop as mouse input", desktopInputs() > before)
     }
 
+    /**
+     * An agent asks to use the phone and the person taps Allow on the prompt over other apps. The tap must count as
+     * the answer, not as the person taking over (which would cancel the call). Needs the control service, which the
+     * workflow's emulator script turns on.
+     */
+    @Test
+    fun i_tappingAllowApprovesTheAgent() {
+        home()
+        find(By.desc("Settings")).click()
+        val agents = find(By.res("settings-allow-agents"))
+        if (!agents.isChecked) agents.click()
+        SystemClock.sleep(1500)
+        val phone = JSONObject(get("/standin/state")).getJSONArray("devices").let { list ->
+            (0 until list.length()).map(list::getJSONObject).first { it.getString("platform") == "android" }.getString("id")
+        }
+        var answer: String? = null
+        val call = Thread {
+            answer = request("POST", "/standin/call", JSONObject().put("device", phone).put("op", "approve")
+                .put("args", JSONObject().put("agent", "Stand-in agent").put("task", "Tidy the home screen")).toString())
+        }.apply { start() }
+        find(By.text("Allow"), timeoutMs = 15_000)
+        screenshot("13-approve-prompt")
+        find(By.text("Allow")).click()
+        call.join(20_000)
+        assertTrue("the agent is allowed: $answer", answer?.contains("\"allowed\":true") == true)
+    }
+
     // ------------------------------------------------------------ helpers
 
     private fun launch() {

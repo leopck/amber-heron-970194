@@ -33,6 +33,10 @@ pub enum DeviceError {
     AppNotFound(String),
     #[error("the person did not allow it, so nothing was done")]
     Refused,
+    #[error(
+        "the person did not allow the next step, so it and everything after it were not done; the steps before it ran"
+    )]
+    RefusedPartway,
     #[error("stopped: {0}")]
     Stopped(StopReason),
     #[error("no picture of the screen arrived within {0:?}")]
@@ -64,9 +68,10 @@ impl From<DeviceError> for CoreError {
     fn from(error: DeviceError) -> Self {
         match error {
             DeviceError::Stopped(StopReason::Cancelled) => CoreError::Cancelled,
-            DeviceError::Refused | DeviceError::Blocked(_) | DeviceError::Stopped(_) => {
-                CoreError::Refused(error.to_string())
-            }
+            DeviceError::Refused
+            | DeviceError::RefusedPartway
+            | DeviceError::Blocked(_)
+            | DeviceError::Stopped(_) => CoreError::Refused(error.to_string()),
             other => CoreError::Device(other.to_string()),
         }
     }

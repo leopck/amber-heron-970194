@@ -121,7 +121,8 @@ class CoreBridge private constructor(
     override suspend fun devices(): List<Device> = call { client.devices().map { it.toKit() } }
     override fun setDevice(allowControl: Boolean, allowAgents: Boolean) = client.setDevice(allowControl, allowAgents)
     override fun endHostedSession(session: Long) = client.endHostedSession(session.toUInt())
-    override fun stopAgentCalls() = client.stopAgentCalls()
+    override fun stopAgents() = client.stopAgents()
+    override fun serverAllowsDeviceControl(): Boolean = client.serverAllowsDeviceControl()
     override fun hostedSessions(): List<SessionInfo> = client.hostedSessions().map { it.toKit() }
     override suspend fun openDevice(deviceId: String, control: Boolean): RemoteScreen = call { RemoteScreenBridge(client.openDevice(deviceId, control)) }
     override suspend fun assistStart(deviceId: String, text: String): String = call { client.assistStart(deviceId, null, null, text) }

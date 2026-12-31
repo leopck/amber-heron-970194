@@ -2,8 +2,10 @@
 // object per line on standard output and takes commands, one per line, on standard input.
 //
 // Reports: ready (with frames in global points, origin top left of the main display), down, up, rightdown, scroll,
-// key, text, send, field, flashed. Commands: flash, field, focus-field, focus-pad, quit.
+// key, text, send, field, flashed, animating, still. Commands: flash, animate, still, field, focus-field, focus-pad,
+// quit.
 import AppKit
+import QuartzCore
 
 func emit(_ object: [String: Any]) {
     guard let data = try? JSONSerialization.data(withJSONObject: object), let line = String(data: data, encoding: .utf8) else { return }
@@ -47,7 +49,7 @@ final class Pad: NSView {
         dragged = false
         pressed.toggle()
         needsDisplay = true
-        emit(["ev": "down"].merging(location(event)) { a, _ in a })
+        emit(["ev": "down", "pressed": pressed].merging(location(event)) { a, _ in a })
     }
 
     override func mouseDragged(with event: NSEvent) { dragged = true }
@@ -93,6 +95,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     let field = NSTextField(frame: NSRect(x: 340, y: 240, width: 280, height: 24))
     let password = NSSecureTextField(frame: NSRect(x: 340, y: 200, width: 280, height: 24))
     let send = NSButton(title: "Send", target: nil, action: nil)
+    var animation: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         window.title = "AgentHub device test"
@@ -143,7 +146,23 @@ final class Controller: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             strip.on.toggle()
             strip.needsDisplay = true
             strip.displayIfNeeded()
-            emit(["ev": "flashed"])
+            CATransaction.flush()
+            // Host time, the clock ScreenCaptureKit's display times use too.
+            emit(["ev": "flashed", "drawn": CACurrentMediaTime()])
+        case "animate":
+            // The strip changes with every display refresh, as a playing video would.
+            animation?.invalidate()
+            let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { _ in
+                self.strip.on.toggle()
+                self.strip.needsDisplay = true
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            animation = timer
+            emit(["ev": "animating"])
+        case "still":
+            animation?.invalidate()
+            animation = nil
+            emit(["ev": "still"])
         case "field": emit(["ev": "field", "value": field.stringValue])
         case "focus-field": window.makeFirstResponder(field)
         case "focus-pad": window.makeFirstResponder(pad)

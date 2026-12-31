@@ -9,11 +9,11 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::api::{
-    Account, AccountChoice, Attachment, Conversation, Device, Image, Meta, NotificationFilter, NotificationList, Part, PixelFormat, Project,
+    Account, AccountChoice, Attachment, Download, Conversation, Device, Image, Meta, NotificationFilter, NotificationList, Part, PixelFormat, Project,
     SearchHit, Turn, TurnPage, TurnSummary, User,
 };
 use crate::config::{ClientConfig, PushRegistration};
-use crate::device::RemoteScreen;
+use crate::device::{AgentStopper, RemoteScreen};
 use crate::device::protocol::{device, notification};
 use crate::device::socket::DeviceSocket;
 use crate::error::{Error, Result};
@@ -26,7 +26,7 @@ use crate::net::http::{EventSink, Http};
 use crate::secret::{FileSecretStore, SecretStore};
 use crate::store::Store;
 use crate::turns::{self, LiveTurn, turns_from_json};
-use crate::upload;
+use crate::{download, upload};
 use crate::wire;
 
 /// Turns per page, as the web reads them.
@@ -172,7 +172,9 @@ impl Client {
             let answer: Value = shared.http().post("/api/auth/login", &body).await?;
             let user = wire::user(&answer)?;
             let id = user.id.clone();
-            shared.on_blocking(move |store| store.belongs_to(&id)).await?;
+            if shared.on_blocking(move |store| store.belongs_to(&id)).await? {
+                shared.images.clear().await?;
+            }
             Ok(user)
         })
         .await
@@ -185,7 +187,8 @@ impl Client {
         self.spawn(async move { wire::user(&shared.http().json(Method::PATCH, "/api/me", Some(&body)).await?) }).await
     }
 
-    /// Tells the server to send no more pushes here, signs out, and forgets the local copy.
+    /// Tells the server to send no more pushes here, signs out, and forgets everything of this login kept here:
+    /// conversations, turns and pictures.
     pub async fn logout(&self) -> Result<()> {
         let shared = self.shared();
         self.spawn(async move {
@@ -194,7 +197,8 @@ impl Client {
                 log::info!("the server did not hear the logout: {e}");
             }
             shared.http().sign_out_locally()?;
-            shared.on_blocking(|store| store.clear()).await
+            shared.on_blocking(|store| store.clear()).await?;
+            shared.images.clear().await
         })
         .await
     }
@@ -500,6 +504,14 @@ impl Client {
         self.spawn(async move { upload::upload(shared.http(), &conversation, &path, &progress).await }).await
     }
 
+    /// Saves a server path (a project file, a turn's files.zip, an attachment's `url`) to `dest` with the login,
+    /// streamed; `progress` gets the bytes written. Addresses elsewhere are refused.
+    pub async fn download(&self, path: &str, dest: &Path, progress: impl Fn(u64) + Send + Sync + 'static) -> Result<Download> {
+        let (path, dest) = (path.to_string(), dest.to_path_buf());
+        let shared = self.shared();
+        self.spawn(async move { download::download(shared.http(), &path, &dest, &progress).await }).await
+    }
+
     /// A picture (an address on the server or elsewhere), decoded and scaled so its longest side is at most `max_px`.
     pub async fn image(&self, url: &str, max_px: u32, format: PixelFormat) -> Result<Arc<Image>> {
         let url = url.to_string();
@@ -516,6 +528,12 @@ impl Client {
             Ok(answer.as_array().map(|list| list.iter().filter_map(device).collect()).unwrap_or_default())
         })
         .await
+    }
+
+    /// Sync. Whether the server allows sessions and agent calls at all (its `DEVICE_CONTROL` switch), as its last
+    /// `welcome` said; false until the socket is [`crate::ConnectionState::Online`]. While false, offer no viewing.
+    pub fn server_allows_device_control(&self) -> bool {
+        self.inner.shared.socket.server_allows_device_control()
     }
 
     /// Sync. The person's devices as the device socket last heard of them (also sent as [`Event::Devices`]).
@@ -542,9 +560,16 @@ impl Client {
         self.inner.shared.socket.update_device(|device| device.name = name.to_string());
     }
 
-    /// Sync. Ends every agent call under way on this device with an error, without turning Allow agents off.
-    pub fn stop_agent_calls(&self) {
-        self.inner.shared.socket.stop_agent_calls();
+    /// Sync. The person stopped the agents (Stop, Esc twice): calls under way end, every run approved or waiting
+    /// on this device is refused for good, and the live assistant on it stops. Allow agents stays on; later runs ask
+    /// again. Turning Allow agents off with [`Client::set_device`] does the same.
+    pub fn stop_agents(&self) {
+        self.inner.shared.socket.stop_agents();
+    }
+
+    /// Sync. A handle for a [`DeviceHost`] that notices the person taking over (it does not keep the client alive).
+    pub fn agent_stopper(&self) -> AgentStopper {
+        self.inner.shared.socket.agent_stopper()
     }
 
     /// Sync. Sends the push registration with the next `hello` (now, when connected).

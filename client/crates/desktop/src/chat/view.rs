@@ -41,9 +41,24 @@ pub fn bind_keys(cx: &mut App) {
 /// What the reader did in the conversation; the owner of the turns acts on it.
 #[derive(Clone, Debug)]
 pub enum ChatEvent {
+    /// A tool group, thinking or file list opened or closed; `group` is its reader-state key.
     ToggleFold { turn: SharedString, group: SharedString },
-    #[expect(dead_code, reason = "read by the app window, which sends the answer; not written yet")]
-    Answer { turn: SharedString, response: SharedString, text: SharedString },
+    /// A tool call opened or closed.
+    ToggleStep { turn: SharedString, part: SharedString },
+    /// "Show all" or "Show less" on a long tool output.
+    ShowAll { turn: SharedString, part: SharedString },
+    /// The answer to the agent's question, sent as the next message.
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by the conversation page, which is being written"))]
+    Answer { text: SharedString },
+    /// Stop a running turn or remove a queued one.
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by the conversation page, which is being written"))]
+    Cancel { turn: SharedString },
+    /// Fetch a file from the server with the login: `path` on the server, saved as `name`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by the conversation page, which is being written"))]
+    Download { path: SharedString, name: SharedString },
+    /// Fetch a file of the conversation's project by its workspace path.
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by the conversation page, which is being written"))]
+    DownloadProjectFile { path: SharedString },
     /// Turns `first..=last` are visible: load what is near them, drop what is far.
     Viewport { first: usize, last: usize },
 }
@@ -125,7 +140,7 @@ impl ChatView {
     }
 
     pub fn is_loaded(&self, turn: usize) -> bool {
-        self.items.turn(turn).is_some_and(|t| t.loaded)
+        self.items.is_loaded(turn)
     }
 
     pub fn loaded_turns(&self) -> Vec<usize> {
@@ -159,7 +174,7 @@ impl ChatView {
         let anchor = self.list.logical_scroll_top();
         let before = self.items.items_of(turn);
         let old: Vec<Arc<Row>> = before.clone().filter_map(|ix| self.items.row(ix).cloned()).collect();
-        let was_loaded = self.items.turn(turn).is_some_and(|t| t.loaded);
+        let was_loaded = self.items.is_loaded(turn);
         let new_rows = rows.clone();
         let splice = self.items.load(turn, rows);
         let splice = if was_loaded { narrow(&old, &new_rows, splice) } else { Some(splice) };
@@ -169,13 +184,15 @@ impl ChatView {
         cx.notify();
     }
 
-    /// Drops `turn`'s rows; it shows as a placeholder again.
-    pub fn unload_turn(&mut self, turn: usize, cx: &mut Context<Self>) {
-        if !self.is_loaded(turn) {
+    /// Drops the rows of `turns` (ascending); they show as placeholders again.
+    pub fn unload_turns(&mut self, turns: &[usize], cx: &mut Context<Self>) {
+        let loaded: Vec<usize> = turns.iter().copied().filter(|&t| self.items.is_loaded(t)).collect();
+        if loaded.is_empty() {
             return;
         }
-        let splice = self.items.unload(turn);
-        self.apply(splice);
+        for splice in self.items.unload_many(&loaded) {
+            self.apply(splice);
+        }
         cx.notify();
     }
 
@@ -355,6 +372,8 @@ impl ChatView {
                 continues_code: continues,
                 selected,
                 whole_selected,
+                answerable: false,
+                reply: None,
                 hits: &self.hits,
                 images: &self.images,
             },

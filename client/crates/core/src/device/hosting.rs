@@ -102,13 +102,29 @@ struct OwnedFrame {
 }
 
 impl OwnedFrame {
+    /// Keeps `frame` as the newest one. With the OS's dirty rectangles only those are copied, so a 5K screen at
+    /// 120 Hz is not copied whole 120 times a second.
     fn store(slot: &mut Option<OwnedFrame>, frame: &Frame<'_>) {
-        let owned = slot.get_or_insert_with(|| OwnedFrame { width: 0, height: 0, bgra: Vec::new() });
-        owned.width = frame.width;
-        owned.height = frame.height;
-        owned.bgra.clear();
+        match (slot.as_mut(), frame.dirty) {
+            (Some(owned), Some(dirty)) if (owned.width, owned.height) == (frame.width, frame.height) => owned.copy_rects(frame, dirty),
+            _ => *slot = Some(OwnedFrame::copy(frame)),
+        }
+    }
+
+    fn copy(frame: &Frame<'_>) -> Self {
+        let mut bgra = Vec::with_capacity(frame.width as usize * frame.height as usize * 4);
         for y in 0..frame.height {
-            owned.bgra.extend_from_slice(frame.row(y, 0, frame.width));
+            bgra.extend_from_slice(frame.row(y, 0, frame.width));
+        }
+        OwnedFrame { width: frame.width, height: frame.height, bgra }
+    }
+
+    fn copy_rects(&mut self, frame: &Frame<'_>, dirty: &[Rect]) {
+        for rect in dirty.iter().map(|r| r.clamp_to(self.width, self.height)).filter(|r| !r.is_empty()) {
+            for y in rect.y..rect.bottom() {
+                let start = (y as usize * self.width as usize + rect.x as usize) * 4;
+                self.bgra[start..start + rect.w as usize * 4].copy_from_slice(frame.row(y, rect.x, rect.w));
+            }
         }
     }
 
@@ -368,7 +384,7 @@ impl Hosting {
     }
 
     /// The person stopped the agents on this device: every call under way ends with an error now.
-    pub(crate) fn stop_agent_calls(&self) {
+    pub(crate) fn end_agent_calls(&self) {
         let calls: Vec<(u32, CancelToken)> = lock(&self.inner.calls).drain().collect();
         for (id, token) in calls {
             token.cancel();
@@ -446,5 +462,110 @@ impl Hosting {
             host.session_changed(&sessions);
         }
         self.inner.events.as_ref()(Event::Session(SessionEvent::Hosting(sessions)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Platform, PushRegistration};
+    use crate::screen::{ScreenImage, read_picture_frame};
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::Message;
+
+    const W: u32 = 192;
+    const H: u32 = 64;
+
+    #[derive(Default)]
+    struct CapturingHost {
+        sink: Mutex<Option<FrameSink>>,
+    }
+
+    impl DeviceHost for CapturingHost {
+        fn screen(&self) -> Result<ScreenSize> {
+            Ok(ScreenSize { width: W, height: H })
+        }
+        fn start_capture(&self, sink: FrameSink) -> Result<()> {
+            *lock(&self.sink) = Some(sink);
+            Ok(())
+        }
+        fn stop_capture(&self) {}
+        fn input(&self, _: &[InputEvent]) -> Result<()> {
+            Ok(())
+        }
+        fn call(&self, _: Call, _: CancelToken) -> Result<CallAnswer> {
+            Err(Error::Unsupported("calls".into()))
+        }
+        fn session_changed(&self, _: &[SessionInfo]) {}
+    }
+
+    /// A grey screen with the 64-px tiles in `lit` white.
+    fn screen(lit: &[u32]) -> Vec<u8> {
+        let mut pixels = vec![60u8; (W * H * 4) as usize];
+        for &tile in lit {
+            for y in 0..H {
+                let start = ((y * W + tile * 64) * 4) as usize;
+                pixels[start..start + 64 * 4].fill(250);
+            }
+        }
+        pixels
+    }
+
+    fn push(sink: &FrameSink, pixels: &[u8], dirty: &[Rect]) {
+        sink.push(&Frame { width: W, height: H, stride: (W * 4) as usize, bgra: pixels, dirty: Some(dirty) });
+    }
+
+    fn tile(n: u32) -> Rect {
+        Rect::new(n * 64, 0, 64, 64)
+    }
+
+    async fn next_picture(messages: &mut mpsc::UnboundedReceiver<Message>) -> crate::screen::PictureFrame {
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(5), messages.recv()).await.expect("a picture").expect("open");
+            if let Message::Binary(data) = message {
+                return read_picture_frame(&data).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn frames_left_out_keep_their_rectangles_for_the_next_picture() {
+        let outbox = Outbox::default();
+        let (sender, mut messages) = mpsc::unbounded_channel();
+        outbox.connect(sender);
+        let device = DeviceInfo {
+            id: "test-device".into(),
+            name: "Test".into(),
+            platform: Platform::Mac,
+            caps: vec![Capability::Screen],
+            allow_control: true,
+            allow_agents: false,
+            push: PushRegistration::Keep,
+        };
+        let hosting = Hosting::new(outbox, Arc::new(|_| {}), Handle::current(), Arc::new(Mutex::new(device)));
+        let host = Arc::new(CapturingHost::default());
+        hosting.set_host(Some(host.clone()));
+        hosting.accept(7, "Viewer".into(), false).unwrap();
+        let sink = lock(&host.sink).clone().expect("capture started");
+        let mut viewer = ScreenImage::new(W, H).unwrap();
+
+        push(&sink, &screen(&[]), &[Rect::new(0, 0, W, H)]);
+        let first = next_picture(&mut messages).await;
+        push(&sink, &screen(&[0]), &[tile(0)]);
+        let second = next_picture(&mut messages).await;
+        // Two pictures in flight: these two frames are left out, each with its own changed tile.
+        push(&sink, &screen(&[0, 1]), &[tile(1)]);
+        push(&sink, &screen(&[0, 1, 2]), &[tile(2)]);
+        assert!(messages.try_recv().is_err(), "nothing is sent while two pictures are in flight");
+
+        hosting.on_ack(7, first.seq, false);
+        let third = next_picture(&mut messages).await;
+        assert_eq!(third.rects.iter().map(|r| r.rect).collect::<Vec<_>>(), vec![Rect::new(64, 0, 128, 64)]);
+        for picture in [first, second, third] {
+            viewer.apply(&picture.rects).unwrap();
+        }
+        let expected = screen(&[0, 1, 2]);
+        let worst = viewer.bgra().iter().zip(&expected).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(worst <= 8, "the viewer ends with the last frame (worst error {worst})");
     }
 }
