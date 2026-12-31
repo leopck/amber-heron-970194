@@ -17,6 +17,8 @@ class ConversationState private constructor(
     val turns: List<Turn>,
     val hasEarlier: Boolean,
     private val rowsByTurn: Map<String, List<ChatRow>>,
+    /** Something came from the server already (a page or a turn), which is never older than the local store. */
+    private val hasServerData: Boolean,
 ) {
     val rows: List<ChatRow> by lazy {
         buildList {
@@ -27,12 +29,20 @@ class ConversationState private constructor(
 
     val isAnswering: Boolean get() = turns.lastOrNull()?.status?.isFinished == false
 
-    /** The newest page from the local store or the server; it replaces the newest turns, keeping older ones. */
-    fun withNewest(page: TurnPage): ConversationState {
-        val firstNew = page.turns.firstOrNull() ?: return rebuilt(emptyList(), hasEarlier = false)
+    /** The newest page from the server; it replaces the newest turns, keeping older ones. */
+    fun withNewest(page: TurnPage): ConversationState = newest(page, fromServer = true)
+
+    /**
+     * The newest page from the local store, shown until the server answers. The core reads the server while the
+     * store's page is on its way, so the server's page may come first; the store's then changes nothing.
+     */
+    fun withStored(page: TurnPage): ConversationState = if (hasServerData) this else newest(page, fromServer = false)
+
+    private fun newest(page: TurnPage, fromServer: Boolean): ConversationState {
+        val firstNew = page.turns.firstOrNull() ?: return rebuilt(emptyList(), hasEarlier = false, fromServer = fromServer)
         val newIds = page.turns.mapTo(HashSet()) { it.id }
         val kept = turns.takeWhile { it.createdAtMs < firstNew.createdAtMs && it.id !in newIds }
-        return rebuilt(kept + page.turns, hasEarlier = if (kept.isEmpty()) page.hasMore else hasEarlier)
+        return rebuilt(kept + page.turns, hasEarlier = if (kept.isEmpty()) page.hasMore else hasEarlier, fromServer = fromServer)
     }
 
     /** An older page, put in front. */
@@ -46,7 +56,7 @@ class ConversationState private constructor(
         if (turn.conversationId != conversationId) return this
         val index = turns.indexOfFirst { it.id == turn.id }
         val updated = if (index >= 0) turns.toMutableList().also { it[index] = turn } else turns + turn
-        return rebuilt(updated, hasEarlier, onlyTurns = setOfNotNull(turn.id, turns.lastOrNull()?.id))
+        return rebuilt(updated, hasEarlier, onlyTurns = setOfNotNull(turn.id, turns.lastOrNull()?.id), fromServer = true)
     }
 
     fun turn(id: String): Turn? = turns.firstOrNull { it.id == id }
@@ -59,7 +69,12 @@ class ConversationState private constructor(
     /** Only the newest finished turn's question can still be answered (README, "Agent questions"). */
     fun isQuestionInteractive(turnId: String): Boolean = turns.lastOrNull()?.let { it.id == turnId && it.status.isFinished } == true
 
-    private fun rebuilt(newTurns: List<Turn>, hasEarlier: Boolean, onlyTurns: Set<String>? = null): ConversationState {
+    private fun rebuilt(
+        newTurns: List<Turn>,
+        hasEarlier: Boolean,
+        onlyTurns: Set<String>? = null,
+        fromServer: Boolean = false,
+    ): ConversationState {
         val latestId = newTurns.lastOrNull()?.id
         val rows = newTurns.associate { turn ->
             val reuse = onlyTurns != null && turn.id !in onlyTurns
@@ -67,11 +82,11 @@ class ConversationState private constructor(
                 ChatTimeline.rows(listOf(timelineTurn(turn, turn.id == latestId)), hasEarlier = false)
             }
         }
-        return ConversationState(conversationId, newTurns, hasEarlier, rows)
+        return ConversationState(conversationId, newTurns, hasEarlier, rows, hasServerData || fromServer)
     }
 
     companion object {
-        fun empty(conversationId: String) = ConversationState(conversationId, emptyList(), false, emptyMap())
+        fun empty(conversationId: String) = ConversationState(conversationId, emptyList(), false, emptyMap(), hasServerData = false)
 
         fun timelineTurn(turn: Turn, isLatest: Boolean): TimelineTurn {
             val interactive = isLatest && turn.status.isFinished

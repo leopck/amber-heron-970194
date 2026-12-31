@@ -63,11 +63,10 @@ adb shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 1; done'
 wait_for_system
 status=0
 
+# A notification's banner would lie over the app's toolbar when the next test starts and take its taps.
+adb shell settings put global heads_up_notifications_enabled 0
 install -g "$apks/agenthub-debug.apk"
 install "$apks/agenthub-e2e.apk"
-# On this throwaway emulator the test turns AgentHub control on directly; on a phone the person does it in Settings.
-adb shell settings put secure enabled_accessibility_services "$APP/$APP.device.ControlService"
-adb shell settings put secure accessibility_enabled 1
 E2E_RUNNER="$APP.test/androidx.test.runner.AndroidJUnitRunner"
 shots="/sdcard/Android/data/$APP/files/screenshots"
 

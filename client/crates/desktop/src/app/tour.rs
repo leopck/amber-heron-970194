@@ -166,7 +166,7 @@ pub fn run_offscreen(options: TourOptions) -> Result<(), TourError> {
 /// The on-screen tour: started inside the running app (`app::run`), exits the process when done.
 pub fn start_on_screen(options: TourOptions, cx: &mut App) {
     let Pictures::OnScreen(dir) = options.pictures.clone() else { return };
-    theme::set_mode(options.mode, cx);
+    choose_theme(options.mode, cx);
     let async_cx = cx.to_async();
     cx.foreground_executor()
         .spawn(async move {
@@ -190,6 +190,16 @@ pub fn finish(result: Result<(), TourError>) -> ! {
     }
 }
 
+/// Sets the theme as the Settings page would, so the window following the system's appearance cannot undo it.
+fn choose_theme(mode: Mode, cx: &mut App) {
+    let choice = match mode {
+        Mode::Light => shell::preferences::ThemeChoice::Light,
+        Mode::Dark => shell::preferences::ThemeChoice::Dark,
+    };
+    shell::update_preferences(cx, |preferences| preferences.theme = choice);
+    theme::set_mode(mode, cx);
+}
+
 fn mode_suffix(mode: Mode) -> &'static str {
     match mode {
         Mode::Light => "light",
@@ -203,7 +213,7 @@ fn start_quiet(options: &TourOptions, cx: &mut App) -> Result<(), TourError> {
     gpui_component::init(cx);
     crate::chat::view::bind_keys(cx);
     shell::start_with(cx, shell_options).map_err(|e| TourError::Start(e.to_string()))?;
-    theme::set_mode(options.mode, cx);
+    choose_theme(options.mode, cx);
     cx.observe_global::<Session>(|cx| {
         library::sync_with_session(cx);
     })

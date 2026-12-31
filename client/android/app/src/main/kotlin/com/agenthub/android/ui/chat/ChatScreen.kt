@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -96,6 +97,7 @@ fun ChatScreen(core: CoreApi, screen: Screen.Chat, navigation: Navigation) {
 fun ChatList(core: CoreApi, state: ConversationState, model: ChatViewModel, modifier: Modifier = Modifier) {
     val rows = state.rows.asReversed()
     val listState = rememberLazyListState()
+    FollowNewest(listState, newestKey = rows.firstOrNull()?.id?.toString())
     LazyColumn(
         modifier.fillMaxSize().testTag("chat"),
         state = listState,
@@ -106,6 +108,22 @@ fun ChatList(core: CoreApi, state: ConversationState, model: ChatViewModel, modi
         items(rows, key = { it.id.toString() }, contentType = { it.id::class }) { row ->
             ChatRowView(core, state, row, model)
         }
+    }
+}
+
+/**
+ * Rows added below the newest one (a sent prompt, an answer starting) come into view when the person was at the
+ * newest row. The list keeps its first visible row in place by key, so without this they would appear off-screen;
+ * someone who scrolled up to read stays where they are.
+ */
+@Composable
+private fun FollowNewest(listState: LazyListState, newestKey: String?) {
+    var previousNewest by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(newestKey) {
+        val bottom = listState.layoutInfo.visibleItemsInfo.firstOrNull()
+        val wasAtNewest = previousNewest == null || (bottom?.key == previousNewest && listState.firstVisibleItemScrollOffset == 0)
+        if (wasAtNewest && newestKey != null) listState.scrollToItem(0)
+        previousNewest = newestKey
     }
 }
 

@@ -304,7 +304,9 @@ impl Calls {
         note: Option<String>,
         interrupt: &Interrupt,
     ) -> Result<CallAnswer> {
-        let frame = self.feed.latest_frame(self.timing.first_frame, interrupt)?;
+        let frame = self
+            .feed
+            .current_frame(self.timing.first_frame, interrupt)?;
         let picture = encode_picture(&frame.frame(), edge, DEFAULT_QUALITY)
             .map_err(|e| DeviceError::os("encode_picture", e))?;
         drop(frame);
