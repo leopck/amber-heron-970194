@@ -350,6 +350,15 @@ async fn cloudflare_s_browser_check_lets_the_app_through_only_with_the_app_key()
     // A live answer whose connections are cut resumes through the check.
     let project = client.create_project("Challenge").await.unwrap();
     let conversation = client.create_conversation(&project.id, None).await.unwrap();
+    assert!(
+        client
+            .projects()
+            .await
+            .unwrap()
+            .iter()
+            .any(|p| p.id == project.id),
+        "stored here"
+    );
     let turn = client
         .send(&conversation.id, "chunks=60 delay=40", &[], &[])
         .await
@@ -389,6 +398,12 @@ async fn cloudflare_s_browser_check_lets_the_app_through_only_with_the_app_key()
     events.wait_for("the socket to meet the check", WAIT, |e| {
         challenged(e, false).then_some(())
     });
+    // Meanwhile the stored lists are shown, not an empty Home.
+    let stored = client
+        .projects()
+        .await
+        .expect("the stored list while Cloudflare stops the app");
+    assert!(stored.iter().any(|p| p.id == project.id), "{stored:?}");
     client.set_app_key(Some(APP_KEY)).await.unwrap();
     events.wait_for("the device socket with the key again", WAIT, |e| {
         matches!(e, Event::Connection(ConnectionState::Online)).then_some(())

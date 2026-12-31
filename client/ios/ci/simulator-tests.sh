@@ -48,7 +48,9 @@ for kind in iPhone iPad; do
   udid=$(newest_simulator "$kind")
   if [ -z "$udid" ]; then echo "No $kind simulator available" >&2; status=1; continue; fi
   echo "== $kind: $(xcrun simctl list devices | grep "$udid" | sed 's/^ *//')"
-  xcrun simctl boot "$udid" 2>/dev/null || true
+  # Boots it and waits until the boot has finished. `simctl boot` alone returns at once, and the first test then
+  # ran on a half-booted simulator: 20-37 s to launch the app, 9 s per UI query, and a tap on a row that had no effect.
+  xcrun simctl bootstatus "$udid" -b
   for appearance in light dark; do
     xcrun simctl ui "$udid" appearance "$appearance"
     result="$out/$kind-$appearance.xcresult"

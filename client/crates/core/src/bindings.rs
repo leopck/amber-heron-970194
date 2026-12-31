@@ -42,6 +42,9 @@ pub enum CoreError {
     /// The server did not answer in time; for a message, the server was asked first whether it arrived.
     #[error("{reason}")]
     TimedOut { reason: String },
+    /// No connection to the server (no network, refused, cut off): the server gave no answer at all.
+    #[error("{reason}")]
+    Unreachable { reason: String },
     #[error("{reason}")]
     Failed { reason: String },
 }
@@ -57,6 +60,7 @@ impl From<Error> for CoreError {
                 app_key_sent,
             },
             Error::TimedOut => CoreError::TimedOut { reason },
+            Error::Network(_) => CoreError::Unreachable { reason },
             _ => CoreError::Failed { reason },
         }
     }

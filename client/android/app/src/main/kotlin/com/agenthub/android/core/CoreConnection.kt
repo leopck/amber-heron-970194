@@ -8,8 +8,10 @@ import com.agenthub.android.device.Notifications
 import com.agenthub.android.device.PhoneHostImpl
 import com.agenthub.kit.CoreApi
 import com.agenthub.kit.CoreEvent
+import com.agenthub.kit.CoreException
 import com.agenthub.kit.HostingBlock
 import com.agenthub.kit.NotificationVersions
+import com.agenthub.kit.Reach
 import com.agenthub.kit.ServerAddress
 import com.agenthub.kit.control.HostingIndicator
 import com.agenthub.kit.model.ConnectionState
@@ -42,6 +44,10 @@ class CoreConnection(private val context: Context, private val settings: Setting
     private val _signedIn = MutableStateFlow(false)
     /** A login is in place; without one the app shows the sign-in screen. */
     val signedIn: StateFlow<Boolean> = _signedIn.asStateFlow()
+
+    private val _reach = MutableStateFlow<Reach>(Reach.Reachable)
+    /** Whether the chat's requests get to the server; while not, the lists shown are the stored ones. */
+    val reach: StateFlow<Reach> = _reach.asStateFlow()
 
     // Every turn event carries the whole turn, so one dropped under a burst is healed by the next.
     private val _events = MutableSharedFlow<CoreEvent>(extraBufferCapacity = 512, onBufferOverflow = BufferOverflow.DROP_OLDEST)
@@ -103,6 +109,29 @@ class CoreConnection(private val context: Context, private val settings: Setting
 
     fun signedIn() {
         _signedIn.value = true
+        _reach.value = Reach.Reachable
+    }
+
+    /**
+     * `request` to the server, which must be one the core never answers from the store (its answer or failure is
+     * what [reach] becomes).
+     */
+    suspend fun <T> reaching(request: suspend () -> T): T {
+        try {
+            return request().also { _reach.value = Reach.Reachable }
+        } catch (e: CoreException) {
+            _reach.value = Reach.of(e)
+            throw e
+        }
+    }
+
+    /** Asks the server for its meta, which the core never answers from the store, to update [reach]. */
+    suspend fun checkReach(core: CoreApi) {
+        try {
+            reaching { core.meta() }
+        } catch (_: CoreException) {
+            // The failure is what reach says now; whoever shows reach shows it.
+        }
     }
 
     /** Signed out or the server changed: the core is dropped with its connection. */
@@ -111,12 +140,16 @@ class CoreConnection(private val context: Context, private val settings: Setting
         _core.value = null
         _signedIn.value = false
         _state.value = ConnectionState.Disabled
+        _reach.value = Reach.Reachable
         DeviceConnectionService.stop(context)
     }
 
     private fun onEvent(event: CoreEvent) {
         when (event) {
-            is CoreEvent.Connection -> _state.value = event.state
+            is CoreEvent.Connection -> {
+                _state.value = event.state
+                Reach.of(event.state)?.let { _reach.value = it }
+            }
             is CoreEvent.DevicesChanged -> _devices.value = event.devices
             is CoreEvent.Hosting -> {
                 _hosting.value = HostingIndicator.of(event.sessions)
