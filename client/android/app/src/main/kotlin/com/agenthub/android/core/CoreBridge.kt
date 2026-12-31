@@ -114,7 +114,6 @@ class CoreBridge private constructor(
     }
     override suspend fun image(url: String, maxPx: Int): DecodedImage =
         call { client.image(url, maxPx.toUInt()).let { DecodedImage(it.width.toInt(), it.height.toInt(), it.rgba) } }
-    override suspend fun notifications(all: Boolean): List<Notification> = call { client.notifications(all).items.map { it.toKit() } }
     override suspend fun markRead(notificationId: String) = call { client.readNotification(notificationId) }
     override fun refreshNotifications() = sync { client.refreshNotifications() }
     override fun setPowerSaving(saving: Boolean) = sync { client.setPowerSaving(saving) }
@@ -182,7 +181,7 @@ class CoreBridge private constructor(
 
     // ------------------------------------------------------------ turns and their Markdown rows
 
-    private fun HubTurnPage.toKit() = TurnPage(turns.map { it.toKit(TurnChange.Replaced) }, hasMore)
+    private fun HubTurnPage.toKit() = TurnPage(turns.map { it.toKit(TurnChange.Replaced) }, hasMore, revision.toLong())
 
     /** `hubChange` names the first changed block of each part, so only those rows are asked for again. */
     private fun HubTurn.toKit(change: TurnChange, hubChange: HubTurnChange? = null): Turn {
@@ -208,6 +207,7 @@ class CoreBridge private constructor(
                     r.error, r.startedAt, r.finishedAt,
                 )
             },
+            revision = revision.toLong(),
         )
     }
 
@@ -301,7 +301,7 @@ private fun HubProject.toKit() = Project(id, name, description, color, updatedAt
 private fun HubConversation.toKit() = Conversation(id, projectId, title, createdAt, updatedAt, turnCount?.toInt(), lastPrompt)
 private fun HubAttachment.toKit() = Attachment(id, name, size.toLong(), url, previewUrl)
 private fun HubNotification.toKit() =
-    Notification(id, kind, title, body, projectId, conversationId, turnId, read = status != HubNotificationStatus.Unread, createdAt)
+    Notification(id, kind, title, body, projectId, conversationId, turnId, read = status != HubNotificationStatus.Unread, createdAt, revision.toLong())
 private fun HubSessionInfo.toKit() = SessionInfo(id.toLong(), from, when (kind) {
     HubSessionKind.VIEW -> SessionKind.View
     HubSessionKind.CONTROL -> SessionKind.Control

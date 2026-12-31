@@ -178,9 +178,9 @@ jobs:
       matrix:
         include:
           - { api: '35', informative: false, gpu: swiftshader_indirect }
-          # With the host's renderer the 37 image's surfaceflinger aborts (GoldfishMapper hasReadColorBufferDma) and
-          # Android restarts over and over; it renders inside the guest instead.
-          - { api: '37.0', informative: true, gpu: guest }
+          # With swiftshader_indirect the 37 image's surfaceflinger aborts (GoldfishMapper hasReadColorBufferDma) and
+          # Android restarts over and over; with guest rendering it does not finish booting in 10 minutes.
+          - { api: '37.0', informative: true, gpu: swangle_indirect }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }

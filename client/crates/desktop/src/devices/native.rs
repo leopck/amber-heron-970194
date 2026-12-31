@@ -10,6 +10,8 @@ pub enum Clicks {
 }
 
 pub use imp::{give_keyboard_back, make_overlay, set_shown, window_number};
+#[cfg(windows)]
+pub use imp::place_hidden;
 
 #[cfg(target_os = "macos")]
 mod imp {
@@ -81,14 +83,14 @@ mod imp {
 mod imp {
     use std::cell::Cell;
 
-    use gpui::Window;
+    use gpui::{Bounds, Pixels, Window};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, LWA_ALPHA, MA_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, SetForegroundWindow,
-        SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_MOUSEACTIVATE,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+        GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW, LWA_ALPHA, MA_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+        SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_MOUSEACTIVATE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
     };
 
     use super::Clicks;
@@ -136,6 +138,21 @@ mod imp {
             if clicks == Clicks::PassThrough {
                 SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
             }
+        }
+    }
+
+    /// Puts a hidden window at `bounds` (window pixels on the display). gpui creates a hidden window at the system's
+    /// default place and size and moves it to its bounds only when it shows the window itself, which overlay windows
+    /// never let it do (`set_shown`). Call once gpui has the window, so it hears of the new size.
+    pub fn place_hidden(window: &Window, bounds: Bounds<Pixels>) {
+        let Some(hwnd) = hwnd(window) else { return };
+        let scale = window.scale_factor();
+        let physical = |v: Pixels| (f32::from(v) * scale).round() as i32;
+        let (x, y) = (physical(bounds.origin.x), physical(bounds.origin.y));
+        let (width, height) = (physical(bounds.size.width), physical(bounds.size.height));
+        // SAFETY: moving a live window owned by this thread, without activating it or changing its order.
+        if unsafe { SetWindowPos(hwnd, std::ptr::null_mut(), x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE) } == 0 {
+            log::warn!("an overlay window could not be put at {bounds:?}");
         }
     }
 

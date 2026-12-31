@@ -128,7 +128,8 @@ class EndToEndTest {
     fun g_houseOpensInsideTheApp() {
         home()
         find(By.desc("The House")).click()
-        assertTrue(device.wait(Until.hasObject(By.textContains("The House")), 15_000))
+        // The stand-in's page itself, signed in with the app's login (the bar above also says "The House").
+        assertTrue("the House page loads signed in", device.wait(Until.hasObject(By.text("Signed in.")), 15_000))
         screenshot("10-house")
     }
 

@@ -1,6 +1,6 @@
 //! Live turns: `/api/turns/:id/stream` (server-sent events). A cut stream resumes with `Last-Event-ID`, so the
 //! server sends only what was missed; changes reach the app at most once a frame (16 ms).
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,6 +9,7 @@ use reqwest::Method;
 use serde_json::Value;
 use tokio::time::Instant;
 
+use crate::api::Turn;
 use crate::error::{Error, Result};
 use crate::event::{Event, TurnChange};
 use crate::net::http::{EventSink, Http};
@@ -92,10 +93,38 @@ fn parse_block(block: &str) -> Option<SseEvent> {
     data.map(|data| SseEvent { id, data })
 }
 
-/// Turns being followed, so one turn is never streamed twice.
+/// Turns being followed, so one turn is never streamed twice, with the newest version of each: reads of the store
+/// or the server give that version instead of their older copy of a turn that is still running.
 #[derive(Default)]
 pub(crate) struct Following {
-    turns: Mutex<HashSet<String>>,
+    turns: Mutex<HashMap<String, Option<Arc<Turn>>>>,
+}
+
+impl Following {
+    fn start(&self, turn: &str) -> bool {
+        let mut turns = lock(&self.turns);
+        if turns.contains_key(turn) {
+            return false;
+        }
+        turns.insert(turn.to_string(), None);
+        true
+    }
+
+    fn update(&self, turn: &Arc<Turn>) {
+        if let Some(slot) = lock(&self.turns).get_mut(&turn.id) {
+            *slot = Some(turn.clone());
+        }
+    }
+
+    fn stop(&self, turn: &str) {
+        lock(&self.turns).remove(turn);
+    }
+
+    /// The followed version of each turn that is being followed; the others as they are.
+    pub(crate) fn newest(&self, turns: Vec<Arc<Turn>>) -> Vec<Arc<Turn>> {
+        let followed = lock(&self.turns);
+        turns.into_iter().map(|turn| followed.get(&turn.id).and_then(Clone::clone).unwrap_or(turn)).collect()
+    }
 }
 
 pub(crate) struct LiveContext {
@@ -107,14 +136,14 @@ pub(crate) struct LiveContext {
 
 /// Starts following a turn unless it already is.
 pub(crate) fn follow(context: Arc<LiveContext>, conversation: String, turn: String) {
-    if !lock(&context.following.turns).insert(turn.clone()) {
+    if !context.following.start(&turn) {
         return;
     }
     tokio::spawn(async move {
         if let Err(e) = stream_turn(&context, &conversation, &turn).await {
             log::warn!("following turn {turn} stopped: {e}");
         }
-        lock(&context.following.turns).remove(&turn);
+        context.following.stop(&turn);
     });
 }
 
@@ -241,6 +270,7 @@ impl Follower<'_> {
     fn emit(&mut self) {
         let (Some(change), Some(live)) = (self.pending.take(), &self.live) else { return };
         self.last_emit = Some(Instant::now());
+        self.context.following.update(live.turn());
         let event = Event::Turn { conversation: self.conversation.to_string(), turn: live.turn().clone(), change };
         self.context.events.as_ref()(event);
     }

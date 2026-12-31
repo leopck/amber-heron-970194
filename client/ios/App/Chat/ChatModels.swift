@@ -96,6 +96,8 @@ struct ResponseState {
 
 struct TurnState {
     let id: String
+    /// Core's revision of this turn: of two copies, the higher one is newer.
+    let revision: UInt64
     let prompt: String
     let status: HubStatus
     let createdAt: Int64
@@ -108,6 +110,7 @@ struct TurnState {
     init(_ turn: HubTurn, previous: TurnState?, keep: (String, String) -> UInt32,
          rows: (String, String, UInt32) -> [MdBlockRow]) {
         id = turn.id
+        revision = turn.revision
         prompt = turn.prompt
         status = turn.status
         createdAt = turn.createdAt
