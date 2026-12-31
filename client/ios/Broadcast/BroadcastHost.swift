@@ -57,7 +57,7 @@ final class BroadcastHost: HubDeviceHost, @unchecked Sendable {
     // MARK: HubDeviceHost
 
     func screen() throws -> HubScreenSize {
-        guard let frame = lock.withLock({ latest }) else { throw CoreError.Failed(message: Self.noPictureYet) }
+        guard let frame = lock.withLock({ latest }) else { throw CoreError.Failed(reason: Self.noPictureYet) }
         return HubScreenSize(width: UInt32(CVPixelBufferGetWidth(frame)), height: UInt32(CVPixelBufferGetHeight(frame)))
     }
 
@@ -75,7 +75,7 @@ final class BroadcastHost: HubDeviceHost, @unchecked Sendable {
     }
 
     func input(events: [HubInputEvent]) throws {
-        throw CoreError.Failed(message: AppleLimits.noInput)
+        throw CoreError.Failed(reason: AppleLimits.noInput)
     }
 
     func call(call: HubCall, cancel: HubCancelToken) throws -> HubCallAnswer {
@@ -83,9 +83,9 @@ final class BroadcastHost: HubDeviceHost, @unchecked Sendable {
         case .look(let edge):
             return try look(edge: edge)
         case .act:
-            throw CoreError.Failed(message: AppleLimits.noInput)
+            throw CoreError.Failed(reason: AppleLimits.noInput)
         case .show:
-            throw CoreError.Failed(message: AppleLimits.noOverlay)
+            throw CoreError.Failed(reason: AppleLimits.noOverlay)
         case .approve(let agent, let task):
             return .approval(allowed: ApprovalPrompt(settings: settings).ask(agent: agent, task: task, cancel: cancel))
         }
@@ -98,7 +98,7 @@ final class BroadcastHost: HubDeviceHost, @unchecked Sendable {
     private func look(edge: UInt32) throws -> HubCallAnswer {
         guard let frame = lock.withLock({ latest }),
               let picture = try Self.withPixels(of: frame, { try encodeScreenPicture(width: $0, height: $1, stride: $2, bgra: $3, edge: edge) })
-        else { throw CoreError.Failed(message: Self.noPictureYet) }
+        else { throw CoreError.Failed(reason: Self.noPictureYet) }
         let screen = HubScreenSize(width: UInt32(CVPixelBufferGetWidth(frame)), height: UInt32(CVPixelBufferGetHeight(frame)))
         return .screen(app: nil, title: nil, screen: screen, elements: [], note: AppleLimits.noInput, picture: picture)
     }

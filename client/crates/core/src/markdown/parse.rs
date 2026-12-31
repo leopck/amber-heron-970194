@@ -7,7 +7,10 @@ use std::sync::Arc;
 use pulldown_cmark::{BrokenLink, CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd};
 
 use super::highlight::{self, Carry, Language};
-use super::{Align, Block, CodeBlock, ImageRef, Inline, List, ListItem, MAX_BLOCK_LINES, Question, Span, Style, Table, Token};
+use super::{
+    Align, Block, CodeBlock, ImageRef, Inline, List, ListItem, MAX_BLOCK_LINES, Question, Span,
+    Style, Table, Token,
+};
 
 const QUESTION_LANG: &str = "agenthub-question";
 
@@ -56,7 +59,9 @@ impl State {
         let mut old = self.blocks.split_off(self.frozen).into_iter();
         let mut first_unfinished = true;
         for (index, top) in tops.into_iter().enumerate() {
-            let finished = starts.get(index + 1).is_some_and(|&next| next < last_line_start);
+            let finished = starts
+                .get(index + 1)
+                .is_some_and(|&next| next < last_line_start);
             if !finished && first_unfinished {
                 first_unfinished = false;
                 self.tail_start = starts[index];
@@ -82,7 +87,9 @@ impl State {
     /// Adds the complete lines that arrived to the open code block. Returns false when its closing fence came:
     /// the code block is then finished and the text after it still has to be parsed.
     fn extend_fence(&mut self) -> bool {
-        let Some(mut fence) = self.fence.take() else { return false };
+        let Some(mut fence) = self.fence.take() else {
+            return false;
+        };
         while let Some(newline) = self.text[fence.scanned..].find('\n') {
             let line_end = fence.scanned + newline + 1;
             if fence.is_closing(&self.text[fence.scanned..line_end]) {
@@ -102,7 +109,11 @@ impl State {
             }
         }
         let partial = &self.text[fence.scanned..];
-        let visible_end = if fence.may_become_closing(partial) { fence.scanned } else { self.text.len() };
+        let visible_end = if fence.may_become_closing(partial) {
+            fence.scanned
+        } else {
+            self.text.len()
+        };
         self.blocks.truncate(self.frozen);
         if let Some((block, _)) = fence.piece(&self.text, visible_end) {
             self.blocks.push(Arc::new(block));
@@ -112,7 +123,9 @@ impl State {
     }
 
     fn freeze_piece(&mut self, fence: &mut OpenFence) {
-        let (block, carry) = fence.piece(&self.text, fence.scanned).expect("a full piece has lines");
+        let (block, carry) = fence
+            .piece(&self.text, fence.scanned)
+            .expect("a full piece has lines");
         self.blocks.truncate(self.frozen);
         self.blocks.push(Arc::new(block));
         self.frozen = self.blocks.len();
@@ -147,7 +160,10 @@ impl OpenFence {
         let opening = &text[start..start + newline];
         let indent = opening.len() - opening.trim_start_matches(' ').len();
         let rest = &opening[indent..];
-        let marker = *rest.as_bytes().first().filter(|&&b| b == b'`' || b == b'~')?;
+        let marker = *rest
+            .as_bytes()
+            .first()
+            .filter(|&&b| b == b'`' || b == b'~')?;
         let fence_len = rest.bytes().take_while(|&b| b == marker).count();
         let info = rest[fence_len..].trim();
         if indent > 3 || fence_len < 3 || (marker == b'`' && info.contains('`')) {
@@ -170,7 +186,9 @@ impl OpenFence {
             piece_first_line: 0,
             piece_carry: Carry::Nothing,
         };
-        let closed = text[content_start..].split_inclusive('\n').any(|line| line.ends_with('\n') && fence.is_closing(line));
+        let closed = text[content_start..]
+            .split_inclusive('\n')
+            .any(|line| line.ends_with('\n') && fence.is_closing(line));
         fence.scanned = content_start;
         (!closed).then_some(fence)
     }
@@ -201,7 +219,12 @@ impl OpenFence {
             Some(language) => highlight::highlight(language, &code, self.piece_carry),
             None => (Vec::new(), Carry::Nothing),
         };
-        let block = CodeBlock { lang: self.lang.clone(), text: Arc::from(code), spans, first_line: self.piece_first_line };
+        let block = CodeBlock {
+            lang: self.lang.clone(),
+            text: Arc::from(code),
+            spans,
+            first_line: self.piece_first_line,
+        };
         Some((Block::Code(block), carry))
     }
 }
@@ -229,7 +252,11 @@ fn options() -> Options {
 }
 
 fn normalise_label(label: &str) -> String {
-    label.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+    label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 type RefMap = HashMap<String, (String, String)>;
@@ -241,7 +268,8 @@ fn parse_top_level(text: &str, known_refs: &RefMap) -> (Vec<TopBlock>, RefMap) {
             .get(&normalise_label(&link.reference))
             .map(|(url, title)| (CowStr::from(url.clone()), CowStr::from(title.clone())))
     };
-    let mut iter = Parser::new_with_broken_link_callback(text, options(), Some(&mut resolve)).into_offset_iter();
+    let mut iter = Parser::new_with_broken_link_callback(text, options(), Some(&mut resolve))
+        .into_offset_iter();
     let mut tops = Vec::new();
     let mut events = Vec::new();
     let mut depth = 0usize;
@@ -260,7 +288,14 @@ fn parse_top_level(text: &str, known_refs: &RefMap) -> (Vec<TopBlock>, RefMap) {
         }
         events.push(event);
         if depth == 0 {
-            let blocks = Converter { events: &events, at: 0 }.blocks().into_iter().flat_map(split_long).collect();
+            let blocks = Converter {
+                events: &events,
+                at: 0,
+            }
+            .blocks()
+            .into_iter()
+            .flat_map(split_long)
+            .collect();
             tops.push(TopBlock { start, blocks });
             events.clear();
         }
@@ -268,7 +303,15 @@ fn parse_top_level(text: &str, known_refs: &RefMap) -> (Vec<TopBlock>, RefMap) {
     let refs = iter
         .reference_definitions()
         .iter()
-        .map(|(label, def)| (normalise_label(label), (def.dest.to_string(), def.title.as_deref().unwrap_or("").to_string())))
+        .map(|(label, def)| {
+            (
+                normalise_label(label),
+                (
+                    def.dest.to_string(),
+                    def.title.as_deref().unwrap_or("").to_string(),
+                ),
+            )
+        })
         .collect();
     (tops, refs)
 }
@@ -283,7 +326,13 @@ struct Converter<'e, 'a> {
 fn is_inline_start(tag: &Tag<'_>) -> bool {
     matches!(
         tag,
-        Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. } | Tag::Superscript | Tag::Subscript
+        Tag::Emphasis
+            | Tag::Strong
+            | Tag::Strikethrough
+            | Tag::Link { .. }
+            | Tag::Image { .. }
+            | Tag::Superscript
+            | Tag::Subscript
     )
 }
 
@@ -328,20 +377,31 @@ impl Converter<'_, '_> {
     fn container(&mut self, tag: Tag<'_>) -> Vec<Block> {
         match tag {
             Tag::Paragraph => paragraph_blocks(self.inline()),
-            Tag::Heading { level, .. } => vec![Block::Heading { level: level as u8, text: self.inline().into_inline() }],
+            Tag::Heading { level, .. } => vec![Block::Heading {
+                level: level as u8,
+                text: self.inline().into_inline(),
+            }],
             Tag::CodeBlock(kind) => {
                 let lang = match kind {
-                    CodeBlockKind::Fenced(info) => info.split_whitespace().next().map(str::to_string),
+                    CodeBlockKind::Fenced(info) => {
+                        info.split_whitespace().next().map(str::to_string)
+                    }
                     CodeBlockKind::Indented => None,
                 };
                 vec![code_block(lang, self.plain_text())]
             }
-            Tag::List(start) => vec![Block::List(List { start, items: self.list_items() })],
+            Tag::List(start) => vec![Block::List(List {
+                start,
+                items: self.list_items(),
+            })],
             Tag::BlockQuote(_) => vec![Block::Quote(self.blocks())],
             Tag::Table(align) => vec![Block::Table(self.table(&align))],
             Tag::HtmlBlock => {
                 let text = self.plain_text();
-                vec![Block::Paragraph(Inline { text: Arc::from(text.trim_end()), ..Inline::default() })]
+                vec![Block::Paragraph(Inline {
+                    text: Arc::from(text.trim_end()),
+                    ..Inline::default()
+                })]
             }
             _ => {
                 self.skip_to_end();
@@ -385,7 +445,10 @@ impl Converter<'_, '_> {
                 }
                 _ => None,
             };
-            items.push(ListItem { task, blocks: self.blocks() });
+            items.push(ListItem {
+                task,
+                blocks: self.blocks(),
+            });
             self.at += 1; // End(Item)
         }
         items
@@ -398,8 +461,14 @@ impl Converter<'_, '_> {
             pulldown_cmark::Alignment::Center => Align::Center,
             pulldown_cmark::Alignment::Right => Align::Right,
         });
-        let mut table = Table { align: align.collect(), header: None, rows: Vec::new() };
-        while let Some(Event::Start(tag @ (Tag::TableHead | Tag::TableRow))) = self.events.get(self.at) {
+        let mut table = Table {
+            align: align.collect(),
+            header: None,
+            rows: Vec::new(),
+        };
+        while let Some(Event::Start(tag @ (Tag::TableHead | Tag::TableRow))) =
+            self.events.get(self.at)
+        {
             let is_head = matches!(tag, Tag::TableHead);
             self.at += 1;
             let cells = self.table_cells();
@@ -457,7 +526,12 @@ fn code_block(lang: Option<String>, text: String) -> Block {
         Some(language) => highlight::highlight(language, &text, Carry::Nothing).0,
         None => Vec::new(),
     };
-    Block::Code(CodeBlock { lang, text: Arc::from(text), spans, first_line: 0 })
+    Block::Code(CodeBlock {
+        lang,
+        text: Arc::from(text),
+        spans,
+        first_line: 0,
+    })
 }
 
 fn question(text: &str) -> Question {
@@ -540,9 +614,18 @@ impl InlineBuilder {
             Tag::Emphasis => (style.with(Style::ITALIC), link),
             Tag::Strong => (style.with(Style::BOLD), link),
             Tag::Strikethrough => (style.with(Style::STRIKE), link),
-            Tag::Link { dest_url, .. } => (style.with(Style::LINK), Some(self.add_link(dest_url.to_string()))),
-            Tag::Image { dest_url, title, .. } => {
-                self.image = Some(ImageRef { url: dest_url.to_string(), alt: String::new(), title: title.to_string() });
+            Tag::Link { dest_url, .. } => (
+                style.with(Style::LINK),
+                Some(self.add_link(dest_url.to_string())),
+            ),
+            Tag::Image {
+                dest_url, title, ..
+            } => {
+                self.image = Some(ImageRef {
+                    url: dest_url.to_string(),
+                    alt: String::new(),
+                    title: title.to_string(),
+                });
                 (style, link)
             }
             _ => (style, link),
@@ -573,13 +656,24 @@ impl InlineBuilder {
             return;
         }
         match self.spans.last_mut() {
-            Some(last) if last.end == start && last.style == style && last.link == link => last.end = end,
-            _ => self.spans.push(Span { start, end, style, link }),
+            Some(last) if last.end == start && last.style == style && last.link == link => {
+                last.end = end
+            }
+            _ => self.spans.push(Span {
+                start,
+                end,
+                style,
+                link,
+            }),
         }
     }
 
     fn into_inline(self) -> Inline {
-        Inline { text: Arc::from(self.text), spans: self.spans, links: self.targets }
+        Inline {
+            text: Arc::from(self.text),
+            spans: self.spans,
+            links: self.targets,
+        }
     }
 }
 
@@ -587,7 +681,9 @@ impl InlineBuilder {
 
 fn line_count(block: &Block) -> usize {
     match block {
-        Block::Paragraph(inline) | Block::Heading { text: inline, .. } => inline.text.matches('\n').count() + 1,
+        Block::Paragraph(inline) | Block::Heading { text: inline, .. } => {
+            inline.text.matches('\n').count() + 1
+        }
         Block::Code(code) => code.text.lines().count().max(1),
         Block::List(list) => list.items.iter().map(item_lines).sum(),
         Block::Quote(blocks) => blocks.iter().map(line_count).sum(),
@@ -608,10 +704,16 @@ fn split_long(block: Block) -> Vec<Block> {
     }
     match block {
         Block::Code(code) => split_code(code),
-        Block::Paragraph(inline) => split_lines(&inline).into_iter().map(Block::Paragraph).collect(),
+        Block::Paragraph(inline) => split_lines(&inline)
+            .into_iter()
+            .map(Block::Paragraph)
+            .collect(),
         Block::List(list) => split_list(list),
         Block::Table(table) => split_table(table),
-        Block::Quote(blocks) => group_by_lines(blocks, line_count).into_iter().map(Block::Quote).collect(),
+        Block::Quote(blocks) => group_by_lines(blocks, line_count)
+            .into_iter()
+            .map(Block::Quote)
+            .collect(),
         other => vec![other],
     }
 }
@@ -639,7 +741,11 @@ fn split_code(code: CodeBlock) -> Vec<Block> {
         .into_iter()
         .enumerate()
         .map(|(index, (start, end))| {
-            let spans = clip(&code.spans, start, end, |t, s, e| Token { start: s, end: e, ..*t });
+            let spans = clip(&code.spans, start, end, |t, s, e| Token {
+                start: s,
+                end: e,
+                ..*t
+            });
             Block::Code(CodeBlock {
                 lang: code.lang.clone(),
                 text: Arc::from(&code.text[start..end]),
@@ -655,7 +761,11 @@ fn split_lines(inline: &Inline) -> Vec<Inline> {
         .into_iter()
         .map(|(start, end)| Inline {
             text: Arc::from(&inline.text[start..end]),
-            spans: clip(&inline.spans, start, end, |s, a, b| Span { start: a, end: b, ..*s }),
+            spans: clip(&inline.spans, start, end, |s, a, b| Span {
+                start: a,
+                end: b,
+                ..*s
+            }),
             links: inline.links.clone(),
         })
         .collect()
@@ -678,7 +788,12 @@ impl Ranged for Span {
 }
 
 /// The ranges that overlap `start..end`, cut to it and made relative to `start`.
-fn clip<T: Ranged>(items: &[T], start: usize, end: usize, rebuild: impl Fn(&T, u32, u32) -> T) -> Vec<T> {
+fn clip<T: Ranged>(
+    items: &[T],
+    start: usize,
+    end: usize,
+    rebuild: impl Fn(&T, u32, u32) -> T,
+) -> Vec<T> {
     let (start, end) = (start as u32, end as u32);
     items
         .iter()
@@ -727,7 +842,11 @@ fn split_table(table: Table) -> Vec<Block> {
     let mut pieces = Vec::new();
     while rows.peek().is_some() {
         let piece: Vec<_> = rows.by_ref().take(MAX_BLOCK_LINES).collect();
-        pieces.push(Block::Table(Table { align: table.align.clone(), header: header.take(), rows: piece }));
+        pieces.push(Block::Table(Table {
+            align: table.align.clone(),
+            header: header.take(),
+            rows: piece,
+        }));
     }
     pieces
 }
@@ -759,16 +878,36 @@ mod tests {
     #[test]
     fn parses_every_kind_of_block() {
         let doc = Document::parse(SAMPLE);
-        assert_eq!(kinds(&doc), ["h", "p", "list", "quote", "table", "hr", "img", "code", "q"]);
-        let Block::Paragraph(inline) = &*doc.blocks()[1] else { panic!() };
+        assert_eq!(
+            kinds(&doc),
+            ["h", "p", "list", "quote", "table", "hr", "img", "code", "q"]
+        );
+        let Block::Paragraph(inline) = &*doc.blocks()[1] else {
+            panic!()
+        };
         assert_eq!(&*inline.text, "Some bold and it with code and a link.");
         let styled = |s: &Span| (&inline.text[s.start as usize..s.end as usize], s.style);
         let spans: Vec<_> = inline.spans.iter().map(styled).collect();
-        assert_eq!(spans, [("bold", Style::BOLD), ("it", Style::ITALIC), ("code", Style::CODE), ("a link", Style::LINK)]);
+        assert_eq!(
+            spans,
+            [
+                ("bold", Style::BOLD),
+                ("it", Style::ITALIC),
+                ("code", Style::CODE),
+                ("a link", Style::LINK)
+            ]
+        );
         assert_eq!(inline.links, ["https://x.y"]);
-        let Block::Question(q) = &*doc.blocks()[8] else { panic!() };
-        assert_eq!((q.question.as_str(), q.options.clone()), ("Which one?", vec!["Red".to_string(), "Blue".to_string()]));
-        let Block::List(list) = &*doc.blocks()[2] else { panic!() };
+        let Block::Question(q) = &*doc.blocks()[8] else {
+            panic!()
+        };
+        assert_eq!(
+            (q.question.as_str(), q.options.clone()),
+            ("Which one?", vec!["Red".to_string(), "Blue".to_string()])
+        );
+        let Block::List(list) = &*doc.blocks()[2] else {
+            panic!()
+        };
         assert_eq!(list.items[1].task, Some(true));
     }
 
@@ -807,7 +946,9 @@ mod tests {
         doc.push("```\n\nAfter.");
         assert_eq!(kinds(&doc), ["p", "code", "code", "code", "p"]);
         assert!(Arc::ptr_eq(&first_piece, &doc.blocks()[1]));
-        let Block::Code(last) = &*doc.blocks()[3] else { panic!() };
+        let Block::Code(last) = &*doc.blocks()[3] else {
+            panic!()
+        };
         assert_eq!((last.first_line, last.text.lines().count()), (400, 50));
         assert!(last.spans.iter().any(|t| t.kind == TokenKind::Comment));
         let whole = Document::parse(doc.text());
@@ -817,7 +958,9 @@ mod tests {
     #[test]
     fn a_half_written_closing_fence_is_not_shown_as_code() {
         let mut doc = Document::parse("```\nline\n``");
-        let Block::Code(code) = &*doc.blocks()[0] else { panic!() };
+        let Block::Code(code) = &*doc.blocks()[0] else {
+            panic!()
+        };
         assert_eq!(&*code.text, "line\n");
         doc.push("`\nafter");
         assert_eq!(kinds(&doc), ["code", "p"]);
@@ -827,7 +970,14 @@ mod tests {
     fn a_long_list_is_split_and_keeps_its_numbering() {
         let text: String = (1..=450).map(|i| format!("{i}. item\n")).collect();
         let doc = Document::parse(&text);
-        let starts: Vec<_> = doc.blocks().iter().map(|b| match &**b { Block::List(l) => l.start, _ => None }).collect();
+        let starts: Vec<_> = doc
+            .blocks()
+            .iter()
+            .map(|b| match &**b {
+                Block::List(l) => l.start,
+                _ => None,
+            })
+            .collect();
         assert_eq!(starts, [Some(1), Some(201), Some(401)]);
     }
 
@@ -835,7 +985,9 @@ mod tests {
     fn reference_links_resolve_across_finished_blocks() {
         let mut doc = Document::parse("[site]: https://example.com\n\nSee ");
         doc.push("[the site][site].");
-        let Block::Paragraph(inline) = &*doc.blocks()[0] else { panic!() };
+        let Block::Paragraph(inline) = &*doc.blocks()[0] else {
+            panic!()
+        };
         assert_eq!(inline.links, ["https://example.com"]);
     }
 }

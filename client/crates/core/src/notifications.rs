@@ -22,8 +22,16 @@ const CATCH_UP: usize = 100;
 
 /// Passes a notification on when the app has not been told about it in this status.
 /// `revision`: when the reading that brought it began (a list read later must win over it).
-pub(crate) fn tell_once(store: &Store, events: &EventSink, notification: Notification, revision: Revision) {
-    let notification = Notification { revision, ..notification };
+pub(crate) fn tell_once(
+    store: &Store,
+    events: &EventSink,
+    notification: Notification,
+    revision: Revision,
+) {
+    let notification = Notification {
+        revision,
+        ..notification
+    };
     match store.note_notification(&notification.id, notification.status.as_str()) {
         Ok(true) => events.as_ref()(Event::Notification(notification)),
         Ok(false) => {}
@@ -37,14 +45,23 @@ pub(crate) fn tell_once(store: &Store, events: &EventSink, notification: Notific
 /// Reads the server's newest notifications and tells the app the new ones and the changed ones.
 pub(crate) async fn catch_up(http: &Http, store: &Store, events: &EventSink) -> Result<()> {
     let revision = revision::next();
-    let answer: Value = http.get(&format!("/api/notifications?status=all&limit={CATCH_UP}")).await?;
-    let mut items: Vec<Notification> =
-        answer.get("items").and_then(Value::as_array).map(|list| list.iter().map(notification).collect()).unwrap_or_default();
+    let answer: Value = http
+        .get(&format!("/api/notifications?status=all&limit={CATCH_UP}"))
+        .await?;
+    let mut items: Vec<Notification> = answer
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().map(notification).collect())
+        .unwrap_or_default();
     items.reverse();
     let (store, events) = (store.clone(), events.clone());
-    tokio::task::spawn_blocking(move || items.into_iter().for_each(|n| tell_once(&store, &events, n, revision)))
-        .await
-        .map_err(|e| crate::error::Error::Store(e.to_string()))
+    tokio::task::spawn_blocking(move || {
+        items
+            .into_iter()
+            .for_each(|n| tell_once(&store, &events, n, revision))
+    })
+    .await
+    .map_err(|e| crate::error::Error::Store(e.to_string()))
 }
 
 pub(crate) fn spawn_catch_up(http: Http, store: Store, events: EventSink) {
@@ -69,7 +86,12 @@ pub(crate) struct Poller {
 }
 
 impl Poller {
-    pub(crate) fn new(http: Http, store: Store, events: EventSink, intervals: PollIntervals) -> Arc<Self> {
+    pub(crate) fn new(
+        http: Http,
+        store: Store,
+        events: EventSink,
+        intervals: PollIntervals,
+    ) -> Arc<Self> {
         Arc::new(Self {
             http,
             store,
@@ -93,7 +115,11 @@ impl Poller {
     }
 
     fn interval(&self) -> Duration {
-        if self.power_saving.load(Ordering::SeqCst) { self.intervals.power_saving } else { self.intervals.normal }
+        if self.power_saving.load(Ordering::SeqCst) {
+            self.intervals.power_saving
+        } else {
+            self.intervals.normal
+        }
     }
 
     pub(crate) async fn run(self: Arc<Self>) {
@@ -122,10 +148,13 @@ impl Poller {
     /// Passes events on: notifications once, the link's state to the poll, and a catch-up when the link comes up.
     fn handle(&self, event: Event) {
         match event {
-            Event::Notification(notification) => tell_once(&self.store, &self.events, notification, revision::next()),
+            Event::Notification(notification) => {
+                tell_once(&self.store, &self.events, notification, revision::next())
+            }
             Event::Connection(state) => {
                 let up = state == ConnectionState::Online;
-                self.link_up.send_if_modified(|current| std::mem::replace(current, up) != up);
+                self.link_up
+                    .send_if_modified(|current| std::mem::replace(current, up) != up);
                 self.events.as_ref()(Event::Connection(state));
                 if up && tokio::runtime::Handle::try_current().is_ok() {
                     spawn_catch_up(self.http.clone(), self.store.clone(), self.events.clone());

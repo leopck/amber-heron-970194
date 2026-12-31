@@ -33,7 +33,9 @@ pub const MAX_SCREEN_SIDE: u32 = 8192;
 /// Checks a screen size someone announced.
 pub fn check_screen_size(width: u32, height: u32) -> Result<()> {
     if width == 0 || height == 0 || width > MAX_SCREEN_SIDE || height > MAX_SCREEN_SIDE {
-        return Err(Error::Image(format!("a {width}x{height} screen is not accepted (at most {MAX_SCREEN_SIDE} per side)")));
+        return Err(Error::Image(format!(
+            "a {width}x{height} screen is not accepted (at most {MAX_SCREEN_SIDE} per side)"
+        )));
     }
     Ok(())
 }
@@ -43,8 +45,15 @@ impl ScreenImage {
     pub fn new(width: u32, height: u32) -> Result<Self> {
         check_screen_size(width, height)?;
         let mut bgra = vec![0; width as usize * height as usize * 4];
-        bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|pixel| pixel[3] = 255);
-        Ok(Self { width, height, bgra })
+        bgra.as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .for_each(|pixel| pixel[3] = 255);
+        Ok(Self {
+            width,
+            height,
+            bgra,
+        })
     }
 
     pub fn width(&self) -> u32 {
@@ -68,8 +77,14 @@ impl ScreenImage {
 
     /// Draws rectangles decoded by [`decode_all`] (which can run without holding the image).
     pub(crate) fn draw_all(&mut self, decoded: &[(Rect, Vec<u8>)]) -> Result<Vec<Rect>> {
-        if let Some((rect, _)) = decoded.iter().find(|(rect, _)| rect.right() > self.width || rect.bottom() > self.height) {
-            return Err(Error::Image(format!("{rect:?} lies outside the {}x{} screen", self.width, self.height)));
+        if let Some((rect, _)) = decoded
+            .iter()
+            .find(|(rect, _)| rect.right() > self.width || rect.bottom() > self.height)
+        {
+            return Err(Error::Image(format!(
+                "{rect:?} lies outside the {}x{} screen",
+                self.width, self.height
+            )));
         }
         for (rect, pixels) in decoded {
             self.draw(rect, pixels);
@@ -99,11 +114,24 @@ impl ScreenImage {
 
 /// Decodes rectangles for a `width` x `height` screen. Every rectangle must lie inside it and its JPEG must say
 /// exactly its size: both are checked before any pixel is decoded.
-pub(crate) fn decode_all(rects: &[EncodedRect], width: u32, height: u32) -> Result<Vec<(Rect, Vec<u8>)>> {
-    if let Some(outside) = rects.iter().find(|r| r.rect.is_empty() || r.rect.right() > width || r.rect.bottom() > height) {
-        return Err(Error::Image(format!("{:?} lies outside the {width}x{height} screen", outside.rect)));
+pub(crate) fn decode_all(
+    rects: &[EncodedRect],
+    width: u32,
+    height: u32,
+) -> Result<Vec<(Rect, Vec<u8>)>> {
+    if let Some(outside) = rects
+        .iter()
+        .find(|r| r.rect.is_empty() || r.rect.right() > width || r.rect.bottom() > height)
+    {
+        return Err(Error::Image(format!(
+            "{:?} lies outside the {width}x{height} screen",
+            outside.rect
+        )));
     }
-    rects.par_iter().map(|encoded| Ok((encoded.rect, decode_jpeg_bgra(&encoded.jpeg, encoded.rect)?))).collect()
+    rects
+        .par_iter()
+        .map(|encoded| Ok((encoded.rect, decode_jpeg_bgra(&encoded.jpeg, encoded.rect)?)))
+        .collect()
 }
 
 fn decode_jpeg_bgra(jpeg: &[u8], rect: Rect) -> Result<Vec<u8>> {
@@ -112,14 +140,25 @@ fn decode_jpeg_bgra(jpeg: &[u8], rect: Rect) -> Result<Vec<u8>> {
         .set_max_width(rect.w as usize)
         .set_max_height(rect.h as usize);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg), options);
-    decoder.decode_headers().map_err(|e| Error::Image(format!("broken JPEG: {e:?}")))?;
-    let (width, height) = decoder.dimensions().ok_or_else(|| Error::Image("JPEG without a size".into()))?;
+    decoder
+        .decode_headers()
+        .map_err(|e| Error::Image(format!("broken JPEG: {e:?}")))?;
+    let (width, height) = decoder
+        .dimensions()
+        .ok_or_else(|| Error::Image("JPEG without a size".into()))?;
     if (width as u32, height as u32) != (rect.w, rect.h) {
-        return Err(Error::Image(format!("a {width}x{height} JPEG was sent for {rect:?}")));
+        return Err(Error::Image(format!(
+            "a {width}x{height} JPEG was sent for {rect:?}"
+        )));
     }
-    let pixels = decoder.decode().map_err(|e| Error::Image(format!("broken JPEG: {e:?}")))?;
+    let pixels = decoder
+        .decode()
+        .map_err(|e| Error::Image(format!("broken JPEG: {e:?}")))?;
     if pixels.len() != rect.w as usize * rect.h as usize * 4 {
-        return Err(Error::Image(format!("the JPEG for {rect:?} decoded to {} bytes", pixels.len())));
+        return Err(Error::Image(format!(
+            "the JPEG for {rect:?} decoded to {} bytes",
+            pixels.len()
+        )));
     }
     Ok(pixels)
 }
@@ -147,7 +186,13 @@ mod tests {
 
     fn valid_frame() -> Vec<u8> {
         let pixels: Vec<u8> = (0..200 * 130 * 4).map(|i| (i * 7 % 251) as u8).collect();
-        let frame = Frame { width: 200, height: 130, stride: 800, bgra: &pixels, dirty: None };
+        let frame = Frame {
+            width: 200,
+            height: 130,
+            stride: 800,
+            bgra: &pixels,
+            dirty: None,
+        };
         let rects = ScreenEncoder::new(70).encode(&frame).unwrap().unwrap();
         write_picture_frame(1, 1, &rects)
     }
@@ -194,15 +239,27 @@ mod tests {
     #[test]
     fn refuses_a_jpeg_larger_than_its_rectangle_before_decoding_it() {
         let pixels = vec![200u8; 640 * 480 * 4];
-        let big = Frame { width: 640, height: 480, stride: 640 * 4, bgra: &pixels, dirty: None };
+        let big = Frame {
+            width: 640,
+            height: 480,
+            stride: 640 * 4,
+            bgra: &pixels,
+            dirty: None,
+        };
         let jpeg = crate::screen::encode_picture(&big, 640, 50).unwrap().jpeg;
-        let lie = [EncodedRect { rect: Rect::new(0, 0, 8, 8), jpeg }];
+        let lie = [EncodedRect {
+            rect: Rect::new(0, 0, 8, 8),
+            jpeg,
+        }];
         assert!(matches!(decode_all(&lie, 64, 64), Err(Error::Image(_))));
     }
 
     #[test]
     fn refuses_announced_screens_too_large_to_hold() {
-        assert!(matches!(ScreenImage::new(60_000, 60_000), Err(Error::Image(_))));
+        assert!(matches!(
+            ScreenImage::new(60_000, 60_000),
+            Err(Error::Image(_))
+        ));
         assert!(matches!(ScreenImage::new(0, 10), Err(Error::Image(_))));
         assert!(ScreenImage::new(MAX_SCREEN_SIDE, 16).is_ok());
     }
@@ -212,27 +269,59 @@ mod tests {
         let (width, height) = (300u32, 140u32);
         let mut pixels = vec![0u8; (width * height * 4) as usize];
         for (index, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let shade = if (index as u32 % width) < 150 { 40 } else { 200 };
+            let shade = if (index as u32 % width) < 150 {
+                40
+            } else {
+                200
+            };
             pixel.copy_from_slice(&[shade, shade, shade, 255]);
         }
-        let frame = Frame { width, height, stride: width as usize * 4, bgra: &pixels, dirty: None };
+        let frame = Frame {
+            width,
+            height,
+            stride: width as usize * 4,
+            bgra: &pixels,
+            dirty: None,
+        };
         let rects = ScreenEncoder::new(95).encode(&frame).unwrap().unwrap();
         let mut image = ScreenImage::new(width, height).unwrap();
         let changed = image.apply(&rects).unwrap();
         assert_eq!(changed.len(), rects.len());
-        let worst = image.bgra().iter().zip(&pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        let worst = image
+            .bgra()
+            .iter()
+            .zip(&pixels)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
         assert!(worst <= 12, "JPEG error too large: {worst}");
     }
 
     #[test]
     fn refuses_a_rectangle_outside_the_screen_without_drawing_anything() {
         let pixels = vec![255u8; 64 * 64 * 4];
-        let frame = Frame { width: 64, height: 64, stride: 256, bgra: &pixels, dirty: None };
+        let frame = Frame {
+            width: 64,
+            height: 64,
+            stride: 256,
+            bgra: &pixels,
+            dirty: None,
+        };
         let mut rects = ScreenEncoder::new(80).encode(&frame).unwrap().unwrap();
         let mut image = ScreenImage::new(32, 32).unwrap();
         assert!(matches!(image.apply(&rects), Err(Error::Image(_))));
         rects[0].jpeg.truncate(20);
-        assert!(matches!(ScreenImage::new(64, 64).unwrap().apply(&rects), Err(Error::Image(_))));
-        assert!(image.bgra().as_chunks::<4>().0.iter().all(|p| *p == [0, 0, 0, 255]));
+        assert!(matches!(
+            ScreenImage::new(64, 64).unwrap().apply(&rects),
+            Err(Error::Image(_))
+        ));
+        assert!(
+            image
+                .bgra()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [0, 0, 0, 255])
+        );
     }
 }

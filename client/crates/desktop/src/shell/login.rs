@@ -42,6 +42,9 @@ pub enum LoginError {
     /// Cloudflare Access stands in front of the server; log in there first.
     #[error("This server is behind Cloudflare Access; log in there first.")]
     NeedsAccessLogin(Url),
+    /// Cloudflare's browser check stops the app; `app_key_sent`: although an app key was sent.
+    #[error("{}", Error::CloudflareChallenge { app_key_sent: *app_key_sent })]
+    CloudflareChallenge { app_key_sent: bool },
     #[error("The server cannot be reached: {0}")]
     Unreachable(String),
     #[error("{0}")]
@@ -54,6 +57,7 @@ impl From<Error> for LoginError {
             Error::Server { status: UNAUTHORIZED, .. } => LoginError::WrongPassword,
             Error::Server { message, .. } => LoginError::Refused(message),
             Error::NeedsAccessLogin(url) => LoginError::NeedsAccessLogin(url),
+            Error::CloudflareChallenge { app_key_sent } => LoginError::CloudflareChallenge { app_key_sent },
             Error::Network(message) => LoginError::Unreachable(message),
             other => LoginError::Refused(other.to_string()),
         }
@@ -90,6 +94,11 @@ pub async fn restore(client: &Client) -> Result<Restored, LoginError> {
         Err(Error::Network(_)) => Ok(Restored::Unchecked),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Keeps `key` as the server's app key (`None` or blank forgets it), for Cloudflare's browser check.
+pub async fn set_app_key(client: &Client, key: Option<&str>) -> Result<(), LoginError> {
+    Ok(client.set_app_key(key).await?)
 }
 
 /// Signs out here and on the server, and forgets the local copy and the saved login.

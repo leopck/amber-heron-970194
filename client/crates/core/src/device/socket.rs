@@ -53,6 +53,8 @@ enum Ended {
     Lost(String),
     /// Cloudflare Access wants a login: try again with the next Access cookie.
     NeedsAccess,
+    /// Cloudflare's browser check: try again with another app key, or rarely.
+    Challenged,
     /// The server closed the connection instead of answering the upgrade.
     HungUp(String),
     /// The server answered the upgrade with plain HTTP (an older server without the device link, a page, a
@@ -91,12 +93,24 @@ struct Shared {
 
 impl DeviceSocket {
     /// Starts the connection loop on `runtime`.
-    pub(crate) fn start(server: Url, device: DeviceInfo, credentials: Arc<Credentials>, events: EventSink, runtime: Handle) -> Self {
+    pub(crate) fn start(
+        server: Url,
+        device: DeviceInfo,
+        credentials: Arc<Credentials>,
+        events: EventSink,
+        runtime: Handle,
+    ) -> Self {
         let outbox = Outbox::default();
         let device = Arc::new(Mutex::new(device));
         let stop = Arc::new(PendingStop::load(credentials.clone()));
         let shared = Arc::new(Shared {
-            hosting: Hosting::new(outbox.clone(), events.clone(), runtime.clone(), device.clone(), stop.clone()),
+            hosting: Hosting::new(
+                outbox.clone(),
+                events.clone(),
+                runtime.clone(),
+                device.clone(),
+                stop.clone(),
+            ),
             stop,
             viewing: Viewing::new(outbox.clone(), events.clone(), runtime.clone()),
             server,
@@ -161,7 +175,9 @@ impl DeviceSocket {
     /// A handle a [`crate::DeviceHost`] can keep to stop the agents itself (Esc twice, real input), without keeping
     /// the client alive.
     pub(crate) fn agent_stopper(&self) -> AgentStopper {
-        AgentStopper { shared: Arc::downgrade(&self.shared) }
+        AgentStopper {
+            shared: Arc::downgrade(&self.shared),
+        }
     }
 
     /// Ends a session on this device (the indicator's "Stop").
@@ -190,7 +206,10 @@ impl DeviceSocket {
         let req = self.next_req();
         let (sender, answer) = oneshot::channel();
         lock(&self.shared.opens).insert(req, (device.to_string(), sender));
-        let sent = self.shared.outbox.send_json(&json!({"t": "open", "req": req, "device": device, "control": control}));
+        let sent = self
+            .shared
+            .outbox
+            .send_json(&json!({"t": "open", "req": req, "device": device, "control": control}));
         let result = match sent {
             Ok(()) => wait_answer(answer, OPEN_TIMEOUT).await,
             Err(e) => Err(e),
@@ -199,7 +218,13 @@ impl DeviceSocket {
         result
     }
 
-    pub(crate) async fn assist_start(&self, device: &str, account: Option<&str>, model: Option<&str>, text: &str) -> Result<String> {
+    pub(crate) async fn assist_start(
+        &self,
+        device: &str,
+        account: Option<&str>,
+        model: Option<&str>,
+        text: &str,
+    ) -> Result<String> {
         let req = self.next_req();
         let (sender, answer) = oneshot::channel();
         lock(&self.shared.assists).insert(req, sender);
@@ -213,18 +238,26 @@ impl DeviceSocket {
     }
 
     pub(crate) fn assist_say(&self, assist: &str, text: &str) -> Result<()> {
-        self.shared.outbox.send_json(&json!({"t": "assist.say", "assist": assist, "text": text}))
+        self.shared
+            .outbox
+            .send_json(&json!({"t": "assist.say", "assist": assist, "text": text}))
     }
 
     pub(crate) fn assist_stop(&self, assist: &str) -> Result<()> {
-        self.shared.outbox.send_json(&json!({"t": "assist.stop", "assist": assist}))
+        self.shared
+            .outbox
+            .send_json(&json!({"t": "assist.stop", "assist": assist}))
     }
-
 }
 
 impl Shared {
     fn end_viewer_sessions(&self) {
-        for session in self.hosting.sessions().iter().filter(|s| s.kind != crate::host::SessionKind::Agent) {
+        for session in self
+            .hosting
+            .sessions()
+            .iter()
+            .filter(|s| s.kind != crate::host::SessionKind::Agent)
+        {
             if let Err(e) = self.hosting.end_session(session.id) {
                 log::info!("session {} ended here only ({e})", session.id);
             }
@@ -287,7 +320,7 @@ async fn wait_answer<T>(answer: oneshot::Receiver<Result<T>>, limit: Duration) -
 async fn run(shared: Arc<Shared>) {
     let mut signed_in = shared.credentials.watch_signed_in();
     let mut enabled = shared.enabled.subscribe();
-    let mut access = shared.credentials.watch_access();
+    let mut access = shared.credentials.watch_changes();
     let mut failures = 0u32;
     let mut hang_ups = 0u32;
     loop {
@@ -316,7 +349,11 @@ async fn run(shared: Arc<Shared>) {
             _ = signed_in.changed() => Ended::Lost("signed out".into()),
         };
         disconnected(&shared);
-        hang_ups = if matches!(ended, Ended::HungUp(_)) { hang_ups + 1 } else { 0 };
+        hang_ups = if matches!(ended, Ended::HungUp(_)) {
+            hang_ups + 1
+        } else {
+            0
+        };
         let ended = match ended {
             Ended::HungUp(reason) if hang_ups >= HANG_UPS_TO_GIVE_UP => Ended::Unavailable(reason),
             other => other,
@@ -330,6 +367,15 @@ async fn run(shared: Arc<Shared>) {
             // A cookie handed over since the attempt started counts: `changed` then returns at once.
             Ended::NeedsAccess => {
                 tokio::select! {
+                    _ = access.changed() => {}
+                    _ = enabled.changed() => {}
+                    _ = signed_in.changed() => {}
+                }
+                continue;
+            }
+            Ended::Challenged => {
+                tokio::select! {
+                    _ = tokio::time::sleep(UNAVAILABLE_RETRY) => {}
                     _ = access.changed() => {}
                     _ = enabled.changed() => {}
                     _ = signed_in.changed() => {}
@@ -404,10 +450,15 @@ async fn say_push_null(shared: &Shared, cookie: String) -> Result<()> {
         device.push = PushRegistration::Clear;
         protocol::hello(&device)
     };
-    socket.send(Message::text(hello.to_string())).await.map_err(|e| Error::Network(e.to_string()))?;
+    socket
+        .send(Message::text(hello.to_string()))
+        .await
+        .map_err(|e| Error::Network(e.to_string()))?;
     while let Some(message) = socket.next().await {
         match message.map_err(|e| Error::Network(e.to_string()))? {
-            Message::Text(text) if matches!(protocol::parse_incoming(&text), Incoming::Welcome { .. }) => {
+            Message::Text(text)
+                if matches!(protocol::parse_incoming(&text), Incoming::Welcome { .. }) =>
+            {
                 let _ = socket.close(None).await;
                 return Ok(());
             }
@@ -415,7 +466,9 @@ async fn say_push_null(shared: &Shared, cookie: String) -> Result<()> {
             _ => {}
         }
     }
-    Err(Error::Network("the connection closed before welcome".into()))
+    Err(Error::Network(
+        "the connection closed before welcome".into(),
+    ))
 }
 
 /// Handles a close code after which the client does not reconnect by itself. Returns whether it was one.
@@ -440,7 +493,9 @@ fn stay_away(shared: &Shared, code: u16, reason: String) -> bool {
 }
 
 fn backoff(failures: u32) -> Duration {
-    let base = FIRST_RETRY.saturating_mul(1u32 << failures.min(8)).min(MAX_RETRY);
+    let base = FIRST_RETRY
+        .saturating_mul(1u32 << failures.min(8))
+        .min(MAX_RETRY);
     base.mul_f64(rand::rng().random_range(0.8..1.2))
 }
 
@@ -464,33 +519,66 @@ trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 async fn open_stream(url: &Url) -> Result<Box<dyn Io>> {
-    let host = url.host_str().ok_or_else(|| Error::Protocol("the server address has no host".into()))?.to_string();
+    let host = url
+        .host_str()
+        .ok_or_else(|| Error::Protocol("the server address has no host".into()))?
+        .to_string();
     let port = url.port_or_known_default().unwrap_or(443);
     let tcp = TcpStream::connect((host.as_str(), port)).await?;
     tcp.set_nodelay(true)?;
     if url.scheme() != "wss" {
         return Ok(Box::new(tcp));
     }
-    let name = rustls::pki_types::ServerName::try_from(host).map_err(|e| Error::Network(e.to_string()))?;
-    let tls = tokio_rustls::TlsConnector::from(tls::websocket_config()).connect(name, tcp).await?;
+    let name =
+        rustls::pki_types::ServerName::try_from(host).map_err(|e| Error::Network(e.to_string()))?;
+    let tls = tokio_rustls::TlsConnector::from(tls::websocket_config())
+        .connect(name, tcp)
+        .await?;
     Ok(Box::new(tls))
 }
 
 fn socket_url(server: &Url) -> Result<Url> {
-    let mut url = server.join("/device/ws").map_err(|e| Error::Protocol(e.to_string()))?;
-    let scheme = if server.scheme() == "https" { "wss" } else { "ws" };
-    url.set_scheme(scheme).map_err(|()| Error::Protocol("cannot make a WebSocket address".into()))?;
+    let mut url = server
+        .join("/device/ws")
+        .map_err(|e| Error::Protocol(e.to_string()))?;
+    let scheme = if server.scheme() == "https" {
+        "wss"
+    } else {
+        "ws"
+    };
+    url.set_scheme(scheme)
+        .map_err(|()| Error::Protocol("cannot make a WebSocket address".into()))?;
     Ok(url)
 }
 
-async fn handshake(shared: &Shared, cookie: Option<String>) -> Result<tokio_tungstenite::WebSocketStream<Box<dyn Io>>> {
+async fn handshake(
+    shared: &Shared,
+    cookie: Option<String>,
+) -> Result<tokio_tungstenite::WebSocketStream<Box<dyn Io>>> {
     let url = socket_url(&shared.server)?;
     let stream = open_stream(&url).await?;
-    let mut request = url.as_str().into_client_request().map_err(|e| Error::Protocol(e.to_string()))?;
+    let mut request = url
+        .as_str()
+        .into_client_request()
+        .map_err(|e| Error::Protocol(e.to_string()))?;
     if let Some(cookie) = cookie {
-        request.headers_mut().insert(COOKIE, cookie.parse().map_err(|_| Error::Protocol("bad cookie".into()))?);
+        request.headers_mut().insert(
+            COOKIE,
+            cookie
+                .parse()
+                .map_err(|_| Error::Protocol("bad cookie".into()))?,
+        );
     }
-    let config = tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(MAX_FRAME_BYTES));
+    if let Some(key) = shared.credentials.app_key_for(&url) {
+        let value = key.parse().map_err(|_| {
+            Error::Protocol("the app key has characters a header cannot carry".into())
+        })?;
+        request
+            .headers_mut()
+            .insert(crate::net::http::APP_KEY_HEADER, value);
+    }
+    let config =
+        tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(MAX_FRAME_BYTES));
     match tokio_tungstenite::client_async_with_config(request, stream, Some(config)).await {
         Ok((socket, _)) => Ok(socket),
         Err(tungstenite::Error::Http(response)) => Err(refused_upgrade(shared, &url, &response)),
@@ -505,8 +593,13 @@ fn is_hang_up(error: &tungstenite::Error) -> bool {
     use std::io::ErrorKind;
     match error {
         tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed => true,
-        tungstenite::Error::Protocol(tungstenite::error::ProtocolError::HandshakeIncomplete) => true,
-        tungstenite::Error::Io(e) => matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe),
+        tungstenite::Error::Protocol(tungstenite::error::ProtocolError::HandshakeIncomplete) => {
+            true
+        }
+        tungstenite::Error::Io(e) => matches!(
+            e.kind(),
+            ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+        ),
         _ => false,
     }
 }
@@ -524,16 +617,42 @@ fn unavailable_reason(status: u16, message: &str) -> String {
     let message = message.trim();
     match status {
         404 | 200 => format!("This server has no device link (it answered {status})"),
-        _ if message.is_empty() || message.starts_with('<') => format!("The server refused the device link ({status})"),
+        _ if message.is_empty() || message.starts_with('<') => {
+            format!("The server refused the device link ({status})")
+        }
         _ => format!("The server refused the device link ({status}): {message}"),
     }
 }
 
-fn refused_upgrade(shared: &Shared, url: &Url, response: &tungstenite::http::Response<Option<Vec<u8>>>) -> Error {
+fn refused_upgrade(
+    shared: &Shared,
+    url: &Url,
+    response: &tungstenite::http::Response<Option<Vec<u8>>>,
+) -> Error {
     let status = response.status();
-    let location = response.headers().get(LOCATION).and_then(|v| v.to_str().ok()).and_then(|l| url.join(l).ok());
-    if let Some(target) = location.filter(|l| l.host_str().is_some_and(|h| h.ends_with(".cloudflareaccess.com"))) {
-        emit(shared, ConnectionState::NeedsAccessLogin { url: target.clone() });
+    if crate::net::http::is_challenge(response.headers()) {
+        let app_key_sent = shared.credentials.app_key_for(url).is_some();
+        emit(
+            shared,
+            ConnectionState::CloudflareChallenge { app_key_sent },
+        );
+        return Error::CloudflareChallenge { app_key_sent };
+    }
+    let location = response
+        .headers()
+        .get(LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|l| url.join(l).ok());
+    if let Some(target) = location.filter(|l| {
+        l.host_str()
+            .is_some_and(|h| h.ends_with(".cloudflareaccess.com"))
+    }) {
+        emit(
+            shared,
+            ConnectionState::NeedsAccessLogin {
+                url: target.clone(),
+            },
+        );
         return Error::NeedsAccessLogin(target);
     }
     if status.as_u16() == 401 {
@@ -541,14 +660,27 @@ fn refused_upgrade(shared: &Shared, url: &Url, response: &tungstenite::http::Res
         // close code 4401 on an open socket) tells for certain; until then the main connection retries.
         return Error::SignedOut;
     }
-    let body = response.body().as_deref().map(String::from_utf8_lossy).unwrap_or_default();
-    Error::Server { status: status.as_u16(), message: body.chars().take(200).collect() }
+    let body = response
+        .body()
+        .as_deref()
+        .map(String::from_utf8_lossy)
+        .unwrap_or_default();
+    Error::Server {
+        status: status.as_u16(),
+        message: body.chars().take(200).collect(),
+    }
 }
 
 async fn connect_and_serve(shared: &Arc<Shared>, failures: &mut u32) -> Ended {
-    let socket = match tokio::time::timeout(CONNECT_TIMEOUT, handshake(shared, shared.credentials.header())).await {
+    let socket = match tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        handshake(shared, shared.credentials.header()),
+    )
+    .await
+    {
         Err(_) => return Ended::Lost("the server did not answer".into()),
         Ok(Err(Error::NeedsAccessLogin(_))) => return Ended::NeedsAccess,
+        Ok(Err(Error::CloudflareChallenge { .. })) => return Ended::Challenged,
         Ok(Err(Error::Refused(reason))) => return Ended::HungUp(reason),
         Ok(Err(Error::Server { status, message })) if !is_temporary(status) => {
             return Ended::Unavailable(unavailable_reason(status, &message));
@@ -608,7 +740,10 @@ async fn connect_and_serve(shared: &Arc<Shared>, failures: &mut u32) -> Ended {
 fn closed(frame: Option<CloseFrame>) -> Ended {
     match frame {
         Some(frame) => match frame.code {
-            CloseCode::Library(code) => Ended::Closed { code, reason: frame.reason.to_string() },
+            CloseCode::Library(code) => Ended::Closed {
+                code,
+                reason: frame.reason.to_string(),
+            },
             other => Ended::Lost(format!("closed ({})", u16::from(other))),
         },
         None => Ended::Lost("closed".into()),
@@ -619,16 +754,30 @@ fn closed(frame: Option<CloseFrame>) -> Ended {
 fn on_text(shared: &Shared, text: &str) -> bool {
     let events = &shared.events;
     match protocol::parse_incoming(text) {
-        Incoming::Welcome { devices, device_control } => {
-            shared.device_control.store(device_control, Ordering::SeqCst);
+        Incoming::Welcome {
+            devices,
+            device_control,
+        } => {
+            shared
+                .device_control
+                .store(device_control, Ordering::SeqCst);
             emit(shared, ConnectionState::Online);
             set_devices(shared, devices);
             return true;
         }
         Incoming::Devices(devices) => set_devices(shared, devices),
         Incoming::Notification(notification) => events.as_ref()(Event::Notification(notification)),
-        Incoming::SessionRequest { session, from, control } => shared.hosting.on_request(session, from, control),
-        Incoming::SessionOpened { req, session, control, screen } => on_opened(shared, req, session, control, screen),
+        Incoming::SessionRequest {
+            session,
+            from,
+            control,
+        } => shared.hosting.on_request(session, from, control),
+        Incoming::SessionOpened {
+            req,
+            session,
+            control,
+            screen,
+        } => on_opened(shared, req, session, control, screen),
         Incoming::SessionRefused { req, reason } => {
             if let Some((_, sender)) = lock(&shared.opens).remove(&req) {
                 let _ = sender.send(Err(Error::Refused(reason)));
@@ -658,12 +807,16 @@ fn set_devices(shared: &Shared, devices: Vec<Device>) {
 fn on_opened(shared: &Shared, req: u32, session: u32, control: bool, screen: ScreenSize) {
     let Some((device, sender)) = lock(&shared.opens).remove(&req) else {
         // Nobody waits any more (timed out): end it.
-        let _ = shared.outbox.send_json(&json!({"t": "session.close", "session": session}));
+        let _ = shared
+            .outbox
+            .send_json(&json!({"t": "session.close", "session": session}));
         return;
     };
     let opened = shared.viewing.open(device, session, control, screen);
     if opened.is_err() {
-        let _ = shared.outbox.send_json(&json!({"t": "session.close", "session": session}));
+        let _ = shared
+            .outbox
+            .send_json(&json!({"t": "session.close", "session": session}));
     }
     if let Err(Ok(remote)) = sender.send(opened) {
         remote.close();
@@ -675,7 +828,11 @@ fn on_assist(shared: &Shared, req: Option<u32>, assist: Option<String>, event: A
     if let Some(sender) = waiting {
         let answer = match (&assist, &event) {
             (Some(id), AssistEvent::Started { .. }) => Ok(id.clone()),
-            (_, AssistEvent::Stopped { reason }) => Err(Error::Refused(reason.clone().unwrap_or_else(|| "The assistant could not start".into()))),
+            (_, AssistEvent::Stopped { reason }) => Err(Error::Refused(
+                reason
+                    .clone()
+                    .unwrap_or_else(|| "The assistant could not start".into()),
+            )),
             (_, AssistEvent::Error { message }) => Err(Error::Refused(message.clone())),
             _ => Err(Error::Protocol("unexpected first assistant event".into())),
         };
@@ -698,8 +855,18 @@ mod tests {
 
     #[test]
     fn derives_the_socket_address_from_the_server() {
-        assert_eq!(socket_url(&"https://hub.example/".parse().unwrap()).unwrap().as_str(), "wss://hub.example/device/ws");
-        assert_eq!(socket_url(&"http://127.0.0.1:3000".parse().unwrap()).unwrap().as_str(), "ws://127.0.0.1:3000/device/ws");
+        assert_eq!(
+            socket_url(&"https://hub.example/".parse().unwrap())
+                .unwrap()
+                .as_str(),
+            "wss://hub.example/device/ws"
+        );
+        assert_eq!(
+            socket_url(&"http://127.0.0.1:3000".parse().unwrap())
+                .unwrap()
+                .as_str(),
+            "ws://127.0.0.1:3000/device/ws"
+        );
     }
 
     #[test]

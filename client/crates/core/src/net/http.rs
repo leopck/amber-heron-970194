@@ -17,6 +17,8 @@ pub(crate) type EventSink = Arc<dyn Fn(Event) + Send + Sync>;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCESS_HOST_SUFFIX: &str = ".cloudflareaccess.com";
+/// Carries the app key, which a Cloudflare rule of the server's owner lets skip Cloudflare's browser check.
+pub const APP_KEY_HEADER: &str = "X-AgentHub-App-Key";
 
 #[derive(Clone)]
 pub(crate) struct Http {
@@ -34,7 +36,11 @@ struct LeftTheServer(String);
 
 impl std::fmt::Display for LeftTheServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "the server sent the request on to {}; it was not followed", self.0)
+        write!(
+            f,
+            "the server sent the request on to {}; it was not followed",
+            self.0
+        )
     }
 }
 
@@ -43,7 +49,9 @@ impl std::error::Error for LeftTheServer {}
 /// A redirect stays with the server the request went to: the same scheme, host and port, or from http to https on
 /// the same host.
 fn stays_with(started: &Url, target: &Url) -> bool {
-    let upgraded = started.scheme() == "http" && target.scheme() == "https" && started.host_str() == target.host_str();
+    let upgraded = started.scheme() == "http"
+        && target.scheme() == "https"
+        && started.host_str() == target.host_str();
     started.origin() == target.origin() || upgraded
 }
 
@@ -59,12 +67,25 @@ fn sent_elsewhere_or_network(error: reqwest::Error) -> Error {
 }
 
 /// A redirect to Cloudflare Access is not followed: it means a login in a web view is needed.
+/// Cloudflare's browser check ("Just a moment..."), which marks its answer with `cf-mitigated: challenge`.
+pub(crate) fn is_challenge(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get("cf-mitigated")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("challenge"))
+}
+
 fn is_access_login(url: &Url) -> bool {
-    url.host_str().is_some_and(|host| host.ends_with(ACCESS_HOST_SUFFIX))
+    url.host_str()
+        .is_some_and(|host| host.ends_with(ACCESS_HOST_SUFFIX))
 }
 
 impl Http {
-    pub(crate) fn new(server: Url, credentials: Arc<Credentials>, events: EventSink) -> Result<Self> {
+    pub(crate) fn new(
+        server: Url,
+        credentials: Arc<Credentials>,
+        events: EventSink,
+    ) -> Result<Self> {
         let redirects = reqwest::redirect::Policy::custom(|attempt| {
             let started = attempt.previous().first().cloned();
             if is_access_login(attempt.url()) {
@@ -86,7 +107,12 @@ impl Http {
             .tcp_nodelay(true)
             .user_agent(concat!("AgentHub-native/", env!("CARGO_PKG_VERSION")))
             .build()?;
-        Ok(Self { client, server, credentials, events })
+        Ok(Self {
+            client,
+            server,
+            credentials,
+            events,
+        })
     }
 
     pub(crate) fn server(&self) -> &Url {
@@ -99,19 +125,28 @@ impl Http {
 
     /// `path` relative to the server, or an absolute address.
     pub(crate) fn url(&self, path: &str) -> Result<Url> {
-        self.server.join(path).map_err(|e| Error::Protocol(format!("bad address {path:?}: {e}")))
+        self.server
+            .join(path)
+            .map_err(|e| Error::Protocol(format!("bad address {path:?}: {e}")))
     }
 
     fn is_same_origin(&self, url: &Url) -> bool {
         url.origin() == self.server.origin()
     }
 
+    /// The login and the app key go only to the server's own origin (redirects elsewhere are never followed).
     pub(crate) fn request(&self, method: Method, url: &Url) -> RequestBuilder {
-        let builder = self.client.request(method, url.clone());
-        match self.credentials.header().filter(|_| self.is_same_origin(url)) {
-            Some(cookie) => builder.header(COOKIE, cookie),
-            None => builder,
+        let mut builder = self.client.request(method, url.clone());
+        if !self.is_same_origin(url) {
+            return builder;
         }
+        if let Some(cookie) = self.credentials.header() {
+            builder = builder.header(COOKIE, cookie);
+        }
+        if let Some(key) = self.credentials.app_key_for(url) {
+            builder = builder.header(APP_KEY_HEADER, key);
+        }
+        builder
     }
 
     /// Sends a request and turns redirects to Access, a lost login and error answers into errors.
@@ -121,18 +156,38 @@ impl Http {
     }
 
     async fn check(&self, response: reqwest::Response) -> Result<reqwest::Response> {
+        if is_challenge(response.headers()) {
+            let app_key_sent = self.credentials.app_key_for(response.url()).is_some();
+            self.events.as_ref()(Event::Connection(ConnectionState::CloudflareChallenge {
+                app_key_sent,
+            }));
+            return Err(Error::CloudflareChallenge { app_key_sent });
+        }
         let status = response.status();
         if status.is_redirection() {
-            let location = response.headers().get(LOCATION).and_then(|v| v.to_str().ok()).unwrap_or_default();
-            let target = response.url().join(location).map_err(|e| Error::Protocol(e.to_string()))?;
+            let location = response
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            let target = response
+                .url()
+                .join(location)
+                .map_err(|e| Error::Protocol(e.to_string()))?;
             if is_access_login(&target) {
-                self.events.as_ref()(Event::Connection(ConnectionState::NeedsAccessLogin { url: target.clone() }));
+                self.events.as_ref()(Event::Connection(ConnectionState::NeedsAccessLogin {
+                    url: target.clone(),
+                }));
                 return Err(Error::NeedsAccessLogin(target));
             }
             return Err(Error::Protocol(format!("unexpected redirect to {target}")));
         }
         if self.is_same_origin(response.url()) {
-            let cookies = response.headers().get_all(SET_COOKIE).iter().filter_map(|v| v.to_str().ok());
+            let cookies = response
+                .headers()
+                .get_all(SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok());
             self.credentials.absorb_set_cookie(cookies)?;
         }
         if status.is_success() {
@@ -144,7 +199,10 @@ impl Http {
             self.sign_out_locally()?;
             return Err(Error::SignedOut);
         }
-        Err(Error::Server { status: status.as_u16(), message })
+        Err(Error::Server {
+            status: status.as_u16(),
+            message,
+        })
     }
 
     /// Forgets the login; tells the app once.
@@ -155,7 +213,12 @@ impl Http {
         Ok(())
     }
 
-    pub(crate) async fn json<T: DeserializeOwned>(&self, method: Method, path: &str, body: Option<&impl Serialize>) -> Result<T> {
+    pub(crate) async fn json<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&impl Serialize>,
+    ) -> Result<T> {
         let url = self.url(path)?;
         let mut builder = self.request(method, &url);
         if let Some(body) = body {
@@ -169,7 +232,11 @@ impl Http {
         self.json(Method::GET, path, None::<&()>).await
     }
 
-    pub(crate) async fn post<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T> {
+    pub(crate) async fn post<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<T> {
         self.json(Method::POST, path, Some(body)).await
     }
 }
@@ -195,11 +262,26 @@ mod tests {
     #[test]
     fn redirects_stay_with_the_server() {
         let server: url::Url = "http://hub.example:3000/api/auth/login".parse().unwrap();
-        assert!(stays_with(&server, &"http://hub.example:3000/elsewhere".parse().unwrap()));
-        assert!(stays_with(&server, &"https://hub.example/api/auth/login".parse().unwrap()));
-        assert!(!stays_with(&server, &"http://evil.example:3000/".parse().unwrap()));
-        assert!(!stays_with(&server, &"http://hub.example:4000/".parse().unwrap()));
+        assert!(stays_with(
+            &server,
+            &"http://hub.example:3000/elsewhere".parse().unwrap()
+        ));
+        assert!(stays_with(
+            &server,
+            &"https://hub.example/api/auth/login".parse().unwrap()
+        ));
+        assert!(!stays_with(
+            &server,
+            &"http://evil.example:3000/".parse().unwrap()
+        ));
+        assert!(!stays_with(
+            &server,
+            &"http://hub.example:4000/".parse().unwrap()
+        ));
         let secure: url::Url = "https://hub.example/".parse().unwrap();
-        assert!(!stays_with(&secure, &"http://hub.example/".parse().unwrap()), "never down to http");
+        assert!(
+            !stays_with(&secure, &"http://hub.example/".parse().unwrap()),
+            "never down to http"
+        );
     }
 }

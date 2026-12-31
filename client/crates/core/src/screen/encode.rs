@@ -25,7 +25,12 @@ pub struct ScreenEncoder {
 
 impl ScreenEncoder {
     pub fn new(quality: u8) -> Self {
-        Self { quality: quality.clamp(1, 100), width: 0, height: 0, previous: Vec::new() }
+        Self {
+            quality: quality.clamp(1, 100),
+            width: 0,
+            height: 0,
+            previous: Vec::new(),
+        }
     }
 
     /// The next frame is sent whole (the viewer lost pictures, or a new viewer came).
@@ -36,21 +41,33 @@ impl ScreenEncoder {
     /// The rectangles that changed since the last encoded frame; `None` when nothing changed.
     pub fn encode(&mut self, frame: &Frame<'_>) -> Result<Option<Vec<EncodedRect>>> {
         check_frame(frame)?;
-        let whole = self.previous.is_empty() || frame.width != self.width || frame.height != self.height;
+        let whole =
+            self.previous.is_empty() || frame.width != self.width || frame.height != self.height;
         if whole {
             self.width = frame.width;
             self.height = frame.height;
             self.previous = vec![0; frame.width as usize * frame.height as usize * 4];
         }
         let grid = TileGrid::new(frame.width, frame.height);
-        let changed = if whole { vec![true; grid.len()] } else { self.changed_tiles(frame, &grid) };
+        let changed = if whole {
+            vec![true; grid.len()]
+        } else {
+            self.changed_tiles(frame, &grid)
+        };
         let rects = merge_tiles(&grid, &changed);
         if rects.is_empty() {
             return Ok(None);
         }
         let quality = self.quality;
-        let encoded: Result<Vec<EncodedRect>> =
-            rects.par_iter().map(|&rect| Ok(EncodedRect { rect, jpeg: encode_rect(frame, rect, quality)? })).collect();
+        let encoded: Result<Vec<EncodedRect>> = rects
+            .par_iter()
+            .map(|&rect| {
+                Ok(EncodedRect {
+                    rect,
+                    jpeg: encode_rect(frame, rect, quality)?,
+                })
+            })
+            .collect();
         let encoded = encoded?;
         for rect in &rects {
             self.remember(frame, rect);
@@ -71,7 +88,8 @@ impl ScreenEncoder {
     }
 
     fn tile_differs(&self, frame: &Frame<'_>, tile: Rect) -> bool {
-        (tile.y..tile.bottom()).any(|y| frame.row(y, tile.x, tile.w) != self.previous_row(y, tile.x, tile.w))
+        (tile.y..tile.bottom())
+            .any(|y| frame.row(y, tile.x, tile.w) != self.previous_row(y, tile.x, tile.w))
     }
 
     fn previous_row(&self, y: u32, x: u32, w: u32) -> &[u8] {
@@ -82,17 +100,23 @@ impl ScreenEncoder {
     fn remember(&mut self, frame: &Frame<'_>, rect: &Rect) {
         for y in rect.y..rect.bottom() {
             let start = (y as usize * self.width as usize + rect.x as usize) * 4;
-            self.previous[start..start + rect.w as usize * 4].copy_from_slice(frame.row(y, rect.x, rect.w));
+            self.previous[start..start + rect.w as usize * 4]
+                .copy_from_slice(frame.row(y, rect.x, rect.w));
         }
     }
 }
 
 fn check_frame(frame: &Frame<'_>) -> Result<()> {
     if frame.width == 0 || frame.height == 0 || frame.width > MAX_SIDE || frame.height > MAX_SIDE {
-        return Err(Error::Image(format!("a {}x{} screen cannot be sent", frame.width, frame.height)));
+        return Err(Error::Image(format!(
+            "a {}x{} screen cannot be sent",
+            frame.width, frame.height
+        )));
     }
     if !frame.is_well_formed() {
-        return Err(Error::Image("the frame's buffer is smaller than its size and stride say".into()));
+        return Err(Error::Image(
+            "the frame's buffer is smaller than its size and stride say".into(),
+        ));
     }
     Ok(())
 }
@@ -106,7 +130,12 @@ struct TileGrid {
 
 impl TileGrid {
     fn new(width: u32, height: u32) -> Self {
-        Self { width, height, columns: width.div_ceil(TILE), rows: height.div_ceil(TILE) }
+        Self {
+            width,
+            height,
+            columns: width.div_ceil(TILE),
+            rows: height.div_ceil(TILE),
+        }
     }
 
     fn len(&self) -> usize {
@@ -121,7 +150,11 @@ impl TileGrid {
 
     fn tiles_touching(&self, dirty: &[Rect]) -> Vec<bool> {
         let mut touched = vec![false; self.len()];
-        for rect in dirty.iter().map(|r| r.clamp_to(self.width, self.height)).filter(|r| !r.is_empty()) {
+        for rect in dirty
+            .iter()
+            .map(|r| r.clamp_to(self.width, self.height))
+            .filter(|r| !r.is_empty())
+        {
             for row in rect.y / TILE..=(rect.bottom() - 1) / TILE {
                 for column in rect.x / TILE..=(rect.right() - 1) / TILE {
                     touched[(row * self.columns + column) as usize] = true;
@@ -139,9 +172,14 @@ fn merge_tiles(grid: &TileGrid, changed: &[bool]) -> Vec<Rect> {
     let mut open: Vec<(u32, u32, Rect)> = Vec::new();
     for row in 0..grid.rows {
         let mut next_open = Vec::new();
-        for (first, last) in runs(&changed[(row * grid.columns) as usize..((row + 1) * grid.columns) as usize]) {
-            let band = Rect::new(first * TILE, row * TILE, (last + 1 - first) * TILE, TILE).clamp_to(grid.width, grid.height);
-            let grown = open.iter().position(|&(f, l, r)| f == first && l == last && r.h < MAX_MERGED_TILE_ROWS * TILE);
+        for (first, last) in
+            runs(&changed[(row * grid.columns) as usize..((row + 1) * grid.columns) as usize])
+        {
+            let band = Rect::new(first * TILE, row * TILE, (last + 1 - first) * TILE, TILE)
+                .clamp_to(grid.width, grid.height);
+            let grown = open.iter().position(|&(f, l, r)| {
+                f == first && l == last && r.h < MAX_MERGED_TILE_ROWS * TILE
+            });
             match grown {
                 Some(index) => {
                     let (_, _, rect) = open.swap_remove(index);
@@ -198,10 +236,18 @@ pub fn encode_picture(frame: &Frame<'_>, edge: u32, quality: u8) -> Result<Pictu
     let packed = packed_rows(frame);
     let (width, height) = fit_within(frame.width, frame.height, edge.max(1));
     if (width, height) == (frame.width, frame.height) {
-        return Ok(Picture { width, height, jpeg: encode_jpeg(&packed, width, height, quality)? });
+        return Ok(Picture {
+            width,
+            height,
+            jpeg: encode_jpeg(&packed, width, height, quality)?,
+        });
     }
     let scaled = resize_bgra(packed, frame.width, frame.height, width, height)?;
-    Ok(Picture { width, height, jpeg: encode_jpeg(&scaled, width, height, quality)? })
+    Ok(Picture {
+        width,
+        height,
+        jpeg: encode_jpeg(&scaled, width, height, quality)?,
+    })
 }
 
 fn packed_rows(frame: &Frame<'_>) -> Vec<u8> {
@@ -224,11 +270,18 @@ pub(crate) fn fit_within(width: u32, height: u32, edge: u32) -> (u32, u32) {
 }
 
 /// Resizes 4-channel 8-bit pixels; the channel order does not matter to the filter.
-pub(crate) fn resize_bgra(pixels: Vec<u8>, width: u32, height: u32, to_width: u32, to_height: u32) -> Result<Vec<u8>> {
+pub(crate) fn resize_bgra(
+    pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    to_width: u32,
+    to_height: u32,
+) -> Result<Vec<u8>> {
     let source = fir::images::Image::from_vec_u8(width, height, pixels, fir::PixelType::U8x4)
         .map_err(|e| Error::Image(format!("cannot scale the picture: {e}")))?;
     let mut target = fir::images::Image::new(to_width, to_height, fir::PixelType::U8x4);
-    let options = fir::ResizeOptions::new().resize_alg(fir::ResizeAlg::Convolution(fir::FilterType::Bilinear));
+    let options = fir::ResizeOptions::new()
+        .resize_alg(fir::ResizeAlg::Convolution(fir::FilterType::Bilinear));
     fir::Resizer::new()
         .resize(&source, &mut target, &options)
         .map_err(|e| Error::Image(format!("cannot scale the picture: {e}")))?;
@@ -240,7 +293,13 @@ mod tests {
     use super::*;
 
     fn frame(pixels: &[u8], width: u32, height: u32) -> Frame<'_> {
-        Frame { width, height, stride: width as usize * 4, bgra: pixels, dirty: None }
+        Frame {
+            width,
+            height,
+            stride: width as usize * 4,
+            bgra: pixels,
+            dirty: None,
+        }
     }
 
     #[test]
@@ -248,14 +307,20 @@ mod tests {
         let grid = TileGrid::new(256, 128);
         let mut changed = vec![false; grid.len()];
         changed[4..8].fill(true);
-        assert_eq!(merge_tiles(&grid, &changed), vec![Rect::new(0, 64, 256, 64)]);
+        assert_eq!(
+            merge_tiles(&grid, &changed),
+            vec![Rect::new(0, 64, 256, 64)]
+        );
     }
 
     #[test]
     fn joins_equal_runs_of_neighbouring_rows_up_to_the_height_limit() {
         let grid = TileGrid::new(128, 64 * 3);
         let changed = vec![true; grid.len()];
-        assert_eq!(merge_tiles(&grid, &changed), vec![Rect::new(0, 0, 128, 128), Rect::new(0, 128, 128, 64)]);
+        assert_eq!(
+            merge_tiles(&grid, &changed),
+            vec![Rect::new(0, 0, 128, 128), Rect::new(0, 128, 128, 64)]
+        );
     }
 
     #[test]
@@ -263,15 +328,29 @@ mod tests {
         let (width, height) = (200, 130);
         let mut pixels = vec![30u8; width * height * 4];
         let mut encoder = ScreenEncoder::new(DEFAULT_QUALITY);
-        let first = encoder.encode(&frame(&pixels, width as u32, height as u32)).unwrap().unwrap();
+        let first = encoder
+            .encode(&frame(&pixels, width as u32, height as u32))
+            .unwrap()
+            .unwrap();
         let area: u32 = first.iter().map(|r| r.rect.w * r.rect.h).sum();
         assert_eq!(area, (width * height) as u32);
 
         pixels[(70 * width + 150) * 4] = 255;
-        let second = encoder.encode(&frame(&pixels, width as u32, height as u32)).unwrap().unwrap();
-        assert_eq!(second.iter().map(|r| r.rect).collect::<Vec<_>>(), vec![Rect::new(128, 64, 64, 64)]);
+        let second = encoder
+            .encode(&frame(&pixels, width as u32, height as u32))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            second.iter().map(|r| r.rect).collect::<Vec<_>>(),
+            vec![Rect::new(128, 64, 64, 64)]
+        );
 
-        assert!(encoder.encode(&frame(&pixels, width as u32, height as u32)).unwrap().is_none());
+        assert!(
+            encoder
+                .encode(&frame(&pixels, width as u32, height as u32))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -283,14 +362,26 @@ mod tests {
         pixels[0] = 9;
         pixels[(100 * 4) as usize] = 9;
         let dirty = [Rect::new(90, 0, 20, 5)];
-        let only = encoder.encode(&Frame { dirty: Some(&dirty), ..frame(&pixels, width, height) }).unwrap().unwrap();
-        assert_eq!(only.iter().map(|r| r.rect).collect::<Vec<_>>(), vec![Rect::new(64, 0, 64, 64)]);
+        let only = encoder
+            .encode(&Frame {
+                dirty: Some(&dirty),
+                ..frame(&pixels, width, height)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            only.iter().map(|r| r.rect).collect::<Vec<_>>(),
+            vec![Rect::new(64, 0, 64, 64)]
+        );
     }
 
     #[test]
     fn refuses_a_buffer_smaller_than_the_frame() {
         let pixels = vec![0u8; 10];
-        assert!(matches!(ScreenEncoder::new(80).encode(&frame(&pixels, 10, 10)), Err(Error::Image(_))));
+        assert!(matches!(
+            ScreenEncoder::new(80).encode(&frame(&pixels, 10, 10)),
+            Err(Error::Image(_))
+        ));
     }
 
     #[test]

@@ -15,7 +15,11 @@ pub struct PictureFrame {
 }
 
 pub fn write_picture_frame(session: u32, seq: u32, rects: &[EncodedRect]) -> Vec<u8> {
-    let size = HEADER_BYTES + rects.iter().map(|r| RECT_HEADER_BYTES + r.jpeg.len()).sum::<usize>();
+    let size = HEADER_BYTES
+        + rects
+            .iter()
+            .map(|r| RECT_HEADER_BYTES + r.jpeg.len())
+            .sum::<usize>();
     let mut out = Vec::with_capacity(size);
     out.extend_from_slice(&[PICTURE_KIND, 0, 0, 0]);
     out.extend_from_slice(&session.to_le_bytes());
@@ -38,15 +42,26 @@ pub fn read_picture_frame(data: &[u8]) -> Result<PictureFrame> {
     let mut rects = Vec::new();
     let mut at = HEADER_BYTES;
     while at < data.len() {
-        let header = data.get(at..at + RECT_HEADER_BYTES).ok_or_else(|| truncated(at))?;
+        let header = data
+            .get(at..at + RECT_HEADER_BYTES)
+            .ok_or_else(|| truncated(at))?;
         let side = |i: usize| u16::from_le_bytes([header[i], header[i + 1]]) as u32;
         let length = u32_at(header, 8) as usize;
         let start = at + RECT_HEADER_BYTES;
-        let jpeg = data.get(start..start + length).ok_or_else(|| truncated(at))?;
-        rects.push(EncodedRect { rect: Rect::new(side(0), side(2), side(4), side(6)), jpeg: jpeg.to_vec() });
+        let jpeg = data
+            .get(start..start + length)
+            .ok_or_else(|| truncated(at))?;
+        rects.push(EncodedRect {
+            rect: Rect::new(side(0), side(2), side(4), side(6)),
+            jpeg: jpeg.to_vec(),
+        });
         at = start + length;
     }
-    Ok(PictureFrame { session: u32_at(data, 4), seq: u32_at(data, 8), rects })
+    Ok(PictureFrame {
+        session: u32_at(data, 4),
+        seq: u32_at(data, 8),
+        rects,
+    })
 }
 
 pub(crate) fn u32_at(data: &[u8], at: usize) -> u32 {
@@ -64,17 +79,40 @@ mod tests {
     #[test]
     fn reads_back_what_it_wrote() {
         let rects = vec![
-            EncodedRect { rect: Rect::new(64, 0, 128, 64), jpeg: vec![1, 2, 3] },
-            EncodedRect { rect: Rect::new(0, 1000, 1920, 80), jpeg: vec![9; 40] },
+            EncodedRect {
+                rect: Rect::new(64, 0, 128, 64),
+                jpeg: vec![1, 2, 3],
+            },
+            EncodedRect {
+                rect: Rect::new(0, 1000, 1920, 80),
+                jpeg: vec![9; 40],
+            },
         ];
         let frame = write_picture_frame(7, 42, &rects);
         assert_eq!(&frame[..4], &[1, 0, 0, 0]);
-        assert_eq!(read_picture_frame(&frame).unwrap(), PictureFrame { session: 7, seq: 42, rects });
+        assert_eq!(
+            read_picture_frame(&frame).unwrap(),
+            PictureFrame {
+                session: 7,
+                seq: 42,
+                rects
+            }
+        );
     }
 
     #[test]
     fn refuses_a_cut_off_frame() {
-        let frame = write_picture_frame(1, 1, &[EncodedRect { rect: Rect::new(0, 0, 1, 1), jpeg: vec![0; 10] }]);
-        assert!(matches!(read_picture_frame(&frame[..frame.len() - 1]), Err(Error::Protocol(_))));
+        let frame = write_picture_frame(
+            1,
+            1,
+            &[EncodedRect {
+                rect: Rect::new(0, 0, 1, 1),
+                jpeg: vec![0; 10],
+            }],
+        );
+        assert!(matches!(
+            read_picture_frame(&frame[..frame.len() - 1]),
+            Err(Error::Protocol(_))
+        ));
     }
 }

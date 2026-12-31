@@ -9,14 +9,14 @@ final class CoreSecrets: HubSecretStore {
     }
 
     func get(key: String) throws -> String? {
-        do { return try keychain.string(for: key) } catch { throw CoreError.Failed(message: error.localizedDescription) }
+        do { return try keychain.string(for: key) } catch { throw CoreError.Failed(reason: error.localizedDescription) }
     }
 
     func set(key: String, value: String) throws {
-        do { try keychain.set(value, for: key) } catch { throw CoreError.Failed(message: error.localizedDescription) }
+        do { try keychain.set(value, for: key) } catch { throw CoreError.Failed(reason: error.localizedDescription) }
     }
 
     func delete(key: String) throws {
-        do { try keychain.remove(key) } catch { throw CoreError.Failed(message: error.localizedDescription) }
+        do { try keychain.remove(key) } catch { throw CoreError.Failed(reason: error.localizedDescription) }
     }
 }

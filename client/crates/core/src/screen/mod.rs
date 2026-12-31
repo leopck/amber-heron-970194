@@ -39,7 +39,12 @@ impl Rect {
     pub fn clamp_to(&self, width: u32, height: u32) -> Rect {
         let x = self.x.min(width);
         let y = self.y.min(height);
-        Rect { x, y, w: self.right().min(width) - x, h: self.bottom().min(height) - y }
+        Rect {
+            x,
+            y,
+            w: self.right().min(width) - x,
+            h: self.bottom().min(height) - y,
+        }
     }
 
     pub fn union(&self, other: &Rect) -> Rect {
@@ -51,7 +56,12 @@ impl Rect {
         }
         let x = self.x.min(other.x);
         let y = self.y.min(other.y);
-        Rect { x, y, w: self.right().max(other.right()) - x, h: self.bottom().max(other.bottom()) - y }
+        Rect {
+            x,
+            y,
+            w: self.right().max(other.right()) - x,
+            h: self.bottom().max(other.bottom()) - y,
+        }
     }
 }
 

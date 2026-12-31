@@ -57,13 +57,14 @@ const C_COMMENTS: (&str, &str) = ("/*", "*/");
 
 static RUST: Language = Language {
     keywords: &[
-        "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "fn", "for",
-        "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self",
-        "static", "struct", "super", "trait", "type", "unsafe", "use", "where", "while", "yield",
+        "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
+        "extern", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut",
+        "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait", "type",
+        "unsafe", "use", "where", "while", "yield",
     ],
     types: &[
-        "bool", "char", "str", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
-        "f32", "f64",
+        "bool", "char", "str", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32",
+        "i64", "i128", "isize", "f32", "f64",
     ],
     constants: &["true", "false", "None", "Some", "Ok", "Err"],
     line_comments: &["//"],
@@ -77,11 +78,14 @@ static RUST: Language = Language {
 
 static PYTHON: Language = Language {
     keywords: &[
-        "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except",
-        "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass",
-        "raise", "return", "try", "while", "with", "yield", "match", "case",
+        "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del",
+        "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is",
+        "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with",
+        "yield", "match", "case",
     ],
-    types: &["int", "float", "str", "bytes", "bool", "list", "dict", "set", "tuple", "object"],
+    types: &[
+        "int", "float", "str", "bytes", "bool", "list", "dict", "set", "tuple", "object",
+    ],
     constants: &["True", "False", "None", "self"],
     line_comments: &["#"],
     block_comment: None,
@@ -94,13 +98,62 @@ static PYTHON: Language = Language {
 
 static JAVASCRIPT: Language = Language {
     keywords: &[
-        "async", "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete",
-        "do", "else", "export", "extends", "finally", "for", "from", "function", "if", "import", "in", "instanceof",
-        "let", "new", "of", "return", "static", "super", "switch", "this", "throw", "try", "typeof", "var", "void",
-        "while", "with", "yield", "interface", "type", "enum", "implements", "declare", "readonly", "as", "keyof",
-        "public", "private", "protected", "abstract",
+        "async",
+        "await",
+        "break",
+        "case",
+        "catch",
+        "class",
+        "const",
+        "continue",
+        "debugger",
+        "default",
+        "delete",
+        "do",
+        "else",
+        "export",
+        "extends",
+        "finally",
+        "for",
+        "from",
+        "function",
+        "if",
+        "import",
+        "in",
+        "instanceof",
+        "let",
+        "new",
+        "of",
+        "return",
+        "static",
+        "super",
+        "switch",
+        "this",
+        "throw",
+        "try",
+        "typeof",
+        "var",
+        "void",
+        "while",
+        "with",
+        "yield",
+        "interface",
+        "type",
+        "enum",
+        "implements",
+        "declare",
+        "readonly",
+        "as",
+        "keyof",
+        "public",
+        "private",
+        "protected",
+        "abstract",
     ],
-    types: &["string", "number", "boolean", "any", "unknown", "never", "object", "void", "bigint", "symbol"],
+    types: &[
+        "string", "number", "boolean", "any", "unknown", "never", "object", "void", "bigint",
+        "symbol",
+    ],
     constants: &["true", "false", "null", "undefined", "NaN", "Infinity"],
     line_comments: &["//"],
     block_comment: Some(C_COMMENTS),
@@ -113,13 +166,54 @@ static JAVASCRIPT: Language = Language {
 
 static GO: Language = Language {
     keywords: &[
-        "break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough", "for", "func", "go",
-        "goto", "if", "import", "interface", "map", "package", "range", "return", "select", "struct", "switch",
-        "type", "var",
+        "break",
+        "case",
+        "chan",
+        "const",
+        "continue",
+        "default",
+        "defer",
+        "else",
+        "fallthrough",
+        "for",
+        "func",
+        "go",
+        "goto",
+        "if",
+        "import",
+        "interface",
+        "map",
+        "package",
+        "range",
+        "return",
+        "select",
+        "struct",
+        "switch",
+        "type",
+        "var",
     ],
     types: &[
-        "bool", "byte", "complex64", "complex128", "error", "float32", "float64", "int", "int8", "int16", "int32",
-        "int64", "rune", "string", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "any",
+        "bool",
+        "byte",
+        "complex64",
+        "complex128",
+        "error",
+        "float32",
+        "float64",
+        "int",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "rune",
+        "string",
+        "uint",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+        "uintptr",
+        "any",
     ],
     constants: &["true", "false", "nil", "iota"],
     line_comments: &["//"],
@@ -133,16 +227,78 @@ static GO: Language = Language {
 
 static C_FAMILY: Language = Language {
     keywords: &[
-        "auto", "break", "case", "catch", "class", "const", "constexpr", "continue", "default", "delete", "do",
-        "else", "enum", "explicit", "extern", "for", "friend", "goto", "if", "inline", "namespace", "new",
-        "noexcept", "operator", "private", "protected", "public", "return", "sizeof", "static", "struct", "switch",
-        "template", "this", "throw", "try", "typedef", "typename", "union", "using", "virtual", "volatile", "while",
-        "import", "package", "extends", "implements", "interface", "final", "abstract", "func", "let", "var", "val",
-        "fun", "guard", "init", "override", "self", "when", "object", "is", "in", "as", "async", "await", "foreach",
+        "auto",
+        "break",
+        "case",
+        "catch",
+        "class",
+        "const",
+        "constexpr",
+        "continue",
+        "default",
+        "delete",
+        "do",
+        "else",
+        "enum",
+        "explicit",
+        "extern",
+        "for",
+        "friend",
+        "goto",
+        "if",
+        "inline",
+        "namespace",
+        "new",
+        "noexcept",
+        "operator",
+        "private",
+        "protected",
+        "public",
+        "return",
+        "sizeof",
+        "static",
+        "struct",
+        "switch",
+        "template",
+        "this",
+        "throw",
+        "try",
+        "typedef",
+        "typename",
+        "union",
+        "using",
+        "virtual",
+        "volatile",
+        "while",
+        "import",
+        "package",
+        "extends",
+        "implements",
+        "interface",
+        "final",
+        "abstract",
+        "func",
+        "let",
+        "var",
+        "val",
+        "fun",
+        "guard",
+        "init",
+        "override",
+        "self",
+        "when",
+        "object",
+        "is",
+        "in",
+        "as",
+        "async",
+        "await",
+        "foreach",
     ],
     types: &[
-        "void", "int", "long", "short", "char", "float", "double", "bool", "boolean", "unsigned", "signed", "size_t",
-        "uint8_t", "uint16_t", "uint32_t", "uint64_t", "int8_t", "int16_t", "int32_t", "int64_t", "string", "byte",
+        "void", "int", "long", "short", "char", "float", "double", "bool", "boolean", "unsigned",
+        "signed", "size_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t", "int8_t", "int16_t",
+        "int32_t", "int64_t", "string", "byte",
     ],
     constants: &["true", "false", "NULL", "nullptr", "null", "nil"],
     line_comments: &["//"],
@@ -156,8 +312,9 @@ static C_FAMILY: Language = Language {
 
 static SHELL: Language = Language {
     keywords: &[
-        "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "in", "function",
-        "return", "export", "local", "readonly", "set", "unset", "source", "alias", "echo", "cd", "exit", "sudo",
+        "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac",
+        "in", "function", "return", "export", "local", "readonly", "set", "unset", "source",
+        "alias", "echo", "cd", "exit", "sudo",
     ],
     types: &[],
     constants: &["true", "false"],
@@ -185,16 +342,108 @@ static DATA: Language = Language {
 
 static SQL: Language = Language {
     keywords: &[
-        "select", "from", "where", "and", "or", "not", "insert", "into", "values", "update", "set", "delete",
-        "create", "table", "index", "on", "join", "left", "right", "inner", "outer", "group", "by", "order",
-        "having", "limit", "offset", "as", "distinct", "union", "all", "primary", "key", "references", "default",
-        "exists", "if", "drop", "alter", "add", "case", "when", "then", "else", "end", "is", "in", "like", "with",
-        "SELECT", "FROM", "WHERE", "AND", "OR", "NOT", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE",
-        "CREATE", "TABLE", "INDEX", "ON", "JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "GROUP", "BY", "ORDER",
-        "HAVING", "LIMIT", "OFFSET", "AS", "DISTINCT", "UNION", "ALL", "PRIMARY", "KEY", "REFERENCES", "DEFAULT",
-        "EXISTS", "IF", "DROP", "ALTER", "ADD", "CASE", "WHEN", "THEN", "ELSE", "END", "IS", "IN", "LIKE", "WITH",
+        "select",
+        "from",
+        "where",
+        "and",
+        "or",
+        "not",
+        "insert",
+        "into",
+        "values",
+        "update",
+        "set",
+        "delete",
+        "create",
+        "table",
+        "index",
+        "on",
+        "join",
+        "left",
+        "right",
+        "inner",
+        "outer",
+        "group",
+        "by",
+        "order",
+        "having",
+        "limit",
+        "offset",
+        "as",
+        "distinct",
+        "union",
+        "all",
+        "primary",
+        "key",
+        "references",
+        "default",
+        "exists",
+        "if",
+        "drop",
+        "alter",
+        "add",
+        "case",
+        "when",
+        "then",
+        "else",
+        "end",
+        "is",
+        "in",
+        "like",
+        "with",
+        "SELECT",
+        "FROM",
+        "WHERE",
+        "AND",
+        "OR",
+        "NOT",
+        "INSERT",
+        "INTO",
+        "VALUES",
+        "UPDATE",
+        "SET",
+        "DELETE",
+        "CREATE",
+        "TABLE",
+        "INDEX",
+        "ON",
+        "JOIN",
+        "LEFT",
+        "RIGHT",
+        "INNER",
+        "OUTER",
+        "GROUP",
+        "BY",
+        "ORDER",
+        "HAVING",
+        "LIMIT",
+        "OFFSET",
+        "AS",
+        "DISTINCT",
+        "UNION",
+        "ALL",
+        "PRIMARY",
+        "KEY",
+        "REFERENCES",
+        "DEFAULT",
+        "EXISTS",
+        "IF",
+        "DROP",
+        "ALTER",
+        "ADD",
+        "CASE",
+        "WHEN",
+        "THEN",
+        "ELSE",
+        "END",
+        "IS",
+        "IN",
+        "LIKE",
+        "WITH",
     ],
-    types: &["integer", "text", "real", "blob", "varchar", "INTEGER", "TEXT", "REAL", "BLOB", "VARCHAR"],
+    types: &[
+        "integer", "text", "real", "blob", "varchar", "INTEGER", "TEXT", "REAL", "BLOB", "VARCHAR",
+    ],
     constants: &["null", "NULL", "true", "false", "TRUE", "FALSE"],
     line_comments: &["--"],
     block_comment: Some(C_COMMENTS),
@@ -250,12 +499,16 @@ pub(crate) fn language(name: &str) -> Option<&'static Language> {
     Some(match name.as_str() {
         "rust" | "rs" => &RUST,
         "python" | "py" | "python3" => &PYTHON,
-        "javascript" | "js" | "jsx" | "mjs" | "cjs" | "typescript" | "ts" | "tsx" | "json5" => &JAVASCRIPT,
+        "javascript" | "js" | "jsx" | "mjs" | "cjs" | "typescript" | "ts" | "tsx" | "json5" => {
+            &JAVASCRIPT
+        }
         "go" | "golang" => &GO,
-        "c" | "h" | "cpp" | "c++" | "cc" | "hpp" | "cxx" | "java" | "kotlin" | "kt" | "swift" | "csharp" | "cs"
-        | "c#" | "objc" | "objective-c" | "dart" | "scala" => &C_FAMILY,
+        "c" | "h" | "cpp" | "c++" | "cc" | "hpp" | "cxx" | "java" | "kotlin" | "kt" | "swift"
+        | "csharp" | "cs" | "c#" | "objc" | "objective-c" | "dart" | "scala" => &C_FAMILY,
         "sh" | "bash" | "zsh" | "shell" | "console" | "fish" | "powershell" | "ps1" => &SHELL,
-        "json" | "yaml" | "yml" | "toml" | "ini" | "conf" | "env" | "dockerfile" | "makefile" => &DATA,
+        "json" | "yaml" | "yml" | "toml" | "ini" | "conf" | "env" | "dockerfile" | "makefile" => {
+            &DATA
+        }
         "sql" | "sqlite" | "postgres" | "postgresql" | "mysql" => &SQL,
         "css" | "scss" | "less" => &CSS,
         "diff" | "patch" => &DIFF,
@@ -266,7 +519,13 @@ pub(crate) fn language(name: &str) -> Option<&'static Language> {
 
 /// Colours `text` with `language`, starting in state `carry`. Returns the tokens and the state at the end.
 pub(crate) fn highlight(language: &Language, text: &str, carry: Carry) -> (Vec<Token>, Carry) {
-    let mut lexer = Lexer { language, bytes: text.as_bytes(), text, at: 0, tokens: Vec::new() };
+    let mut lexer = Lexer {
+        language,
+        bytes: text.as_bytes(),
+        text,
+        at: 0,
+        tokens: Vec::new(),
+    };
     let carry = match language.kind {
         LexerKind::Diff => {
             lexer.diff();
@@ -288,7 +547,11 @@ struct Lexer<'a> {
 impl Lexer<'_> {
     fn push(&mut self, start: usize, end: usize, kind: TokenKind) {
         if end > start {
-            self.tokens.push(Token { start: start as u32, end: end as u32, kind });
+            self.tokens.push(Token {
+                start: start as u32,
+                end: end as u32,
+                kind,
+            });
         }
     }
 
@@ -303,7 +566,10 @@ impl Lexer<'_> {
                 Some(b'+') if !line.starts_with("+++") => Some(TokenKind::Inserted),
                 Some(b'-') if !line.starts_with("---") => Some(TokenKind::Deleted),
                 Some(b'@') => Some(TokenKind::Keyword),
-                _ if line.starts_with("diff ") || line.starts_with("+++") || line.starts_with("---") => {
+                _ if line.starts_with("diff ")
+                    || line.starts_with("+++")
+                    || line.starts_with("---") =>
+                {
                     Some(TokenKind::Comment)
                 }
                 _ => None,
@@ -342,17 +608,31 @@ impl Lexer<'_> {
         let language = self.language;
         let start = self.at;
         let byte = self.bytes[start];
-        if language.line_comments.iter().any(|c| self.rest().starts_with(c)) {
-            let end = self.rest().find('\n').map_or(self.bytes.len(), |n| start + n);
+        if language
+            .line_comments
+            .iter()
+            .any(|c| self.rest().starts_with(c))
+        {
+            let end = self
+                .rest()
+                .find('\n')
+                .map_or(self.bytes.len(), |n| start + n);
             self.push(start, end, TokenKind::Comment);
             self.at = end;
             return None;
         }
-        if let Some((open, _)) = language.block_comment.filter(|(open, _)| self.rest().starts_with(open)) {
+        if let Some((open, _)) = language
+            .block_comment
+            .filter(|(open, _)| self.rest().starts_with(open))
+        {
             self.at += open.len();
             return self.finish_block_comment(start);
         }
-        if let Some(quote) = language.strings.iter().find(|q| self.rest().starts_with(**q)) {
+        if let Some(quote) = language
+            .strings
+            .iter()
+            .find(|q| self.rest().starts_with(**q))
+        {
             self.at += quote.len();
             return self.finish_string(start, quote);
         }
@@ -364,7 +644,9 @@ impl Lexer<'_> {
             return None;
         }
         if byte.is_ascii_digit() {
-            let end = self.scan(start, |b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.');
+            let end = self.scan(start, |b| {
+                b.is_ascii_alphanumeric() || b == b'_' || b == b'.'
+            });
             self.push(start, end, TokenKind::Number);
             self.at = end;
             return None;
@@ -386,7 +668,9 @@ impl Lexer<'_> {
         } else if language.constants.contains(&word) {
             Some(TokenKind::Constant)
         } else if language.types.contains(&word)
-            || (language.capitalised_types && word.as_bytes()[0].is_ascii_uppercase() && word.len() > 1)
+            || (language.capitalised_types
+                && word.as_bytes()[0].is_ascii_uppercase()
+                && word.len() > 1)
         {
             Some(TokenKind::Type)
         } else if self.bytes.get(end) == Some(&b'(') || self.text[end..].starts_with("!(") {
@@ -406,7 +690,9 @@ impl Lexer<'_> {
             if self.bytes.get(start + 1) != Some(&b'[') && !self.rest().starts_with("#![") {
                 return false;
             }
-            self.rest().find(']').map_or(self.bytes.len(), |n| start + n + 1)
+            self.rest()
+                .find(']')
+                .map_or(self.bytes.len(), |n| start + n + 1)
         } else {
             self.scan(start + 1, is_word_byte)
         };
@@ -420,7 +706,12 @@ impl Lexer<'_> {
 
     fn markup_tag(&mut self) {
         let start = self.at;
-        let name_start = start + 1 + usize::from(matches!(self.bytes.get(start + 1), Some(b'/' | b'?' | b'!')));
+        let name_start = start
+            + 1
+            + usize::from(matches!(
+                self.bytes.get(start + 1),
+                Some(b'/' | b'?' | b'!')
+            ));
         let name_end = self.scan(name_start, |b| is_word_byte(b) || b == b'-' || b == b':');
         self.push(start, name_end, TokenKind::Keyword);
         self.at = name_end.max(start + 1);
@@ -470,7 +761,10 @@ impl Lexer<'_> {
     }
 
     fn scan(&self, from: usize, accept: impl Fn(u8) -> bool) -> usize {
-        self.bytes[from..].iter().position(|&b| !accept(b)).map_or(self.bytes.len(), |n| from + n)
+        self.bytes[from..]
+            .iter()
+            .position(|&b| !accept(b))
+            .map_or(self.bytes.len(), |n| from + n)
     }
 }
 
@@ -497,12 +791,18 @@ mod tests {
 
     fn kinds(lang: &str, text: &str) -> Vec<(String, TokenKind)> {
         let (tokens, _) = highlight(language(lang).unwrap(), text, Carry::Nothing);
-        tokens.iter().map(|t| (text[t.start as usize..t.end as usize].to_string(), t.kind)).collect()
+        tokens
+            .iter()
+            .map(|t| (text[t.start as usize..t.end as usize].to_string(), t.kind))
+            .collect()
     }
 
     #[test]
     fn colours_rust() {
-        let found = kinds("rust", "pub fn main() -> Result<u8> { let s = \"hi\"; 42 } // done");
+        let found = kinds(
+            "rust",
+            "pub fn main() -> Result<u8> { let s = \"hi\"; 42 } // done",
+        );
         assert!(found.contains(&("pub".into(), TokenKind::Keyword)));
         assert!(found.contains(&("main".into(), TokenKind::Function)));
         assert!(found.contains(&("Result".into(), TokenKind::Type)));
@@ -518,7 +818,10 @@ mod tests {
         let (_, carry) = highlight(js, "a = 1; /* starts\nhere", Carry::Nothing);
         assert_eq!(carry, Carry::BlockComment);
         let (tokens, carry) = highlight(js, "still */ b", carry);
-        assert_eq!((tokens[0].start, tokens[0].end, tokens[0].kind), (0, 8, TokenKind::Comment));
+        assert_eq!(
+            (tokens[0].start, tokens[0].end, tokens[0].kind),
+            (0, 8, TokenKind::Comment)
+        );
         assert_eq!(carry, Carry::Nothing);
     }
 

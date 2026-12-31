@@ -23,6 +23,8 @@ final class Hub {
     private(set) var meta: HubMeta?
     /// Set when Cloudflare Access wants a login before the server can be reached.
     var accessLogin: URL?
+    /// Set when Cloudflare's browser check stopped the app; the sign-in screen and Settings then ask for the app key.
+    private(set) var appKeyProblem: AppKeyProblem?
     /// Where a tapped notification leads; the root view consumes it.
     var pendingRoute: AppRoute?
 
@@ -58,14 +60,26 @@ final class Hub {
             if let user = meta?.user { signedIn(user, with: client) } else { phase = .signedOut }
         } catch CoreError.SignedOut {
             phase = .signedOut
+        } catch CoreError.CloudflareChallenge(_, let appKeySent) {
+            appKeyProblem = AppKeyProblem(appKeySent: appKeySent)
+            phase = .signedOut
         } catch {
             phase = .unreachable(message: error.userMessage)
         }
     }
 
-    func signIn(server: URL, username: String, password: String) async throws {
+    /// `appKey`: for Cloudflare's browser check; nil keeps the one the core holds.
+    func signIn(server: URL, username: String, password: String, appKey: String?) async throws {
         let client = try makeClient(server: server)
-        let user = try await client.login(username: username, password: password)
+        if let appKey { try await client.setAppKey(key: appKey) }
+        let user: HubUser
+        do {
+            user = try await client.login(username: username, password: password)
+        } catch CoreError.CloudflareChallenge(let reason, let appKeySent) {
+            appKeyProblem = AppKeyProblem(appKeySent: appKeySent)
+            throw CoreError.CloudflareChallenge(reason: reason, appKeySent: appKeySent)
+        }
+        appKeyProblem = nil
         settings.server = server
         meta = try await client.meta()
         signedIn(user, with: client)
@@ -89,6 +103,15 @@ final class Hub {
             phase = .unreachable(message: error.userMessage)
         }
     }
+
+    /// Keeps (or with nil forgets) the app key; live answers and the device link try again with it.
+    func setAppKey(_ key: String?) async throws {
+        guard let client else { return }
+        try await client.setAppKey(key: key)
+        appKeyProblem = nil
+    }
+
+    var hasAppKey: Bool { client?.hasAppKey() ?? false }
 
     func refreshMeta() async {
         guard let client else { return }
@@ -158,6 +181,8 @@ final class Hub {
             connection = state
             deviceControlAllowed = client?.serverAllowsDeviceControl() ?? false
             if case .needsAccessLogin(let url) = state { accessLogin = URL(string: url) }
+            if case .cloudflareChallenge(let appKeySent) = state { appKeyProblem = AppKeyProblem(appKeySent: appKeySent) }
+            if case .online = state { appKeyProblem = nil }
         case .conversation(let id, let page):
             conversation(id)?.applyNewest(page)
         case .indexGrew:

@@ -168,6 +168,8 @@ sealed interface ConnectionState {
     data class Offline(val reason: String) : ConnectionState
     /** Cloudflare Access wants a login in a web view first. */
     data class NeedsAccessLogin(val url: String) : ConnectionState
+    /** Cloudflare's browser check stops the app: the server's app key is needed, or the one sent is not accepted. */
+    data class CloudflareChallenge(val appKeySent: Boolean) : ConnectionState
     /** Another connection took over this device id. */
     data object Replaced : ConnectionState
     /** The server refused this device; not retried. */

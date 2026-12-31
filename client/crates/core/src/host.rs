@@ -53,7 +53,9 @@ impl FrameSink {
 
     /// A sink that hands every frame to `receive`: for testing a [`DeviceHost`]'s capture without core.
     pub fn from_fn(receive: impl Fn(&Frame<'_>) + Send + Sync + 'static) -> Self {
-        Self { target: Arc::new(FnTarget(receive)) }
+        Self {
+            target: Arc::new(FnTarget(receive)),
+        }
     }
 
     /// Hands over one captured frame. Returns quickly: the frame is encoded at once when the viewer has room,
@@ -93,13 +95,34 @@ impl MouseButton {
 /// Input from a viewer, in pixels of the controlled screen (origin top left).
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputEvent {
-    Move { x: i32, y: i32 },
-    Down { x: i32, y: i32, button: MouseButton },
-    Up { x: i32, y: i32, button: MouseButton },
-    Wheel { x: i32, y: i32, dx: f64, dy: f64 },
+    Move {
+        x: i32,
+        y: i32,
+    },
+    Down {
+        x: i32,
+        y: i32,
+        button: MouseButton,
+    },
+    Up {
+        x: i32,
+        y: i32,
+        button: MouseButton,
+    },
+    Wheel {
+        x: i32,
+        y: i32,
+        dx: f64,
+        dy: f64,
+    },
     /// `code` as in the web's `KeyboardEvent.code` (`KeyA`, `Enter`, `ShiftLeft`, …).
-    Key { code: String, down: bool },
-    Text { text: String },
+    Key {
+        code: String,
+        down: bool,
+    },
+    Text {
+        text: String,
+    },
 }
 
 /// What an agent asks a device to do (`call` frame). Coordinates are pixels of the controlled screen.
@@ -109,7 +132,11 @@ pub enum Call {
     Look { edge: u32 },
     /// Run `actions` in order, wait until the screen settled, answer like `Look`. With `confirm`, the person must
     /// allow it on the device first.
-    Act { edge: u32, actions: Vec<Action>, confirm: Option<String> },
+    Act {
+        edge: u32,
+        actions: Vec<Action>,
+        confirm: Option<String>,
+    },
     /// Show `text` on the screen with frames around `marks`.
     Show { text: String, marks: Vec<Mark> },
     /// An agent in a chat asks, once per run, to use this device for `task`. Answer [`CallAnswer::Approval`]. Core
@@ -124,22 +151,47 @@ pub const APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 pub enum Target {
     /// An element id from the last `Look`/`Act` answer.
     Element(u32),
-    Point { x: i32, y: i32 },
+    Point {
+        x: i32,
+        y: i32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
-    Click { at: Target, button: MouseButton, count: u8 },
-    Move { at: Target },
-    Drag { at: Target, to_x: i32, to_y: i32 },
+    Click {
+        at: Target,
+        button: MouseButton,
+        count: u8,
+    },
+    Move {
+        at: Target,
+    },
+    Drag {
+        at: Target,
+        to_x: i32,
+        to_y: i32,
+    },
     /// Pixels; positive `dy` scrolls down.
-    Scroll { at: Target, dx: i32, dy: i32 },
-    Type { text: String },
+    Scroll {
+        at: Target,
+        dx: i32,
+        dy: i32,
+    },
+    Type {
+        text: String,
+    },
     /// A key or combination such as `enter`, `cmd+s`, `ctrl+shift+t`.
-    Key { keys: String },
+    Key {
+        keys: String,
+    },
     /// The name of an app, or an http(s) address.
-    Open { target: String },
-    Wait { ms: u32 },
+    Open {
+        target: String,
+    },
+    Wait {
+        ms: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,7 +247,13 @@ pub struct Picture {
 
 impl std::fmt::Debug for Picture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Picture({}x{}, {} bytes)", self.width, self.height, self.jpeg.len())
+        write!(
+            f,
+            "Picture({}x{}, {} bytes)",
+            self.width,
+            self.height,
+            self.jpeg.len()
+        )
     }
 }
 
@@ -230,7 +288,10 @@ impl CancelToken {
             if left.is_zero() {
                 return false;
             }
-            cancelled = wake.wait_timeout(cancelled, left).unwrap_or_else(PoisonError::into_inner).0;
+            cancelled = wake
+                .wait_timeout(cancelled, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
         true
     }
