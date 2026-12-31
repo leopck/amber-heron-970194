@@ -507,8 +507,7 @@ pub fn run(options: Options, cx: &mut App) {
         move |window, cx| {
             let images = cx.new(|_| ImageStore::new(Arc::new(BenchImages), PICTURE_BUDGET_BYTES));
             let chat = cx.new(|cx| ChatView::new(images, cx));
-            let source: Arc<dyn TurnSource> = Arc::new(GeneratedTurns { count: turns });
-            let model = cx.new(|cx| ConversationModel::new(chat.clone(), source, cx));
+            let model = cx.new(|cx| ConversationModel::new(chat.clone(), cx));
             cx.new(|cx| {
                 cx.on_next_frame(window, |this: &mut BenchRoot, window, cx| this.tick(window, cx));
                 BenchRoot {

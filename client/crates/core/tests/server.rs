@@ -203,3 +203,34 @@ async fn lists_notifications_and_searches() {
     client.read_all_notifications().await.unwrap();
     assert_eq!(client.notifications(NotificationFilter::Unread).await.unwrap().unread, 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_turn_continues_after_the_server_restarts() {
+    let mut server = Server::start();
+    let (client, events, _) = client(&server, "a", device("core-test-device-a", "A"));
+    sign_in(&client).await;
+    let project = client.create_project("Restart").await.unwrap();
+    let conversation = client.create_conversation(&project.id, None).await.unwrap();
+    let turn = client.send(&conversation.id, "chunks=300 delay=40", &[], &[]).await.unwrap();
+    events.wait_for("the answer to start", TURN_TIMEOUT, |e| match e {
+        Event::Turn { turn: t, .. } if t.id == turn.id && answer_text(t).contains("w005") => Some(()),
+        _ => None,
+    });
+
+    server.kill();
+    server.start_again();
+    let interrupted = events.wait_for("the turn to end with the server", TURN_TIMEOUT, |e| match e {
+        Event::Turn { turn: t, change: TurnChange::Finished(status), .. } if t.id == turn.id => Some(status.clone()),
+        _ => None,
+    });
+    assert_eq!(interrupted, Status::Interrupted, "{}", server.log());
+
+    let continued = client.continue_turn(&turn.id, &[]).await.unwrap();
+    assert_ne!(continued.id, turn.id);
+    let done = events.wait_for("the continued turn to finish", TURN_TIMEOUT, |e| match e {
+        Event::Turn { turn: t, change: TurnChange::Finished(status), .. } if t.id == continued.id => Some((status.clone(), answer_text(t))),
+        _ => None,
+    });
+    assert_eq!(done.0, Status::Done);
+    assert!(done.1.starts_with("w001"), "the continued turn answered: {:?}", done.1);
+}

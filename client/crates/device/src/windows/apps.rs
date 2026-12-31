@@ -4,6 +4,10 @@
 //! desktop programs and Store apps alike, by the names a person sees. Nothing else can be started this way: no paths,
 //! no command lines, no other kinds of address.
 
+use std::sync::mpsc;
+use std::time::Duration;
+
+use url::Url;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT, SHGetKnownFolderItem, SIGDN, SIGDN_NORMALDISPLAY,
@@ -11,7 +15,6 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, w};
-use url::Url;
 
 use super::app_names::best_app;
 
@@ -20,6 +23,8 @@ use super::app_names::best_app;
 const SIGDN_PARENT_RELATIVE_PARSING: SIGDN = SIGDN(0x8001_8001_u32 as i32);
 /// `ShellExecuteW` returns a value above 32 on success; smaller values are error codes.
 const SHELL_EXECUTE_OK: isize = 32;
+/// The longest an `open` waits for the shell, which can hang on a broken shell extension.
+const SHELL_DEADLINE: Duration = Duration::from_secs(15);
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
@@ -31,6 +36,10 @@ pub enum OpenError {
     Start { target: String, code: isize },
     #[error("the thread that starts apps could not run: {0}")]
     Thread(#[from] std::io::Error),
+    #[error("the Windows shell did not answer within {0:?}")]
+    TimedOut(Duration),
+    #[error("the thread that starts apps ended without an answer")]
+    Ended,
 }
 
 pub(super) struct App {
@@ -54,19 +63,26 @@ pub fn open_app(wanted: &str) -> Result<(), OpenError> {
     })
 }
 
-/// Runs `work` on a fresh single-threaded COM apartment, which the shell needs: its extensions may assume one.
-pub(super) fn on_shell_thread<T: Send>(work: impl FnOnce() -> Result<T, OpenError> + Send) -> Result<T, OpenError> {
-    std::thread::scope(|scope| {
-        let thread = std::thread::Builder::new().name("agenthub-open".into()).spawn_scoped(scope, || {
-            // SAFETY: this thread initialises COM once and uninitialises it after `work`, which drops every COM object.
-            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()? };
+/// Runs `work` on a fresh single-threaded COM apartment, which the shell needs: its extensions may assume one. Waits
+/// at most [`SHELL_DEADLINE`]; a shell that hangs keeps only that thread.
+pub(super) fn on_shell_thread<T: Send + 'static>(work: impl FnOnce() -> Result<T, OpenError> + Send + 'static) -> Result<T, OpenError> {
+    let (answer, answered) = mpsc::sync_channel(1);
+    std::thread::Builder::new().name("agenthub-open".into()).spawn(move || {
+        // SAFETY: this thread initialises COM once and uninitialises it after `work`, which drops every COM object.
+        let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok() }.map_err(OpenError::from).and_then(|()| {
             let result = work();
             // SAFETY: balances the successful CoInitializeEx above.
             unsafe { CoUninitialize() };
             result
-        })?;
-        thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    })
+        });
+        // The caller may have given up waiting.
+        let _ = answer.send(result);
+    })?;
+    match answered.recv_timeout(SHELL_DEADLINE) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(OpenError::TimedOut(SHELL_DEADLINE)),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(OpenError::Ended),
+    }
 }
 
 fn shell_open(target: &str) -> Result<(), OpenError> {

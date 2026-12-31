@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>AgentHub</string>
+	<key>CFBundleExecutable</key>
+	<string>AgentHub</string>
+	<key>CFBundleIconFile</key>
+	<string>AgentHub</string>
+	<key>CFBundleIdentifier</key>
+	<string>@BUNDLE_ID@</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>AgentHub</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.productivity</string>
+	<!-- SMAppService (start at login) and the notification APIs need macOS 13. -->
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<!-- A menu-bar app: it starts without a Dock icon and takes one only while a window is open
+	     (crates/desktop/src/shell/idle.rs switches the activation policy). -->
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+	<!-- Shown in the Screen Recording prompt. Accessibility (for controlling this Mac) has no text of its own;
+	     macOS names the app instead. -->
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>AgentHub shows this Mac's screen to your other devices, and to an agent you allowed, only while you share it.</string>
+</dict>
+</plist>

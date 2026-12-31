@@ -133,6 +133,8 @@ jobs:
       - name: Display at 1920x1080, like the target laptop
         run: ./packaging/windows/set-resolution.ps1
       - name: Device tests on the real desktop (desktop duplication, SendInput, hooks, UI Automation, Start menu)
+        # Each test ends itself after its own limit and names where it was; this is the backstop.
+        timeout-minutes: 12
         env: { AGENTHUB_DEVICE_LIVE_TESTS: disposable-runner }
         run: cargo test -p agenthub-device --lib windows::live_tests -- --ignored --test-threads=1 --nocapture
       - name: Screenshot

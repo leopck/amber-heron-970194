@@ -96,7 +96,7 @@ pub fn open(target: Target, cx: &mut App) {
         mark_read(id, cx);
     }
     match target {
-        Target::Conversation { conversation, .. } => super::hooks::open_conversation(&conversation, cx),
+        Target::Conversation { conversation, .. } => crate::app::open_conversation(&conversation, cx),
         Target::House { .. } => super::house::open(cx),
     }
 }

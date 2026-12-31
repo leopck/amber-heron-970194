@@ -44,7 +44,8 @@ struct TurnSlot {
 
 pub struct ConversationModel {
     view: Entity<ChatView>,
-    source: Arc<dyn TurnSource>,
+    /// The open conversation's turns; `None` until one is opened.
+    source: Option<Arc<dyn TurnSource>>,
     context: PrepareContext,
     slots: HashMap<SharedString, TurnSlot>,
     loading: HashSet<SharedString>,
@@ -57,7 +58,7 @@ pub struct ConversationModel {
 }
 
 impl ConversationModel {
-    pub fn new(view: Entity<ChatView>, source: Arc<dyn TurnSource>, cx: &mut Context<Self>) -> Self {
+    pub fn new(view: Entity<ChatView>, cx: &mut Context<Self>) -> Self {
         cx.subscribe(&view, |this, _, event, cx| match event {
             ChatEvent::Viewport { first, last } => this.viewport(*first, *last, cx),
             ChatEvent::ToggleFold { turn, group } => this.toggle(turn, group.clone(), cx),
@@ -68,7 +69,7 @@ impl ConversationModel {
         .detach();
         Self {
             view,
-            source,
+            source: None,
             context: PrepareContext::default(),
             slots: HashMap::new(),
             loading: HashSet::new(),
@@ -108,7 +109,7 @@ impl ConversationModel {
     /// Shows the conversation of `source`, scrolled to its end.
     pub fn open(&mut self, source: Arc<dyn TurnSource>, cx: &mut Context<Self>) {
         self.generation += 1;
-        self.source = source;
+        self.source = Some(source);
         self.slots.clear();
         self.loading.clear();
         self.states.clear();
@@ -126,7 +127,7 @@ impl ConversationModel {
     }
 
     fn fetch_index(&mut self, cx: &mut Context<Self>) {
-        let index = self.source.index();
+        let Some(index) = self.source.as_ref().map(|s| s.index()) else { return };
         let generation = self.generation;
         cx.spawn(async move |this, cx| {
             let index = index.await;
@@ -213,8 +214,8 @@ impl ConversationModel {
     }
 
     fn load(&mut self, ids: Vec<SharedString>, cx: &mut Context<Self>) {
+        let Some(fetch) = self.source.as_ref().map(|s| s.load(ids.clone())) else { return };
         self.loading.extend(ids.iter().cloned());
-        let fetch = self.source.load(ids.clone());
         let context = self.context.clone();
         let generation = self.generation;
         let prepared = cx.background_spawn(async move {
@@ -350,9 +351,9 @@ impl ConversationModel {
             self.rebuild(turn, cx);
             return;
         }
+        let Some(fetch) = self.source.as_ref().map(|s| s.full_output(turn.clone(), part.clone())) else { return };
         self.context.fetching.insert(key.clone());
         self.rebuild(turn, cx);
-        let fetch = self.source.full_output(turn.clone(), part.clone());
         let (turn, generation) = (turn.clone(), self.generation);
         cx.spawn(async move |this, cx| {
             let result = fetch.await;

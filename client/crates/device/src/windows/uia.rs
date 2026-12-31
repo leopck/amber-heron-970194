@@ -7,7 +7,8 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::Duration;
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, VARIANT_FALSE, VARIANT_TRUE, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
@@ -54,7 +55,15 @@ pub enum UiaError {
     Thread(#[from] std::io::Error),
     #[error("the UI Automation thread ended")]
     Ended,
+    #[error("an app did not answer UI Automation within {0:?}")]
+    TimedOut(Duration),
 }
+
+/// The longest a caller waits for the elements of the app in front; windows are read one by one, each bounded by the
+/// transaction timeout, so a slow but working app still fits.
+const FOREGROUND_DEADLINE: Duration = Duration::from_secs(8);
+/// The longest a check before a click or Enter waits: it runs before every risky step and must stay quick.
+const CHECK_DEADLINE: Duration = Duration::from_secs(2);
 
 /// Work for the UI Automation thread, given its session or the error that kept the session from opening.
 type Job = Box<dyn FnOnce(Result<&Session, &windows::core::Error>) + Send>;
@@ -62,27 +71,30 @@ type Job = Box<dyn FnOnce(Result<&Session, &windows::core::Error>) + Send>;
 /// The UI Automation thread, started on first use and again if it ever ended.
 #[derive(Default)]
 pub struct Automation {
-    jobs: Mutex<Option<mpsc::Sender<Job>>>,
+    /// The current thread's queue; shared so a caller that gave up can tell whether it is still the current one.
+    jobs: Mutex<Option<Arc<mpsc::Sender<Job>>>>,
 }
 
 impl Automation {
     /// The app in front, its window title and its interactable elements on `display`, at most `limit`.
     pub fn foreground(&self, display: OsRect, limit: usize) -> Result<Foreground, UiaError> {
-        self.run(move |session| session.foreground(display, limit))
+        self.run(FOREGROUND_DEADLINE, move |session| session.foreground(display, limit))
     }
 
     /// The app in front and the buttons that Enter or Space would press there, read without walking any tree.
     pub fn focus(&self) -> Result<Focus, UiaError> {
-        self.run(Session::focus)
+        self.run(CHECK_DEADLINE, Session::focus)
     }
 
     /// The button, link or menu item a click at `point` (virtual-desktop pixels) would press, if any.
     pub fn element_at(&self, point: POINT) -> Result<Option<RawElement>, UiaError> {
-        self.run(move |session| session.element_at(point))
+        self.run(CHECK_DEADLINE, move |session| session.element_at(point))
     }
 
-    /// Runs `work` on the UI Automation thread and waits for its answer.
-    fn run<T: Send + 'static>(&self, work: impl FnOnce(&Session) -> Result<T, UiaError> + Send + 'static) -> Result<T, UiaError> {
+    /// Runs `work` on the UI Automation thread and waits at most `deadline` for its answer. A thread that is still
+    /// busy then (an app that hangs inside a UI Automation call) is left to finish on its own, and the next call starts
+    /// a fresh one, so a stuck app costs each caller at most the deadline.
+    fn run<T: Send + 'static>(&self, deadline: Duration, work: impl FnOnce(&Session) -> Result<T, UiaError> + Send + 'static) -> Result<T, UiaError> {
         let (answer, answered) = mpsc::sync_channel(1);
         let job: Job = Box::new(move |session| {
             let result = session.map_err(|error| UiaError::Com(error.clone())).and_then(work);
@@ -91,15 +103,31 @@ impl Automation {
         });
         let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
         let sender = match jobs.as_ref() {
-            Some(sender) => sender.clone(),
-            None => jobs.insert(start_thread()?).clone(),
+            Some(sender) => Arc::clone(sender),
+            None => Arc::clone(jobs.insert(Arc::new(start_thread()?))),
         };
         if sender.send(job).is_err() {
             *jobs = None;
             return Err(UiaError::Ended);
         }
         drop(jobs);
-        answered.recv().map_err(|mpsc::RecvError| UiaError::Ended)?
+        match answered.recv_timeout(deadline) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.abandon(&sender);
+                Err(UiaError::TimedOut(deadline))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(UiaError::Ended),
+        }
+    }
+
+    /// Forgets the thread behind `stuck`, unless another caller already replaced it. Its queued jobs are dropped with
+    /// it once it finishes, which their callers see as `Ended` or as their own timeout.
+    fn abandon(&self, stuck: &Arc<mpsc::Sender<Job>>) {
+        let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        if jobs.as_ref().is_some_and(|current| Arc::ptr_eq(current, stuck)) {
+            *jobs = None;
+        }
     }
 }
 
