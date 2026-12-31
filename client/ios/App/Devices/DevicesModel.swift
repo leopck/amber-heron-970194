@@ -26,7 +26,8 @@ final class DevicesModel {
     var allowAgents: Bool { settings.allowAgents }
 
     func thisDevice(push: HubPush) -> HubDeviceInfo {
-        settings.deviceInfo(name: UIDevice.current.name, push: push)
+        if settings.deviceName == nil { settings.deviceName = UIDevice.current.name }
+        return settings.deviceInfo(push: push)
     }
 
     func setAllow(viewing: Bool, agents: Bool) {

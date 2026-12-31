@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds the Rust core (client/crates/core, feature `bindings`) for the iPhone app:
 #   Core/AgentHubCore.xcframework   static library for devices and the simulator, with its C header and module map
-#   Core/Swift/agenthub_core.swift  the Swift API UniFFI generates from the library
+#   Core/Swift/AgentHubCore.swift   the Swift API UniFFI generates from the library (module names: core/uniffi.toml)
 # Run it before building the app and whenever the core changed.
 #
 # Usage: scripts/build-core.sh [all|simulator|device]   (default: all)
@@ -24,8 +24,10 @@ device) triples="aarch64-apple-ios" ;;
 *) echo "usage: $0 [all|simulator|device]" >&2; exit 2 ;;
 esac
 
+# From inside client/, so rustup uses client/rust-toolchain.toml (where the iOS targets are installed).
+cd "$client"
 for triple in $triples; do
-  IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build --manifest-path "$client/Cargo.toml" --locked -p agenthub-core \
+  IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build --locked -p agenthub-core \
     --features bindings --lib --profile "$profile" --target "$triple" --target-dir "$target_dir"
 done
 
@@ -34,7 +36,7 @@ library_dir() { echo "$target_dir/$1/$([ "$profile" = dev ] && echo debug || ech
 
 # The core's own `uniffi-bindgen` reads the exported API from the built library, so the Swift always matches it.
 mkdir -p "$work/headers" "$ios/Core/Swift"
-cargo run --manifest-path "$client/Cargo.toml" --locked --release -p agenthub-core --features bindgen --bin uniffi-bindgen \
+cargo run --locked --release -p agenthub-core --features bindgen --bin uniffi-bindgen \
   --target-dir "$target_dir" -- \
   generate --library "$(library_dir "$first_triple")/lib$crate.a" --language swift --out-dir "$work/generated"
 mv "$work/generated"/*.h "$work/headers/"

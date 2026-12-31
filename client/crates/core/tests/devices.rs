@@ -202,7 +202,7 @@ async fn an_agent_run_asks_once_then_looks_at_the_screen() {
     let (status, answer) = look(run_token(&project.id, &response)).await;
     assert_eq!(status, 200, "{answer}");
     let text = answer["text"].as_str().unwrap_or_default();
-    assert!(text.contains("App: Fake") && text.contains("\"OK\""), "{answer}");
+    assert!(text.contains("Fake") && text.contains("button \"OK\""), "{answer}");
     assert!(answer["picture"].as_str().is_some_and(|p| !p.is_empty()), "the picture came with the answer");
     let (status, _) = look(run_token(&project.id, &response)).await;
     assert_eq!(status, 200);

@@ -16,7 +16,7 @@ value class TextStyle(val bits: Int) {
     }
 }
 
-/** `start`/`end` are UTF-16 offsets into the text (the bridge converts the core's byte offsets once). */
+/** `start`/`end` are UTF-16 offsets into the text. */
 data class Span(val start: Int, val end: Int, val style: TextStyle, val link: Int?)
 
 data class Inline(val text: String, val spans: List<Span>, val links: List<String>)

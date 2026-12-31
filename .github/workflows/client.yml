@@ -118,6 +118,8 @@ jobs:
           Get-CimInstance Win32_OperatingSystem | Format-List Caption, Version
           Get-CimInstance Win32_VideoController | Format-List Name, CurrentHorizontalResolution, CurrentVerticalResolution
           whoami /groups | Select-String 'Mandatory Label'
+      - name: Display at 1920x1080, like the target laptop
+        run: ./packaging/windows/set-resolution.ps1
       - name: Device tests on the real desktop (desktop duplication, SendInput, hooks, UI Automation, Start menu)
         env: { AGENTHUB_DEVICE_LIVE_TESTS: disposable-runner }
         run: cargo test -p agenthub-device --lib windows::live_tests -- --ignored --test-threads=1 --nocapture
@@ -140,12 +142,16 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 30
     defaults:
-      run: { shell: pwsh }
+      run: { shell: pwsh, working-directory: client }
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: agenthub-windows, path: '${{ runner.temp }}/dist' }
       - name: What this machine has
         run: Get-CimInstance Win32_VideoController | Format-List Name, CurrentHorizontalResolution, CurrentVerticalResolution
+      - name: Display at 1920x1080, like the target laptop
+        run: ./packaging/windows/set-resolution.ps1
       - name: Install for this user only, without administrator rights
         run: |
           $setup = Get-ChildItem "$env:RUNNER_TEMP\dist\*-setup.exe" | Select-Object -First 1
@@ -161,14 +167,27 @@ jobs:
           $pictures = "$env:RUNNER_TEMP\pictures"
           $app = Start-Process -FilePath $env:AGENTHUB_EXE -ArgumentList '--bench-scroll' -PassThru -NoNewWindow `
             -RedirectStandardOutput "$pictures\bench-scroll.txt" -RedirectStandardError "$pictures\bench-scroll-errors.txt"
-          Start-Sleep -Seconds 8
-          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          $screen = [System.Windows.Forms.SystemInformation]::VirtualScreen
-          $bitmap = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
-          [System.Drawing.Graphics]::FromImage($bitmap).CopyFromScreen($screen.Left, $screen.Top, 0, 0, $bitmap.Size)
-          $bitmap.Save("$pictures\app-running.png")
-          if (-not $app.WaitForExit(15 * 60 * 1000)) { $app.Kill(); throw 'the scroll benchmark did not finish in 15 minutes' }
-          "### Scroll benchmark on this runner (WARP, no GPU: a pessimistic bound)" >> $env:GITHUB_STEP_SUMMARY
+          $null = $app.Handle # keeps the handle open, so ExitCode can be read after the process ended
+          # The whole process as Windows counts it, sampled from outside: private bytes (committed memory only this
+          # process uses) and working set (what is in RAM now), highest values seen.
+          $privateMax = 0; $workingSetMax = 0; $deadline = (Get-Date).AddMinutes(15); $screenshotAt = (Get-Date).AddSeconds(8)
+          while (-not $app.HasExited -and (Get-Date) -lt $deadline) {
+            $app.Refresh()
+            $privateMax = [Math]::Max($privateMax, $app.PrivateMemorySize64)
+            $workingSetMax = [Math]::Max($workingSetMax, $app.WorkingSet64)
+            if ($screenshotAt -and (Get-Date) -ge $screenshotAt) {
+              Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+              $screen = [System.Windows.Forms.SystemInformation]::VirtualScreen
+              $bitmap = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
+              [System.Drawing.Graphics]::FromImage($bitmap).CopyFromScreen($screen.Left, $screen.Top, 0, 0, $bitmap.Size)
+              $bitmap.Save("$pictures\app-running.png")
+              $screenshotAt = $null
+            }
+            Start-Sleep -Milliseconds 250
+          }
+          if (-not $app.HasExited) { $app.Kill(); throw 'the scroll benchmark did not finish in 15 minutes' }
+          "### Scroll benchmark on this runner (1920x1080, WARP, no GPU: a pessimistic bound)" >> $env:GITHUB_STEP_SUMMARY
+          "Whole process, highest seen: private bytes $([Math]::Round($privateMax / 1MB)) MiB, working set $([Math]::Round($workingSetMax / 1MB)) MiB" >> $env:GITHUB_STEP_SUMMARY
           '```' >> $env:GITHUB_STEP_SUMMARY
           Get-Content "$pictures\bench-scroll.txt" >> $env:GITHUB_STEP_SUMMARY
           '```' >> $env:GITHUB_STEP_SUMMARY

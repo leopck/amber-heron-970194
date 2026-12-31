@@ -83,6 +83,7 @@ class CoreBridge private constructor(
     /** Blocks of each text part seen, by "turn/response/part". */
     private val blocks = ConcurrentHashMap<String, List<Block>>()
 
+    override fun isSignedIn(): Boolean = client.isSignedIn()
     override suspend fun login(username: String, password: String): User = call { client.login(username, password).toKit() }
     override suspend fun logout() = call { client.logout() }
     override suspend fun meta(): Meta = call {
@@ -149,7 +150,7 @@ class CoreBridge private constructor(
     // ------------------------------------------------------------ events
 
     private fun deliver(event: HubEvent) {
-        val kit = when (event) {
+        val kit: CoreEvent = when (event) {
             is HubEvent.Connection -> CoreEvent.Connection(event.state.toKit())
             is HubEvent.Conversation -> CoreEvent.ConversationNewest(event.id, event.page.toKit())
             is HubEvent.Turn -> {
@@ -164,6 +165,8 @@ class CoreBridge private constructor(
             is HubEvent.Hosting -> CoreEvent.Hosting(event.sessions.map { it.toKit() })
             is HubEvent.Assist -> CoreEvent.Assist(event.assist, event.event.toKit())
             HubEvent.SignedOut -> CoreEvent.SignedOut
+            // More history was stored; the chat pages through earlierTurns, which reads it, so nothing to tell.
+            is HubEvent.IndexGrew -> return
         }
         onEvent(kit)
     }
@@ -275,7 +278,10 @@ private class RemoteScreenBridge(private val remote: HubRemoteScreen) : RemoteSc
 
     override fun presented() = remote.presented()
     override fun input(events: List<RemoteInput>) = remote.input(events.map { HostBridge.toHub(it) })
-    override fun close() = remote.close()
+    override fun close() {
+        remote.end()
+        remote.close()
+    }
 }
 
 // ------------------------------------------------------------ plain conversions

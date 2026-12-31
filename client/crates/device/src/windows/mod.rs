@@ -20,7 +20,11 @@ mod capture;
 #[cfg(windows)]
 mod display;
 #[cfg(windows)]
+mod duplication;
+#[cfg(windows)]
 mod elevation;
+#[cfg(windows)]
+mod graphics_capture;
 #[cfg(windows)]
 mod hooks;
 #[cfg(windows)]

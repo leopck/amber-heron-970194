@@ -117,7 +117,7 @@ impl Row {
     /// What separates this row from the previous one in copied text.
     pub fn joiner_before(&self) -> &'static str {
         match &self.body {
-            RowBody::Code { first: false, .. } => "\n",
+            RowBody::Code { first: false, .. } => "",
             RowBody::Text { nesting, .. } if nesting.marker.is_some() => "\n",
             _ => "\n\n",
         }

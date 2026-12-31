@@ -1,4 +1,3 @@
-import AgentHubKit
 import UIKit
 
 /// What a chat row draws for one Markdown block.
@@ -12,8 +11,8 @@ enum RenderedBlock {
     case question(text: String, options: [String])
 }
 
-/// Turns the core's Markdown blocks into attributed strings with Dynamic Type fonts. Results are cached by block id
-/// and version, so scrolling back to a row costs nothing; the cache is emptied when the text size setting changes.
+/// Turns the core's Markdown blocks into attributed strings with Dynamic Type fonts. Results are cached by block
+/// position and content, so scrolling back to a row costs nothing; the cache is emptied when the text size setting changes.
 @MainActor
 final class BlockRenderer {
     private let cache = NSCache<NSString, Box>()
@@ -31,7 +30,7 @@ final class BlockRenderer {
             cache.removeAllObjects()
             category = current
         }
-        let key = "\(item.id):\(item.version)" as NSString
+        let key = "\(item.index):\(item.version)" as NSString
         if let cached = cache.object(forKey: key) { return cached.value }
         let rendered = render(item.block)
         cache.setObject(Box(rendered), forKey: key)
@@ -66,7 +65,7 @@ final class BlockRenderer {
             text.append(inline(content, style: .body, indent: depth))
         case .heading(let level, let content):
             text.append(inline(content, style: Self.headingStyle(level), indent: depth, bold: true))
-        case .list(let start, let items):
+        case .listBlock(let start, let items):
             appendList(start: start, items: items, depth: depth, to: text)
         case .quote(let blocks):
             let quoted = NSMutableAttributedString()
@@ -111,10 +110,9 @@ final class BlockRenderer {
         let text = NSMutableAttributedString(string: content.text, attributes: [
             .font: font, .foregroundColor: UIColor.label, .paragraphStyle: Self.indented(indent),
         ])
-        let offsets = TextOffsets.utf16Offsets(in: content.text, utf8Offsets: content.spans.flatMap { [Int($0.start), Int($0.end)] })
-        for (index, span) in content.spans.enumerated() {
-            let range = NSRange(location: offsets[index * 2], length: offsets[index * 2 + 1] - offsets[index * 2])
-            guard range.length > 0 else { continue }
+        for span in content.spans {
+            let range = NSRange(location: Int(span.startUtf16), length: Int(span.endUtf16) - Int(span.startUtf16))
+            guard range.length > 0, NSMaxRange(range) <= text.length else { continue }
             text.addAttributes(attributes(span, base: font, links: content.links), range: range)
         }
         return text
@@ -143,10 +141,9 @@ final class BlockRenderer {
     static func code(_ code: String, tokens: [MdToken]) -> NSAttributedString {
         let font = UIFontMetrics(forTextStyle: .body).scaledFont(for: .monospacedSystemFont(ofSize: 14, weight: .regular))
         let text = NSMutableAttributedString(string: code, attributes: [.font: font, .foregroundColor: UIColor.label])
-        let offsets = TextOffsets.utf16Offsets(in: code, utf8Offsets: tokens.flatMap { [Int($0.start), Int($0.end)] })
-        for (index, token) in tokens.enumerated() {
-            let range = NSRange(location: offsets[index * 2], length: offsets[index * 2 + 1] - offsets[index * 2])
-            guard range.length > 0 else { continue }
+        for token in tokens {
+            let range = NSRange(location: Int(token.startUtf16), length: Int(token.endUtf16) - Int(token.startUtf16))
+            guard range.length > 0, NSMaxRange(range) <= text.length else { continue }
             text.addAttribute(.foregroundColor, value: color(token.kind), range: range)
         }
         return text

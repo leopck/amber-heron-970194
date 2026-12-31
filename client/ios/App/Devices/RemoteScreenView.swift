@@ -103,11 +103,9 @@ final class RemoteScreenView: UIView, UIGestureRecognizerDelegate, UIPointerInte
         if !controls, keyboardSink.isFirstResponder { keyboardSink.resignFirstResponder() }
     }
 
-    nonisolated func gestureRecognizer(_ first: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
-        MainActor.assumeIsolated {
-            let pair: Set<UIGestureRecognizer> = [first, other]
-            return pair == [pinch, twoFingerPan] || pair.contains(hover)
-        }
+    func gestureRecognizer(_ first: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        let pair: Set<UIGestureRecognizer> = [first, other]
+        return pair == [pinch, twoFingerPan] || pair.contains(hover)
     }
 
     @objc private func tapped(_ gesture: UITapGestureRecognizer) {
@@ -216,8 +214,8 @@ final class RemoteScreenView: UIView, UIGestureRecognizerDelegate, UIPointerInte
     // MARK: Pointer
 
     /// The remote screen draws its own pointer, so the iPad's is hidden over it while controlling.
-    nonisolated func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
-        MainActor.assumeIsolated { controls ? UIPointerStyle.hidden() : nil }
+    func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
+        controls ? UIPointerStyle.hidden() : nil
     }
 
     // MARK: Hardware keys

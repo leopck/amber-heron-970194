@@ -70,6 +70,7 @@ private struct ProjectsList: View {
 }
 
 private struct ConversationsList: View {
+    @Environment(Hub.self) private var hub
     @Bindable var browse: BrowseModel
 
     var body: some View {
@@ -96,7 +97,7 @@ private struct ConversationsList: View {
         .toolbar {
             Button("New conversation", systemImage: "square.and.pencil") { Task { await browse.newConversation() } }
                 .keyboardShortcut("n", modifiers: .command)
-                .disabled(browse.projectID == nil)
+                .disabled(browse.projectID == nil || hub.devices.remote != nil)
         }
     }
 }

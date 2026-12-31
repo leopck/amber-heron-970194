@@ -87,6 +87,32 @@ pub fn row(rc: RowContext, window: &mut Window, cx: &mut Context<ChatView>) -> A
         .into_any_element()
 }
 
+/// A turn that is not loaded yet: an empty block of its estimated height with faint lines where text will be.
+pub fn placeholder(height: f32, cx: &mut Context<ChatView>) -> AnyElement {
+    let t = theme(cx);
+    let bar = |width: f32| div().h(px(10.)).w(relative(width)).rounded(px(4.)).bg(t.panel_2);
+    div()
+        .w_full()
+        .flex()
+        .justify_center()
+        .px(px(SIDE_PADDING))
+        .h(px(height))
+        .overflow_hidden()
+        .child(
+            div()
+                .w_full()
+                .max_w(px(COLUMN_WIDTH))
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .pt(px(12.))
+                .child(bar(0.4))
+                .child(bar(0.9))
+                .child(bar(0.75)),
+        )
+        .into_any_element()
+}
+
 fn selectable(rc: &RowContext, text: &RichText, t: &Theme) -> SelectableText {
     SelectableText::new(rc.ix, text.text.clone(), text_runs(&text.runs, t), rc.hits, rc.selected.clone(), t.selection)
 }

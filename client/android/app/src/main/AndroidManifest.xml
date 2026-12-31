@@ -11,6 +11,14 @@
     <!-- Showing this screen to the owner's other devices, after the owner agreed for that session. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
 
+    <!-- An agent may open an app by its name: the control service looks through the apps a person can start. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
     <application
         android:name=".AgentHubApp"
         android:allowBackup="false"

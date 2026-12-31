@@ -1,0 +1,171 @@
+package com.agenthub.android.device
+
+import android.accessibilityservice.AccessibilityService
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import com.agenthub.kit.control.HostingIndicator
+import com.agenthub.kit.control.PixelRect
+import com.agenthub.kit.control.Prompts
+
+/** What a person is asked over other apps: a title, headed sections and a footnote. */
+data class PromptContent(val title: String, val sections: List<Pair<String, String>>, val footnote: String)
+
+/**
+ * The control service's own windows, drawn over every app: the indicator with its Stop button while someone uses
+ * this phone (it also notices a person's touches anywhere), the frames an agent shows, and permission prompts.
+ */
+class ControlOverlay(private val service: AccessibilityService, private val onOutsideTouch: (atMs: Long) -> Unit) {
+    private val windows = service.getSystemService(WindowManager::class.java)
+    private val handler = Handler(Looper.getMainLooper())
+    private var indicator: View? = null
+    private var marks: View? = null
+    private var prompt: View? = null
+    private var promptAnswer: ((Boolean?) -> Unit)? = null
+
+    fun show(hosting: HostingIndicator) {
+        val text = when (hosting) {
+            HostingIndicator.Nobody -> return hide()
+            is HostingIndicator.Watched -> "${hosting.by.joinToString()} sees this screen"
+            is HostingIndicator.Controlled -> "${hosting.by.joinToString()} controls this phone"
+            is HostingIndicator.AgentWorking -> "An agent is using this phone · touch to stop"
+        }
+        val view = indicator ?: indicatorView().also {
+            windows.addView(it, params(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, touchable = true, gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+            indicator = it
+        }
+        (view.findViewWithTag<TextView>(TAG_TEXT)).text = text
+    }
+
+    fun hide() {
+        indicator?.let(windows::removeView)
+        indicator = null
+    }
+
+    @SuppressLint("ClickableViewAccessibility") // Only watches touches outside it; its button is an ordinary button.
+    private fun indicatorView(): View {
+        val row = LinearLayout(service).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(Color.argb(235, 200, 30, 50))
+            setPadding(dp(14), dp(6), dp(6), dp(6))
+        }
+        row.addView(TextView(service).apply {
+            tag = TAG_TEXT
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        })
+        row.addView(Button(service).apply {
+            text = "Stop"
+            setOnClickListener { PromptAnswerReceiver.stopAll(service) }
+        })
+        row.setOnTouchListener { _, event ->
+            if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) onOutsideTouch(event.eventTime)
+            false
+        }
+        return row
+    }
+
+    /** Frames around what an agent points at, with its text, for a few seconds. Touches pass through. */
+    fun showMarks(text: String, rects: List<PixelRect>) {
+        marks?.let(windows::removeView)
+        val view = MarksView(service, Prompts.oneLine(text, SHOW_MAX_CHARS), rects)
+        windows.addView(view, params(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT, touchable = false, gravity = Gravity.TOP or Gravity.START))
+        marks = view
+        handler.postDelayed({ if (marks === view) { windows.removeView(view); marks = null } }, SHOW_MS)
+    }
+
+    /** A question over all apps. A new question closes the previous one unanswered. */
+    fun ask(content: PromptContent, onAnswer: (Boolean?) -> Unit) {
+        closePrompt()
+        val card = LinearLayout(service).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(Color.WHITE)
+            setPadding(dp(20), dp(18), dp(20), dp(12))
+        }
+        card.addView(label(content.title, 18f, bold = true))
+        for ((heading, body) in content.sections) {
+            card.addView(label(heading, 13f, bold = true, color = Color.DKGRAY).apply { setPadding(0, dp(12), 0, 0) })
+            card.addView(label(body, 15f))
+        }
+        card.addView(label(content.footnote, 12f, color = Color.GRAY).apply { setPadding(0, dp(12), 0, 0) })
+        val buttons = LinearLayout(service).apply { gravity = Gravity.END }
+        buttons.addView(Button(service).apply { text = Prompts.REFUSE; setOnClickListener { answer(false) } })
+        buttons.addView(Button(service).apply { text = Prompts.ALLOW; setOnClickListener { answer(true) } })
+        card.addView(buttons)
+        val layout = params(dp(340), WindowManager.LayoutParams.WRAP_CONTENT, touchable = true, gravity = Gravity.CENTER)
+        layout.dimAmount = 0.4f
+        layout.flags = layout.flags or WindowManager.LayoutParams.FLAG_DIM_BEHIND
+        windows.addView(card, layout)
+        prompt = card
+        promptAnswer = onAnswer
+    }
+
+    fun closePrompt() = answer(null)
+
+    private fun answer(allowed: Boolean?) {
+        prompt?.let(windows::removeView)
+        prompt = null
+        promptAnswer?.invoke(allowed)
+        promptAnswer = null
+    }
+
+    private fun label(text: String, sizeSp: Float, bold: Boolean = false, color: Int = Color.BLACK) = TextView(service).apply {
+        this.text = text
+        setTextColor(color)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp)
+        if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
+    }
+
+    private fun params(width: Int, height: Int, touchable: Boolean, gravity: Int) = WindowManager.LayoutParams(
+        width, height,
+        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            (if (touchable) WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+            else WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE),
+        PixelFormat.TRANSLUCENT,
+    ).apply { this.gravity = gravity }
+
+    private fun rounded(color: Int) = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(16).toFloat()
+    }
+
+    private fun dp(value: Int): Int = (value * service.resources.displayMetrics.density).toInt()
+
+    private class MarksView(context: Context, private val text: String, private val rects: List<PixelRect>) : View(context) {
+        private val frame = Paint().apply { style = Paint.Style.STROKE; strokeWidth = 6f; color = Color.rgb(255, 170, 0) }
+        private val bubble = Paint().apply { color = Color.argb(230, 30, 30, 30) }
+        private val words = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 42f }
+        private val location = IntArray(2)
+
+        override fun onDraw(canvas: Canvas) {
+            getLocationOnScreen(location)
+            for (r in rects) canvas.drawRect((r.left - location[0]).toFloat(), (r.top - location[1]).toFloat(), (r.right - location[0]).toFloat(), (r.bottom - location[1]).toFloat(), frame)
+            if (text.isEmpty()) return
+            val top = height * 0.78f
+            canvas.drawRect(0f, top, width.toFloat(), top + 120f, bubble)
+            canvas.drawText(text, 0, text.length, 32f, top + 75f, words)
+        }
+    }
+
+    private companion object {
+        const val TAG_TEXT = "indicator-text"
+        const val SHOW_MS = 6000L
+        const val SHOW_MAX_CHARS = 200
+    }
+}

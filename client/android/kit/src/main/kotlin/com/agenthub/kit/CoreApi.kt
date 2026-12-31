@@ -62,6 +62,8 @@ interface RemoteScreen {
 class ScreenPatch(val x: Int, val y: Int, val width: Int, val height: Int, val bgra: ByteArray)
 
 interface CoreApi {
+    /** A saved login was restored or the person signed in. */
+    fun isSignedIn(): Boolean
     suspend fun login(username: String, password: String): User
     suspend fun logout()
     suspend fun meta(): Meta

@@ -93,7 +93,7 @@ impl Builder<'_> {
 pub fn turn_rows(turn: &Turn, cx: &PrepareContext, cache: &mut BlockCache) -> Vec<Arc<Row>> {
     let mut b = Builder { cx, turn_id: turn.id.as_str().into(), rows: Vec::new() };
     let attachments = turn.attachments.iter().map(|a| SharedString::from(a.name.clone())).collect();
-    let prompt = plain(&turn.prompt, Ink::Text);
+    let prompt = plain(turn.prompt.clone().into(), Ink::Text);
     b.push(&[0], RowBody::Prompt { text: prompt, attachments, state: turn_state(&turn.status) }, gap::BLOCK);
     let mut next_cache = BlockCache::default();
     for (ri, response) in turn.responses.iter().enumerate() {
@@ -146,7 +146,7 @@ fn response_rows(b: &mut Builder, ri: usize, response: &Response, cache: &BlockC
             Part::Thinking { id, text } => {
                 let group: SharedString = id.clone().into();
                 let open = b.cx.unfolded.groups.contains(&group);
-                let text = plain(text, Ink::Muted);
+                let text = plain(text.clone().into(), Ink::Muted);
                 b.push(&[3, ri, pi], RowBody::Thinking { part_id: group, text, open }, gap::BLOCK);
             }
             Part::Other { summary, .. } => b.push(&[4, ri, pi], RowBody::Note(summary.clone().into()), gap::BLOCK),
@@ -155,7 +155,7 @@ fn response_rows(b: &mut Builder, ri: usize, response: &Response, cache: &BlockC
     }
     flush_tools(b, ri, response.parts.len(), &mut tools, state == TurnState::Running);
     if let Some(error) = &response.error {
-        b.push(&[5, ri], RowBody::Error(plain(error, Ink::Err)), gap::BLOCK);
+        b.push(&[5, ri], RowBody::Error(plain(error.clone().into(), Ink::Err)), gap::BLOCK);
     }
     if state == TurnState::Running {
         b.push(&[6, ri], RowBody::Working, gap::BLOCK);
@@ -269,8 +269,62 @@ fn with(path: &[usize], i: usize) -> Vec<usize> {
 }
 
 fn table_copy_text(header: Option<&[Inline]>, rows: &[Vec<Inline>]) -> String {
-    let line = |cells: &[Inline]| cells.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join("\t");
+    let line = |cells: &[Inline]| cells.iter().map(|c| c.text.as_ref()).collect::<Vec<_>>().join("\t");
     header.into_iter().map(line).chain(rows.iter().map(|r| line(r))).collect::<Vec<_>>().join("\n")
+}
+
+/// Rough metrics of the text column, for estimated heights of rows that are not measured yet.
+mod metric {
+    pub const CHARS_PER_LINE: f32 = 110.0;
+    pub const PROMPT_CHARS_PER_LINE: f32 = 90.0;
+    pub const BODY_LINE: f32 = 23.2;
+    pub const CODE_LINE: f32 = 19.4;
+    pub const CODE_HEAD: f32 = 36.0;
+    pub const TABLE_ROW: f32 = 34.0;
+    pub const SMALL_ROW: f32 = 22.0;
+    pub const TOOL_STEP: f32 = 64.0;
+    /// Prompt bubble padding, response head and gaps of a typical turn.
+    pub const TURN_OVERHEAD: f32 = 110.0;
+}
+
+fn text_lines(len: usize, per_line: f32) -> f32 {
+    (len as f32 / per_line).ceil().max(1.0)
+}
+
+/// Estimated height of a row before it is drawn.
+pub fn estimate_row(row: &Row) -> f32 {
+    use metric::*;
+    let body = match &row.body {
+        RowBody::Prompt { text, .. } => text_lines(text.text.len(), PROMPT_CHARS_PER_LINE) * BODY_LINE + 24.0,
+        RowBody::Text { text, kind: TextKind::Heading(_), .. } => text_lines(text.text.len(), CHARS_PER_LINE) * BODY_LINE * 1.2 + 8.0,
+        RowBody::Text { text, .. } => text_lines(text.text.len(), CHARS_PER_LINE) * BODY_LINE,
+        RowBody::Code { text, first, .. } => {
+            text.text.lines().count().max(1) as f32 * CODE_LINE + if *first { CODE_HEAD + 12.0 } else { 0.0 } + 12.0
+        }
+        RowBody::Table { rows, header, .. } => (rows.len() + usize::from(header.is_some())) as f32 * TABLE_ROW,
+        RowBody::Image { .. } => super::render::IMAGE_HEIGHT,
+        RowBody::Tools { steps, open: true, .. } => SMALL_ROW + steps.len() as f32 * TOOL_STEP,
+        RowBody::Thinking { text, open: true, .. } => SMALL_ROW + text_lines(text.text.len(), CHARS_PER_LINE) * 20.0,
+        RowBody::Question { options, .. } => 90.0 + (options.len() as f32 / 3.0).ceil() * 36.0,
+        RowBody::Error(text) => text_lines(text.text.len(), CHARS_PER_LINE) * 20.0 + 20.0,
+        RowBody::ResponseHead { .. }
+        | RowBody::Tools { .. }
+        | RowBody::Thinking { .. }
+        | RowBody::Rule
+        | RowBody::Note(_)
+        | RowBody::Working => SMALL_ROW,
+    };
+    body + row.gap_after
+}
+
+/// Estimated height of a turn whose rows are known.
+pub fn estimate_rows(rows: &[Arc<Row>]) -> f32 {
+    rows.iter().map(|r| estimate_row(r)).sum()
+}
+
+/// Estimated height of a turn from the size of its text alone.
+pub fn estimate_weight(weight: u32) -> f32 {
+    metric::TURN_OVERHEAD + text_lines(weight as usize, metric::CHARS_PER_LINE) * metric::BODY_LINE
 }
 
 fn run(len: usize, style: RunStyle) -> Run {
@@ -278,9 +332,9 @@ fn run(len: usize, style: RunStyle) -> Run {
 }
 
 /// Unstyled text in one colour.
-pub fn plain(text: &str, ink: Ink) -> RichText {
+pub fn plain(text: SharedString, ink: Ink) -> RichText {
     let runs = if text.is_empty() { Vec::new() } else { vec![run(text.len(), RunStyle::plain(Face::Ui, Weight::Normal, ink))] };
-    RichText { text: SharedString::from(text.to_owned()), runs, links: Vec::new() }
+    RichText { text, runs, links: Vec::new() }
 }
 
 /// Markdown inline text: bold, italic, struck, `code` and links as style runs.
@@ -321,9 +375,9 @@ fn span_style(style: Style, weight: Weight) -> RunStyle {
     }
 }
 
-/// A code piece with its highlighting, without the final newline (the row ends the line).
+/// A code piece with its highlighting. The text is shared with the block, final newline included; the row hides the empty line it makes.
 fn highlighted(code: &CodeBlock) -> RichText {
-    let text = code.text.strip_suffix('\n').unwrap_or(&code.text);
+    let text = &code.text;
     let plain_code = RunStyle::plain(Face::Mono, Weight::Normal, Ink::Text2);
     let mut runs = Vec::with_capacity(code.spans.len() * 2 + 1);
     let mut at = 0usize;
@@ -341,7 +395,7 @@ fn highlighted(code: &CodeBlock) -> RichText {
     if text.len() > at {
         runs.push(run(text.len() - at, plain_code));
     }
-    RichText { text: SharedString::from(text.to_owned()), runs, links: Vec::new() }
+    RichText { text: SharedString::from(text.clone()), runs, links: Vec::new() }
 }
 
 fn token_ink(kind: TokenKind) -> Ink {

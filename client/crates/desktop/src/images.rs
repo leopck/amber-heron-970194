@@ -133,7 +133,7 @@ impl ImageStore {
 
 /// gpui draws BGRA; the conversion happens here, on the background thread, not while drawing.
 fn to_render_image(mut decoded: Decoded) -> Result<(Arc<RenderImage>, usize), LoadError> {
-    for px in decoded.rgba.chunks_exact_mut(4) {
+    for px in decoded.rgba.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
     let bytes = decoded.rgba.len();

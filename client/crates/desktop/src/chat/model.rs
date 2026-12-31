@@ -1,18 +1,31 @@
-//! The turns of the open conversation, turned into rows on background threads and handed to the [`ChatView`].
+//! The turns of the open conversation that are near the reader: loaded from a [`TurnSource`] and turned into rows on
+//! background threads, then handed to the [`ChatView`]. Turns far from the reader are dropped again, so memory does
+//! not grow with the length of the conversation.
 //!
 //! While a turn's rows are being built, newer versions of that turn wait; only the newest is built next, so a fast
 //! stream skips intermediate states instead of queueing them.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use agenthub_core::api::Turn;
 use gpui::{AppContext, Context, Entity, SharedString};
 
 use super::{
-    prepare::{BlockCache, PrepareContext, Unfolded, turn_rows},
-    row::Row,
-    view::ChatView,
+    prepare::{BlockCache, PrepareContext, estimate_weight, turn_rows},
+    source::TurnSource,
+    view::{ChatEvent, ChatView},
 };
+
+/// Turns loaded before and after the visible ones, so scrolling finds them ready.
+const KEEP_AROUND: usize = 40;
+/// Turns farther than this from the visible ones are dropped.
+const DROP_BEYOND: usize = 100;
+/// Turns asked for at once.
+const LOAD_CHUNK: usize = 20;
+
 #[derive(Default)]
 struct TurnSlot {
     turn: Option<Arc<Turn>>,
@@ -22,81 +35,169 @@ struct TurnSlot {
 
 pub struct ConversationModel {
     view: Entity<ChatView>,
+    source: Arc<dyn TurnSource>,
     context: PrepareContext,
     slots: HashMap<SharedString, TurnSlot>,
+    loading: HashSet<SharedString>,
+    visible: (usize, usize),
     /// Bumped when another conversation is opened, so late results of the old one are dropped.
     generation: u64,
 }
 
-type Prepared = Vec<(SharedString, Vec<Arc<Row>>, BlockCache)>;
-
 impl ConversationModel {
-    pub fn new(view: Entity<ChatView>) -> Self {
-        Self { view, context: PrepareContext::default(), slots: HashMap::new(), generation: 0 }
-    }
-
-    pub fn view(&self) -> &Entity<ChatView> {
-        &self.view
-    }
-
-    /// Shows these turns (oldest first) instead of whatever was open.
-    pub fn open(&mut self, turns: Vec<Arc<Turn>>, has_earlier: bool, cx: &mut Context<Self>) {
-        self.generation += 1;
-        self.slots.clear();
-        self.context.unfolded = Unfolded::default();
-        self.prepare_many(turns, cx, move |view, rows, cx| view.replace(rows, has_earlier, cx));
-    }
-
-    /// Adds older turns (oldest first) in front.
-    pub fn prepend(&mut self, turns: Vec<Arc<Turn>>, has_earlier: bool, cx: &mut Context<Self>) {
-        self.prepare_many(turns, cx, move |view, rows, cx| view.prepend(rows, has_earlier, cx));
-    }
-
-    fn prepare_many(
-        &mut self,
-        turns: Vec<Arc<Turn>>,
-        cx: &mut Context<Self>,
-        apply: impl FnOnce(&mut ChatView, Vec<(SharedString, Vec<Arc<Row>>)>, &mut Context<ChatView>) + 'static,
-    ) {
-        for turn in &turns {
-            let slot = self.slots.entry(turn.id.as_str().into()).or_default();
-            slot.turn = Some(turn.clone());
+    pub fn new(view: Entity<ChatView>, source: Arc<dyn TurnSource>, cx: &mut Context<Self>) -> Self {
+        cx.subscribe(&view, |this, _, event, cx| match event {
+            ChatEvent::Viewport { first, last } => this.viewport(*first, *last, cx),
+            ChatEvent::ToggleFold { turn, group } => this.toggle(turn, group.clone(), cx),
+            ChatEvent::Answer { .. } => {}
+        })
+        .detach();
+        Self {
+            view,
+            source,
+            context: PrepareContext::default(),
+            slots: HashMap::new(),
+            loading: HashSet::new(),
+            visible: (usize::MAX, usize::MAX),
+            generation: 0,
         }
-        let context = self.context.clone();
+    }
+
+    /// Turns whose rows are in memory.
+    pub fn loaded_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Shows the conversation of `source`, scrolled to its end.
+    pub fn open(&mut self, source: Arc<dyn TurnSource>, cx: &mut Context<Self>) {
+        self.generation += 1;
+        self.source = source;
+        self.slots.clear();
+        self.loading.clear();
+        self.context = PrepareContext::default();
+        self.visible = (usize::MAX, usize::MAX);
+        let index = self.source.index();
         let generation = self.generation;
-        let task = cx.background_spawn(async move {
-            turns
-                .iter()
-                .map(|turn| {
-                    let mut cache = BlockCache::default();
-                    let rows = turn_rows(turn, &context, &mut cache);
-                    (SharedString::from(turn.id.clone()), rows, cache)
-                })
-                .collect::<Prepared>()
-        });
         cx.spawn(async move |this, cx| {
-            let prepared = task.await;
-            this.update(cx, |this, cx| {
-                if this.generation != generation {
+            let index = match index.await {
+                Ok(index) => index,
+                Err(e) => {
+                    log::error!("loading the conversation's turns: {e}");
                     return;
                 }
-                let mut rows = Vec::with_capacity(prepared.len());
-                for (id, turn_rows, cache) in prepared {
-                    if let Some(slot) = this.slots.get_mut(&id) {
-                        slot.cache = Some(cache);
-                    }
-                    rows.push((id, turn_rows));
+            };
+            let turns = index.into_iter().map(|s| (s.id, estimate_weight(s.weight))).collect();
+            this.update(cx, |this, cx| {
+                if this.generation == generation {
+                    this.view.update(cx, |view, cx| view.reset(turns, cx));
                 }
-                this.view.update(cx, |view, cx| apply(view, rows, cx));
             })
             .ok();
         })
         .detach();
     }
 
-    /// A turn started, grew or finished.
+    fn viewport(&mut self, first: usize, last: usize, cx: &mut Context<Self>) {
+        self.visible = (first, last);
+        let count = self.view.read(cx).turn_count();
+        if count == 0 {
+            return;
+        }
+        let want = first.saturating_sub(KEEP_AROUND)..(last + KEEP_AROUND + 1).min(count);
+        self.drop_far(first, last, cx);
+        let view = self.view.read(cx);
+        let missing: Vec<SharedString> = want
+            .filter(|&t| !view.is_loaded(t))
+            .filter_map(|t| view.turn_id(t))
+            .filter(|id| !self.loading.contains(id) && !self.slots.contains_key(id))
+            .collect();
+        for chunk in missing.chunks(LOAD_CHUNK) {
+            self.load(chunk.to_vec(), cx);
+        }
+    }
+
+    fn is_near(&self, turn: usize) -> bool {
+        let (first, last) = self.visible;
+        first != usize::MAX && turn + DROP_BEYOND >= first && turn <= last + DROP_BEYOND
+    }
+
+    fn drop_far(&mut self, first: usize, last: usize, cx: &mut Context<Self>) {
+        let far: Vec<usize> = self
+            .view
+            .read(cx)
+            .loaded_turns()
+            .into_iter()
+            .filter(|&t| t + DROP_BEYOND < first || t > last + DROP_BEYOND)
+            .collect();
+        for turn in far {
+            let id = self.view.read(cx).turn_id(turn);
+            if let Some(id) = id {
+                self.slots.remove(&id);
+            }
+            self.view.update(cx, |view, cx| view.unload_turn(turn, cx));
+        }
+    }
+
+    fn load(&mut self, ids: Vec<SharedString>, cx: &mut Context<Self>) {
+        self.loading.extend(ids.iter().cloned());
+        let fetch = self.source.load(ids.clone());
+        let context = self.context.clone();
+        let generation = self.generation;
+        let prepared = cx.background_spawn(async move {
+            let turns = fetch.await?;
+            Ok::<_, super::source::SourceError>(
+                turns
+                    .into_iter()
+                    .map(|turn| {
+                        let mut cache = BlockCache::default();
+                        let rows = turn_rows(&turn, &context, &mut cache);
+                        (turn, rows, cache)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let result = prepared.await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                for id in &ids {
+                    this.loading.remove(id);
+                }
+                match result {
+                    Ok(prepared) => this.show_loaded(prepared, cx),
+                    Err(e) => log::error!("loading turns: {e}"),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn show_loaded(&mut self, prepared: Vec<(Arc<Turn>, Vec<Arc<super::row::Row>>, BlockCache)>, cx: &mut Context<Self>) {
+        for (turn, rows, cache) in prepared {
+            let id: SharedString = turn.id.as_str().into();
+            let Some(index) = self.view.read(cx).turn_by_id(&id) else { continue };
+            if !self.is_near(index) {
+                continue;
+            }
+            self.slots.insert(id, TurnSlot { turn: Some(turn), cache: Some(cache), waiting: None });
+            self.view.update(cx, |view, cx| view.load_turn(index, rows, cx));
+        }
+    }
+
+    /// A turn started, grew or finished. Turns far from the reader are left to be loaded when the reader comes back.
     pub fn turn_changed(&mut self, turn: Arc<Turn>, cx: &mut Context<Self>) {
         let id: SharedString = turn.id.as_str().into();
+        let estimate = estimate_weight(turn.prompt.len() as u32);
+        let index = match self.view.read(cx).turn_by_id(&id) {
+            Some(index) => index,
+            None => self.view.update(cx, |view, cx| view.push_turn(id.clone(), estimate, cx)),
+        };
+        if !self.is_near(index) && !self.view.read(cx).is_loaded(index) {
+            return;
+        }
         let slot = self.slots.entry(id.clone()).or_insert_with(|| TurnSlot { cache: Some(BlockCache::default()), ..TurnSlot::default() });
         slot.turn = Some(turn.clone());
         match slot.cache.take() {
@@ -118,7 +219,12 @@ impl ConversationModel {
                 if this.generation != generation {
                     return;
                 }
-                this.view.update(cx, |view, cx| view.set_turn(id.clone(), rows, cx));
+                if !this.slots.contains_key(&id) {
+                    return;
+                }
+                if let Some(index) = this.view.read(cx).turn_by_id(&id) {
+                    this.view.update(cx, |view, cx| view.load_turn(index, rows, cx));
+                }
                 let Some(slot) = this.slots.get_mut(&id) else { return };
                 match slot.waiting.take() {
                     Some(next) => this.prepare_one(id, next, cache, cx),
@@ -131,7 +237,7 @@ impl ConversationModel {
     }
 
     /// Opens or closes a folded group (tool steps, thinking) and rebuilds its turn.
-    pub fn toggle(&mut self, turn: &SharedString, group: SharedString, cx: &mut Context<Self>) {
+    fn toggle(&mut self, turn: &SharedString, group: SharedString, cx: &mut Context<Self>) {
         let groups = &mut self.context.unfolded.groups;
         if !groups.remove(&group) {
             groups.insert(group);

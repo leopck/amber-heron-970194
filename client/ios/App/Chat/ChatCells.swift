@@ -268,7 +268,7 @@ final class DetailCell: ChatCell {
 
     static func describe(_ part: PartState) -> (heading: String, text: String) {
         switch part {
-        case .tool(let tool): ("\(tool.name) \(tool.input)", tool.output)
+        case .tool(_, let tool): ("\(tool.name) \(tool.input)", tool.output)
         case .thinking(_, let text): (String(localized: "Thinking"), text)
         case .other(_, let summary): (summary, "")
         // Text parts are drawn block by block and never reach a detail row.
