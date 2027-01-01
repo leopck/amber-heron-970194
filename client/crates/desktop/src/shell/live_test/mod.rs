@@ -196,7 +196,7 @@ impl Test {
         let signed_in = self.sign_in(None, cx).await;
         self.check("signs in to the stand-in", signed_in.clone().map(drop));
         let Ok(client) = signed_in else { return };
-        let outcome = wait_until(cx, WAIT, |cx| cx.windows().len() == 1).await;
+        let outcome = wait_until(cx, WAIT, |cx| app_windows(cx) == 1).await;
         self.check("the main window opens after signing in", outcome);
         self.background(cx).await;
         self.notifications(&client, cx).await;
@@ -213,7 +213,7 @@ impl Test {
 
     async fn background(&mut self, cx: &mut AsyncApp) {
         close_windows(cx);
-        let gone = wait_until(cx, WAIT, |cx| cx.windows().is_empty()).await;
+        let gone = wait_until(cx, WAIT, |cx| app_windows(cx) == 0).await;
         self.check("closing the last window leaves the app running without windows", gone);
         let tray = cx.update(|cx| super::tray::is_shown(cx));
         self.check("the menu-bar / tray icon is there with the window closed", expect(tray, "the system reports no icon"));
@@ -222,12 +222,12 @@ impl Test {
         self.picture("background-window-closed", cx).await;
 
         cx.update(|cx| super::on_tray_action(TrayAction::Open, cx));
-        let reopened = wait_until(cx, WAIT, |cx| cx.windows().len() == 1).await;
+        let reopened = wait_until(cx, WAIT, |cx| app_windows(cx) == 1).await;
         self.check("the tray's Open brings back one window", reopened);
         self.picture("background-open-from-tray", cx).await;
 
         close_windows(cx);
-        let _ = wait_until(cx, WAIT, |cx| cx.windows().is_empty()).await;
+        let _ = wait_until(cx, WAIT, |cx| app_windows(cx) == 0).await;
         let second = cx.background_executor().spawn(async { system::start_again() }).await;
         let handed_over = match second {
             Ok(status) if status.success() => Ok(()),
@@ -235,7 +235,7 @@ impl Test {
             Err(e) => Err(e),
         };
         self.check("a second start hands over and ends", handed_over);
-        let one_window = wait_until(cx, WAIT, |cx| cx.windows().len() == 1).await;
+        let one_window = wait_until(cx, WAIT, |cx| app_windows(cx) == 1).await;
         self.check("after a second start there is exactly one window", one_window);
         #[cfg(target_os = "macos")]
         {
@@ -244,7 +244,7 @@ impl Test {
         }
         self.picture("background-second-start", cx).await;
         close_windows(cx);
-        let _ = wait_until(cx, WAIT, |cx| cx.windows().is_empty()).await;
+        let _ = wait_until(cx, WAIT, |cx| app_windows(cx) == 0).await;
     }
 
     // ------------------------------------------------------------------------------------------ notifications
@@ -353,7 +353,7 @@ impl Test {
         };
         self.check("no alert while an AgentHub window is in front", outcome);
         close_windows(cx);
-        let _ = wait_until(cx, WAIT, |cx| cx.windows().is_empty()).await;
+        let _ = wait_until(cx, WAIT, |cx| app_windows(cx) == 0).await;
     }
 
     async fn read_elsewhere(&mut self, client: &Client, cx: &mut AsyncApp) {
@@ -374,6 +374,8 @@ impl Test {
             Err(e) => Err(e),
         };
         self.check("an alert read on another device is withdrawn at once", withdrawn);
+        let caught_up = self.withdrawn_at_catch_up(client, &other, cx).await;
+        self.check("with a server that sends no status frame, it is withdrawn at the next catch-up", caught_up);
         // Read elsewhere before the app heard of it: no alert at all.
         cx.update(|_| client.set_device_connection(false));
         let quiet = match self.notify(serde_json::json!({"title": "Already read", "body": "Read on the phone first"})) {
@@ -388,6 +390,28 @@ impl Test {
             Err(e) => Err(e),
         };
         self.check("no alert for a notification already read on another device", quiet);
+    }
+
+    /// The stand-in plays a server from before `notification.status`: the alert stays until the app catches up.
+    async fn withdrawn_at_catch_up(&mut self, client: &Client, other: &Client, cx: &mut AsyncApp) -> Result<(), String> {
+        self.status_frames(false)?;
+        let outcome = async {
+            let id = self.notify(serde_json::json!({"title": "Read elsewhere, older server", "body": "Answered on the phone"}))?;
+            wait_delivered(&id, cx).await?;
+            other.read_notification(&id).await.map_err(|e| e.to_string())?;
+            cx.background_executor().timer(QUIET).await;
+            expect(is_delivered(&id), "withdrawn without a status frame, so the test does not play an older server")?;
+            reconnect(client, cx).await?;
+            wait_until(cx, WAIT, |_| !is_delivered(&id)).await
+        }
+        .await;
+        self.status_frames(true)?;
+        outcome
+    }
+
+    fn status_frames(&self, on: bool) -> Result<(), String> {
+        let answer = system::request(&self.server, "POST", "/standin/status-frames", None, Some(&serde_json::json!({ "on": on }).to_string()))?;
+        expect(answer.status == 200, &format!("the stand-in answered {}", answer.status))
     }
 
     /// A second client, as the person's phone would be, with its own data folder.
@@ -486,6 +510,8 @@ impl Test {
         );
         let signed_in = self.sign_in(key, cx).await;
         self.check("with the app key, signing in works", signed_in.map(drop));
+        let offered = wait_until(cx, WAIT, |cx| house::is_offered(cx)).await;
+        self.check("the server's House is offered", offered);
         cx.update(house::open);
         let window = wait_for_house(cx).await;
         let explained = match window {
@@ -522,9 +548,19 @@ async fn wait_until(cx: &mut AsyncApp, limit: Duration, mut done: impl FnMut(&mu
     }
 }
 
+/// The windows a person sees and can close: the main window and Settings-like ones (gpui-component's Root), and the
+/// House. Not the devices part's overlay windows, which are hidden until needed.
+fn is_app_window(window: gpui::AnyWindowHandle) -> bool {
+    window.downcast::<gpui_component::Root>().is_some() || window.downcast::<WebWindow>().is_some()
+}
+
+fn app_windows(cx: &App) -> usize {
+    cx.windows().into_iter().filter(|w| is_app_window(*w)).count()
+}
+
 fn close_windows(cx: &mut AsyncApp) {
     cx.update(|cx| {
-        for window in cx.windows() {
+        for window in cx.windows().into_iter().filter(|w| is_app_window(*w)) {
             window.update(cx, |_, window, _| window.remove_window()).ok();
         }
     });
@@ -545,7 +581,12 @@ fn is_delivered(id: &str) -> bool {
 }
 
 async fn wait_delivered(id: &str, cx: &mut AsyncApp) -> Result<(), String> {
-    wait_until(cx, WAIT, |_| is_delivered(id)).await.map_err(|e| format!("not delivered to the system: {e}"))
+    wait_until(cx, WAIT, |_| is_delivered(id)).await.map_err(|e| {
+        let handed = shown_count(id) > 0;
+        let held = notify::delivered(WAIT).map(|all| all.len());
+        let front = cx.update(|cx| notifications::app_in_front(cx));
+        format!("not delivered to the system: {e} (handed to the system: {handed}; it holds {held:?} alerts; AgentHub in front: {front})")
+    })
 }
 
 fn shown_count(id: &str) -> usize {

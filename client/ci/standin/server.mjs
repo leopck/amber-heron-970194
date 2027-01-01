@@ -13,7 +13,9 @@
 // `question` ends the answer with a question card and sends a notification; `fail` ends it with an error.
 // Test control, from this computer only: GET /standin/state; POST /standin/open {device, control},
 // /standin/input {session, events}, /standin/close {session}, /standin/call {device, op, args},
-// /standin/notify {title, body, kind (question or house, as the real server's notifyUser), conversationId}.
+// /standin/notify {title, body, kind (question or house, as the real server's notifyUser), conversationId},
+// /standin/status-frames {on} (off: like servers before `notification.status`, devices learn of read, dismissed and
+// answered notifications only when they catch up).
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -375,12 +377,18 @@ route('POST', /^\/standin\/notify$/, async ({ req }) => {
 }, { open: true, local: true });
 
 // Sets `status` on the notifications `matches` selects and tells the person's devices which changed
-// (server/src/notifications.js setStatus).
+// (server/src/notifications.js setStatus), unless the stand-in plays an older server.
+let statusFrames = true;
 function setStatus(status, matches) {
   const changed = store.notifications.filter(matches);
   for (const n of changed) n.status = status;
-  hub.notifyStatus(changed.map((n) => ({ id: n.id, status })));
+  if (statusFrames) hub.notifyStatus(changed.map((n) => ({ id: n.id, status })));
 }
+
+route('POST', /^\/standin\/status-frames$/, async ({ req }) => {
+  statusFrames = (await readJson(req)).on !== false;
+  return { on: statusFrames };
+}, { open: true, local: true });
 
 function typeOf(name) {
   const ext = path.extname(name).toLowerCase();

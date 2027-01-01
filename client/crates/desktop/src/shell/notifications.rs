@@ -62,9 +62,31 @@ pub fn alert_for_finished_turn(turn: &Turn, status: &Status) -> Option<Alert> {
     })
 }
 
-/// Whether one of the app's windows has the keyboard focus, i.e. the person is looking at AgentHub.
-fn app_in_front(cx: &App) -> bool {
-    cx.active_window().is_some()
+/// Whether the person is looking at AgentHub: one of its windows is in front.
+pub(super) fn app_in_front(cx: &App) -> bool {
+    cx.active_window().is_some() && platform_in_front()
+}
+
+/// gpui's active window on Windows is the thread's, which can stay set while another app is in front; the
+/// foreground window must be one of this process's.
+#[cfg(windows)]
+fn platform_in_front() -> bool {
+    use windows_sys::Win32::{
+        System::Threading::GetCurrentProcessId,
+        UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
+    };
+    let mut process = 0u32;
+    // SAFETY: plain queries; `process` is written by the call.
+    unsafe {
+        let foreground = GetForegroundWindow();
+        !foreground.is_null() && GetWindowThreadProcessId(foreground, &mut process) != 0 && process == GetCurrentProcessId()
+    }
+}
+
+/// On the Mac gpui's active window is the key window, which an app only has while it is in front.
+#[cfg(not(windows))]
+fn platform_in_front() -> bool {
+    true
 }
 
 /// The alerts of the current sign-in.
