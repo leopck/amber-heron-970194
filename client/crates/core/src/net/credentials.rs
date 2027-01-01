@@ -13,10 +13,12 @@ pub(crate) const ACCESS_COOKIE: &str = "CF_Authorization";
 const SESSION_KEY: &str = "session";
 const ACCESS_KEY: &str = "cf-access";
 const AGENTS_STOP_KEY: &str = "agents-stop";
+const APP_KEY_KEY: &str = "app-key";
 const PUSH_CLEAR_KEY: &str = "push-clear";
 /// An old login kept to forget the push registration is deleted unused after this long: it stays valid on the
 /// server, so it must not lie around.
-pub(crate) const PUSH_CLEAR_KEEP: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+pub(crate) const PUSH_CLEAR_KEEP: std::time::Duration =
+    std::time::Duration::from_secs(7 * 24 * 3600);
 
 /// A cookie a web view needs to open the server's pages signed in.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,16 +37,26 @@ pub(crate) struct Credentials {
     session: Mutex<Option<String>>,
     access: Mutex<Option<String>>,
     signed_in: watch::Sender<bool>,
-    /// Bumped whenever the Access cookie changes, so whatever waits for a new one goes on.
-    access_changes: watch::Sender<u64>,
+    /// The app key the person entered for this server (see [`crate::Client::set_app_key`]). Never logged.
+    app_key: Mutex<Option<String>>,
+    /// Bumped whenever the Access cookie or the app key changes, so whatever waits for a new one goes on.
+    changes: watch::Sender<u64>,
 }
 
 impl Credentials {
     pub(crate) fn load(secrets: Arc<dyn SecretStore>) -> Result<Self> {
         let session = secrets.get(SESSION_KEY)?;
         let access = secrets.get(ACCESS_KEY)?;
+        let app_key = secrets.get(APP_KEY_KEY)?;
         let signed_in = watch::Sender::new(session.is_some());
-        Ok(Self { secrets, session: Mutex::new(session), access: Mutex::new(access), signed_in, access_changes: watch::Sender::new(0) })
+        Ok(Self {
+            secrets,
+            session: Mutex::new(session),
+            access: Mutex::new(access),
+            signed_in,
+            app_key: Mutex::new(app_key),
+            changes: watch::Sender::new(0),
+        })
     }
 
     pub(crate) fn is_signed_in(&self) -> bool {
@@ -58,10 +70,13 @@ impl Credentials {
 
     /// The `Cookie` header, or `None` without any cookie.
     pub(crate) fn header(&self) -> Option<String> {
-        let pairs: Vec<String> = [(SESSION_COOKIE, lock(&self.session).clone()), (ACCESS_COOKIE, lock(&self.access).clone())]
-            .into_iter()
-            .filter_map(|(name, value)| value.map(|v| format!("{name}={v}")))
-            .collect();
+        let pairs: Vec<String> = [
+            (SESSION_COOKIE, lock(&self.session).clone()),
+            (ACCESS_COOKIE, lock(&self.access).clone()),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| value.map(|v| format!("{name}={v}")))
+        .collect();
         (!pairs.is_empty()).then(|| pairs.join("; "))
     }
 
@@ -74,24 +89,47 @@ impl Credentials {
         }
         store(&*self.secrets, SESSION_KEY, value)?;
         *lock(&self.session) = value.map(str::to_string);
-        self.signed_in.send_if_modified(|signed_in| std::mem::replace(signed_in, value.is_some()) != value.is_some());
+        self.signed_in.send_if_modified(|signed_in| {
+            std::mem::replace(signed_in, value.is_some()) != value.is_some()
+        });
         Ok(previous.is_some())
     }
 
     pub(crate) fn set_access(&self, value: Option<&str>) -> Result<()> {
         store(&*self.secrets, ACCESS_KEY, value)?;
         *lock(&self.access) = value.map(str::to_string);
-        self.access_changes.send_modify(|n| *n += 1);
+        self.changes.send_modify(|n| *n += 1);
         Ok(())
     }
 
-    /// Follows changes of the Access cookie.
-    pub(crate) fn watch_access(&self) -> watch::Receiver<u64> {
-        self.access_changes.subscribe()
+    /// The app key for requests to `server`: only over https, or to this computer itself (tests, a local server),
+    /// never in the clear over a network.
+    pub(crate) fn app_key_for(&self, server: &Url) -> Option<String> {
+        let protected = matches!(server.scheme(), "https" | "wss") || is_loopback(server);
+        lock(&self.app_key).clone().filter(|_| protected)
+    }
+
+    pub(crate) fn has_app_key(&self) -> bool {
+        lock(&self.app_key).is_some()
+    }
+
+    pub(crate) fn set_app_key(&self, key: Option<&str>) -> Result<()> {
+        store(&*self.secrets, APP_KEY_KEY, key)?;
+        *lock(&self.app_key) = key.map(str::to_string);
+        self.changes.send_modify(|n| *n += 1);
+        Ok(())
+    }
+
+    /// Follows changes of the Access cookie and the app key.
+    pub(crate) fn watch_changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
     }
 
     /// Takes the session cookie out of a response's `Set-Cookie` headers: a new login, or a logout (empty value).
-    pub(crate) fn absorb_set_cookie<'a>(&self, headers: impl Iterator<Item = &'a str>) -> Result<()> {
+    pub(crate) fn absorb_set_cookie<'a>(
+        &self,
+        headers: impl Iterator<Item = &'a str>,
+    ) -> Result<()> {
         for header in headers {
             if let Some(value) = cookie_value(header, SESSION_COOKIE) {
                 self.set_session((!value.is_empty()).then_some(value))?;
@@ -112,10 +150,18 @@ impl Credentials {
     }
 
     fn pending_push_clear_at(&self, now: std::time::SystemTime) -> Result<Option<String>> {
-        let Some(stored) = self.secrets.get(PUSH_CLEAR_KEY)? else { return Ok(None) };
-        let saved = stored.split_once(' ').and_then(|(at, session)| Some((at.parse::<u64>().ok()?, session.to_string())));
+        let Some(stored) = self.secrets.get(PUSH_CLEAR_KEY)? else {
+            return Ok(None);
+        };
+        let saved = stored
+            .split_once(' ')
+            .and_then(|(at, session)| Some((at.parse::<u64>().ok()?, session.to_string())));
         let fresh = saved.filter(|(at, _)| {
-            let age = now.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs().saturating_sub(*at);
+            let age = now
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                .saturating_sub(*at);
             age <= PUSH_CLEAR_KEEP.as_secs()
         });
         let Some((_, session)) = fresh else {
@@ -131,7 +177,10 @@ impl Credentials {
 
     /// Keeps (with the time it was signed out) or forgets the old login.
     pub(crate) fn set_pending_push_clear(&self, session: Option<&str>) -> Result<()> {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         let value = session.map(|session| format!("{now} {session}"));
         store(&*self.secrets, PUSH_CLEAR_KEY, value.as_deref())
     }
@@ -148,12 +197,31 @@ impl Credentials {
     pub(crate) fn web_cookies(&self, server: &Url) -> Vec<WebCookie> {
         let domain = server.host_str().unwrap_or_default().to_string();
         let secure = server.scheme() == "https";
-        [(SESSION_COOKIE, lock(&self.session).clone(), true), (ACCESS_COOKIE, lock(&self.access).clone(), false)]
-            .into_iter()
-            .filter_map(|(name, value, http_only)| {
-                value.map(|value| WebCookie { name: name.into(), value, domain: domain.clone(), path: "/".into(), secure, http_only })
+        [
+            (SESSION_COOKIE, lock(&self.session).clone(), true),
+            (ACCESS_COOKIE, lock(&self.access).clone(), false),
+        ]
+        .into_iter()
+        .filter_map(|(name, value, http_only)| {
+            value.map(|value| WebCookie {
+                name: name.into(),
+                value,
+                domain: domain.clone(),
+                path: "/".into(),
+                secure,
+                http_only,
             })
-            .collect()
+        })
+        .collect()
+    }
+}
+
+fn is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(name)) => name == "localhost",
+        None => false,
     }
 }
 
@@ -186,10 +254,50 @@ mod tests {
         let credentials = Credentials::load(Arc::new(FileSecretStore::new(&dir))).unwrap();
         credentials.set_pending_push_clear(Some("old.sig")).unwrap();
         let soon = std::time::SystemTime::now() + PUSH_CLEAR_KEEP / 2;
-        assert_eq!(credentials.pending_push_clear_at(soon).unwrap().as_deref(), Some("ah_session=old.sig"));
-        let later = std::time::SystemTime::now() + PUSH_CLEAR_KEEP + std::time::Duration::from_secs(60);
+        assert_eq!(
+            credentials.pending_push_clear_at(soon).unwrap().as_deref(),
+            Some("ah_session=old.sig")
+        );
+        let later =
+            std::time::SystemTime::now() + PUSH_CLEAR_KEEP + std::time::Duration::from_secs(60);
         assert_eq!(credentials.pending_push_clear_at(later).unwrap(), None);
-        assert!(!dir.join("push-clear").exists(), "it is deleted, not only ignored");
+        assert!(
+            !dir.join("push-clear").exists(),
+            "it is deleted, not only ignored"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_app_key_goes_only_over_https_or_to_this_computer() {
+        let dir = std::env::temp_dir().join(format!("agenthub-app-key-{}", std::process::id()));
+        let credentials = Credentials::load(Arc::new(FileSecretStore::new(&dir))).unwrap();
+        credentials.set_app_key(Some("secret")).unwrap();
+        let key_for = |url: &str| credentials.app_key_for(&url.parse().unwrap());
+        for protected in [
+            "https://hub.example.com/",
+            "wss://hub.example.com/",
+            "http://127.0.0.1:3000/",
+            "http://[::1]/",
+            "http://localhost/",
+        ] {
+            assert_eq!(key_for(protected).as_deref(), Some("secret"), "{protected}");
+        }
+        for clear in [
+            "http://hub.example.com/",
+            "ws://hub.example.com/",
+            "http://192.168.77.20/",
+        ] {
+            assert_eq!(key_for(clear), None, "{clear}");
+        }
+        let reloaded = Credentials::load(Arc::new(FileSecretStore::new(&dir))).unwrap();
+        assert!(reloaded.has_app_key(), "kept with the login");
+        reloaded.set_app_key(None).unwrap();
+        assert!(
+            !Credentials::load(Arc::new(FileSecretStore::new(&dir)))
+                .unwrap()
+                .has_app_key()
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -198,13 +306,20 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("agenthub-cred-{}", std::process::id()));
         let credentials = Credentials::load(Arc::new(FileSecretStore::new(&dir))).unwrap();
         assert_eq!(credentials.header(), None);
-        credentials.absorb_set_cookie(["ah_session=abc.def; HttpOnly; Path=/"].into_iter()).unwrap();
+        credentials
+            .absorb_set_cookie(["ah_session=abc.def; HttpOnly; Path=/"].into_iter())
+            .unwrap();
         credentials.set_access(Some("jwt")).unwrap();
-        assert_eq!(credentials.header().as_deref(), Some("ah_session=abc.def; CF_Authorization=jwt"));
+        assert_eq!(
+            credentials.header().as_deref(),
+            Some("ah_session=abc.def; CF_Authorization=jwt")
+        );
 
         let again = Credentials::load(Arc::new(FileSecretStore::new(&dir))).unwrap();
         assert!(again.is_signed_in());
-        again.absorb_set_cookie(["other=1", "ah_session=; Max-Age=0"].into_iter()).unwrap();
+        again
+            .absorb_set_cookie(["other=1", "ah_session=; Max-Age=0"].into_iter())
+            .unwrap();
         assert!(!again.is_signed_in());
         std::fs::remove_dir_all(dir).unwrap();
     }

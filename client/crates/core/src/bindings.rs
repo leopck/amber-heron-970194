@@ -11,10 +11,12 @@ use crate::api::{self, PixelFormat, Status, Turn};
 use crate::config::{Capability, ClientConfig, DeviceInfo, Platform, PushRegistration, PushTarget};
 use crate::device::{DeviceLink, RemoteScreen};
 use crate::error::Error;
-use crate::event::{AssistEvent, ConnectionState, ConversationChange, Event, SessionEvent, TurnChange};
+use crate::event::{
+    AssistEvent, ConnectionState, ConversationChange, Event, SessionEvent, TurnChange,
+};
 use crate::host::{
-    Action, Call, CallAnswer, CancelToken, DeviceHost, Element, FrameSink, InputEvent, Mark, MouseButton, Picture, ScreenAnswer,
-    ScreenSize, SessionInfo, SessionKind, Target,
+    Action, Call, CallAnswer, CancelToken, DeviceHost, Element, FrameSink, InputEvent, Mark,
+    MouseButton, Picture, ScreenAnswer, ScreenSize, SessionInfo, SessionKind, Target,
 };
 use crate::markdown::{self, Block};
 use crate::screen::{self, Frame};
@@ -24,23 +26,42 @@ use crate::{Client, Result};
 
 // ------------------------------------------------------------------------------------------------ errors
 
+/// Every variant carries its plain text in `reason` (Kotlin's `message` is taken: uniffi builds it as
+/// "reason=…"). Not a flat error: a phone's `HubDeviceHost` throws these back into core, and uniffi cannot lift
+/// flat errors.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
-#[uniffi(flat_error)]
 pub enum CoreError {
-    #[error("not signed in")]
-    SignedOut,
-    #[error("Cloudflare Access needs a login at {0}")]
-    NeedsAccessLogin(String),
-    #[error("{0}")]
-    Failed(String),
+    #[error("{reason}")]
+    SignedOut { reason: String },
+    /// The URL to open comes with `HubConnectionState.NeedsAccessLogin`.
+    #[error("{reason}")]
+    NeedsAccessLogin { reason: String },
+    /// Show the app key field: Cloudflare's browser check stops the app (see `HubClient.set_app_key`).
+    #[error("{reason}")]
+    CloudflareChallenge { reason: String, app_key_sent: bool },
+    /// The server did not answer in time; for a message, the server was asked first whether it arrived.
+    #[error("{reason}")]
+    TimedOut { reason: String },
+    /// No connection to the server (no network, refused, cut off): the server gave no answer at all.
+    #[error("{reason}")]
+    Unreachable { reason: String },
+    #[error("{reason}")]
+    Failed { reason: String },
 }
 
 impl From<Error> for CoreError {
     fn from(error: Error) -> Self {
+        let reason = error.to_string();
         match error {
-            Error::SignedOut => CoreError::SignedOut,
-            Error::NeedsAccessLogin(url) => CoreError::NeedsAccessLogin(url.to_string()),
-            other => CoreError::Failed(other.to_string()),
+            Error::SignedOut => CoreError::SignedOut { reason },
+            Error::NeedsAccessLogin(_) => CoreError::NeedsAccessLogin { reason },
+            Error::CloudflareChallenge { app_key_sent } => CoreError::CloudflareChallenge {
+                reason,
+                app_key_sent,
+            },
+            Error::TimedOut => CoreError::TimedOut { reason },
+            Error::Network(_) => CoreError::Unreachable { reason },
+            _ => CoreError::Failed { reason },
         }
     }
 }
@@ -51,9 +72,12 @@ impl From<CoreError> for Error {
     }
 }
 
+/// A foreign exception that is not a `CoreError` becomes one instead of a panic.
 impl From<uniffi::UnexpectedUniFFICallbackError> for CoreError {
     fn from(error: uniffi::UnexpectedUniFFICallbackError) -> Self {
-        CoreError::Failed(error.reason)
+        CoreError::Failed {
+            reason: error.reason,
+        }
     }
 }
 
@@ -123,15 +147,21 @@ impl DeviceHost for ForeignHost {
     }
 
     fn input(&self, events: &[InputEvent]) -> Result<()> {
-        Ok(self.0.input(events.iter().cloned().map(HubInputEvent::from).collect())?)
+        Ok(self
+            .0
+            .input(events.iter().cloned().map(HubInputEvent::from).collect())?)
     }
 
     fn call(&self, call: Call, cancel: CancelToken) -> Result<CallAnswer> {
-        Ok(self.0.call(call.into(), Arc::new(HubCancelToken { token: cancel }))?.into())
+        Ok(self
+            .0
+            .call(call.into(), Arc::new(HubCancelToken { token: cancel }))?
+            .into())
     }
 
     fn session_changed(&self, sessions: &[SessionInfo]) {
-        self.0.session_changed(sessions.iter().cloned().map(HubSessionInfo::from).collect());
+        self.0
+            .session_changed(sessions.iter().cloned().map(HubSessionInfo::from).collect());
     }
 }
 
@@ -144,7 +174,13 @@ pub struct HubFrameSink {
 impl HubFrameSink {
     /// One captured frame in BGRA; `stride` is the bytes from one row to the next.
     pub fn push(&self, width: u32, height: u32, stride: u32, bgra: Vec<u8>) {
-        self.sink.push(&Frame { width, height, stride: stride as usize, bgra: &bgra, dirty: None });
+        self.sink.push(&Frame {
+            width,
+            height,
+            stride: stride as usize,
+            bgra: &bgra,
+            dirty: None,
+        });
     }
 }
 
@@ -192,7 +228,10 @@ pub struct HubDeviceInfo {
 pub enum HubPush {
     /// Leave the stored registration as it is.
     Keep,
-    Apns { token: String, sandbox: bool },
+    Apns {
+        token: String,
+        sandbox: bool,
+    },
     /// Delete the stored registration.
     Clear,
 }
@@ -201,7 +240,9 @@ impl From<HubPush> for PushRegistration {
     fn from(push: HubPush) -> Self {
         match push {
             HubPush::Keep => PushRegistration::Keep,
-            HubPush::Apns { token, sandbox } => PushRegistration::Set(PushTarget::Apns { token, sandbox }),
+            HubPush::Apns { token, sandbox } => {
+                PushRegistration::Set(PushTarget::Apns { token, sandbox })
+            }
             HubPush::Clear => PushRegistration::Clear,
         }
     }
@@ -209,7 +250,11 @@ impl From<HubPush> for PushRegistration {
 
 impl From<HubDeviceInfo> for DeviceInfo {
     fn from(info: HubDeviceInfo) -> Self {
-        let caps = [(info.screen, Capability::Screen), (info.input, Capability::Input), (info.elements, Capability::Elements)];
+        let caps = [
+            (info.screen, Capability::Screen),
+            (info.input, Capability::Input),
+            (info.elements, Capability::Elements),
+        ];
         DeviceInfo {
             id: info.id,
             name: info.name,
@@ -219,7 +264,11 @@ impl From<HubDeviceInfo> for DeviceInfo {
                 HubPlatform::Ios => Platform::Ios,
                 HubPlatform::Android => Platform::Android,
             },
-            caps: caps.into_iter().filter(|(on, _)| *on).map(|(_, cap)| cap).collect(),
+            caps: caps
+                .into_iter()
+                .filter(|(on, _)| *on)
+                .map(|(_, cap)| cap)
+                .collect(),
             allow_control: info.allow_control,
             allow_agents: info.allow_agents,
             push: info.push.into(),
@@ -228,7 +277,9 @@ impl From<HubDeviceInfo> for DeviceInfo {
 }
 
 fn parse_url(server: &str) -> FfiResult<Url> {
-    Url::parse(server).map_err(|e| CoreError::Failed(format!("not a server address: {e}")))
+    Url::parse(server).map_err(|e| CoreError::Failed {
+        reason: format!("not a server address: {e}"),
+    })
 }
 
 // ------------------------------------------------------------------------------------------------ data
@@ -290,10 +341,23 @@ impl From<api::Account> for HubAccount {
                 name: m.name,
                 description: m.description,
                 is_default: m.is_default,
-                efforts: m.efforts.into_iter().map(|e| HubEffort { id: e.id, name: e.name }).collect(),
+                efforts: m
+                    .efforts
+                    .into_iter()
+                    .map(|e| HubEffort {
+                        id: e.id,
+                        name: e.name,
+                    })
+                    .collect(),
             })
             .collect();
-        HubAccount { id: a.id, provider: a.provider, label: a.label, model: a.model, models }
+        HubAccount {
+            id: a.id,
+            provider: a.provider,
+            label: a.label,
+            model: a.model,
+            models,
+        }
     }
 }
 
@@ -306,7 +370,14 @@ pub struct HubAccountChoice {
 }
 
 fn choices(accounts: Vec<HubAccountChoice>) -> Vec<api::AccountChoice> {
-    accounts.into_iter().map(|a| api::AccountChoice { account: a.account, model: a.model, effort: a.effort }).collect()
+    accounts
+        .into_iter()
+        .map(|a| api::AccountChoice {
+            account: a.account,
+            model: a.model,
+            effort: a.effort,
+        })
+        .collect()
 }
 
 #[derive(uniffi::Record)]
@@ -422,7 +493,13 @@ pub struct HubAttachment {
 
 impl From<api::Attachment> for HubAttachment {
     fn from(a: api::Attachment) -> Self {
-        HubAttachment { id: a.id, name: a.name, size: a.size, url: a.url, preview_url: a.preview_url }
+        HubAttachment {
+            id: a.id,
+            name: a.name,
+            size: a.size,
+            url: a.url,
+            preview_url: a.preview_url,
+        }
     }
 }
 
@@ -466,7 +543,10 @@ impl From<&api::Part> for HubPart {
             block_count: 0,
         };
         match part {
-            api::Part::Text { blocks, .. } => HubPart { block_count: blocks.len() as u32, ..base(HubPartKind::Text, "") },
+            api::Part::Text { blocks, .. } => HubPart {
+                block_count: blocks.len() as u32,
+                ..base(HubPartKind::Text, "")
+            },
             api::Part::Thinking { text, .. } => base(HubPartKind::Thinking, text),
             api::Part::Other { summary, .. } => base(HubPartKind::Other, summary),
             api::Part::Tool(tool) => HubPart {
@@ -519,7 +599,14 @@ impl From<&Turn> for HubTurn {
             status: t.status.clone().into(),
             created_at: t.created_at,
             attachments: t.attachments.iter().cloned().map(Into::into).collect(),
-            files: t.files.iter().map(|f| HubGeneratedFile { path: f.path.clone(), size: f.size }).collect(),
+            files: t
+                .files
+                .iter()
+                .map(|f| HubGeneratedFile {
+                    path: f.path.clone(),
+                    size: f.size,
+                })
+                .collect(),
             responses: t
                 .responses
                 .iter()
@@ -741,7 +828,10 @@ impl Utf16Offsets {
 impl From<&markdown::Inline> for MdInline {
     fn from(inline: &markdown::Inline) -> Self {
         use markdown::Style;
-        let utf16 = Utf16Offsets::new(&inline.text, inline.spans.iter().flat_map(|s| [s.start, s.end]));
+        let utf16 = Utf16Offsets::new(
+            &inline.text,
+            inline.spans.iter().flat_map(|s| [s.start, s.end]),
+        );
         let spans = inline
             .spans
             .iter()
@@ -757,7 +847,11 @@ impl From<&markdown::Inline> for MdInline {
                 link: s.link,
             })
             .collect();
-        MdInline { text: inline.text.to_string(), spans, links: inline.links.clone() }
+        MdInline {
+            text: inline.text.to_string(),
+            spans,
+            links: inline.links.clone(),
+        }
     }
 }
 
@@ -800,16 +894,42 @@ pub struct MdListItem {
 
 #[derive(uniffi::Enum)]
 pub enum MdBlock {
-    Paragraph { text: MdInline },
-    Heading { level: u8, text: MdInline },
-    Code { lang: Option<String>, text: String, tokens: Vec<MdToken>, first_line: u32 },
+    Paragraph {
+        text: MdInline,
+    },
+    Heading {
+        level: u8,
+        text: MdInline,
+    },
+    Code {
+        lang: Option<String>,
+        text: String,
+        tokens: Vec<MdToken>,
+        first_line: u32,
+    },
     /// A list (named so it does not hide Kotlin's `List`).
-    ListBlock { start: Option<u64>, items: Vec<MdListItem> },
-    Quote { blocks: Vec<MdBlock> },
-    Table { align: Vec<MdAlign>, header: Option<Vec<MdInline>>, rows: Vec<Vec<MdInline>> },
-    Image { url: String, alt: String, title: String },
+    ListBlock {
+        start: Option<u64>,
+        items: Vec<MdListItem>,
+    },
+    Quote {
+        blocks: Vec<MdBlock>,
+    },
+    Table {
+        align: Vec<MdAlign>,
+        header: Option<Vec<MdInline>>,
+        rows: Vec<Vec<MdInline>>,
+    },
+    Image {
+        url: String,
+        alt: String,
+        title: String,
+    },
     Rule,
-    Question { question: String, options: Vec<String> },
+    Question {
+        question: String,
+        options: Vec<String>,
+    },
 }
 
 /// One row of a Markdown part. `id` is its position, which a block keeps while it grows and after it finished.
@@ -839,9 +959,13 @@ impl From<&Block> for MdBlock {
     fn from(block: &Block) -> Self {
         match block {
             Block::Paragraph(text) => MdBlock::Paragraph { text: text.into() },
-            Block::Heading { level, text } => MdBlock::Heading { level: *level, text: text.into() },
+            Block::Heading { level, text } => MdBlock::Heading {
+                level: *level,
+                text: text.into(),
+            },
             Block::Code(code) => {
-                let utf16 = Utf16Offsets::new(&code.text, code.spans.iter().flat_map(|t| [t.start, t.end]));
+                let utf16 =
+                    Utf16Offsets::new(&code.text, code.spans.iter().flat_map(|t| [t.start, t.end]));
                 let tokens = code
                     .spans
                     .iter()
@@ -853,17 +977,27 @@ impl From<&Block> for MdBlock {
                         kind: token_kind(t.kind),
                     })
                     .collect();
-                MdBlock::Code { lang: code.lang.clone(), text: code.text.to_string(), tokens, first_line: code.first_line }
+                MdBlock::Code {
+                    lang: code.lang.clone(),
+                    text: code.text.to_string(),
+                    tokens,
+                    first_line: code.first_line,
+                }
             }
             Block::List(list) => MdBlock::ListBlock {
                 start: list.start,
                 items: list
                     .items
                     .iter()
-                    .map(|item| MdListItem { task: item.task, blocks: item.blocks.iter().map(MdBlock::from).collect() })
+                    .map(|item| MdListItem {
+                        task: item.task,
+                        blocks: item.blocks.iter().map(MdBlock::from).collect(),
+                    })
                     .collect(),
             },
-            Block::Quote(blocks) => MdBlock::Quote { blocks: blocks.iter().map(MdBlock::from).collect() },
+            Block::Quote(blocks) => MdBlock::Quote {
+                blocks: blocks.iter().map(MdBlock::from).collect(),
+            },
             Block::Table(table) => MdBlock::Table {
                 align: table
                     .align
@@ -875,12 +1009,26 @@ impl From<&Block> for MdBlock {
                         markdown::Align::Right => MdAlign::Right,
                     })
                     .collect(),
-                header: table.header.as_ref().map(|h| h.iter().map(MdInline::from).collect()),
-                rows: table.rows.iter().map(|r| r.iter().map(MdInline::from).collect()).collect(),
+                header: table
+                    .header
+                    .as_ref()
+                    .map(|h| h.iter().map(MdInline::from).collect()),
+                rows: table
+                    .rows
+                    .iter()
+                    .map(|r| r.iter().map(MdInline::from).collect())
+                    .collect(),
             },
-            Block::Image(image) => MdBlock::Image { url: image.url.clone(), alt: image.alt.clone(), title: image.title.clone() },
+            Block::Image(image) => MdBlock::Image {
+                url: image.url.clone(),
+                alt: image.alt.clone(),
+                title: image.title.clone(),
+            },
             Block::Rule => MdBlock::Rule,
-            Block::Question(q) => MdBlock::Question { question: q.question.clone(), options: q.options.clone() },
+            Block::Question(q) => MdBlock::Question {
+                question: q.question.clone(),
+                options: q.options.clone(),
+            },
         }
     }
 }
@@ -895,13 +1043,19 @@ pub struct HubScreenSize {
 
 impl From<HubScreenSize> for ScreenSize {
     fn from(s: HubScreenSize) -> Self {
-        ScreenSize { width: s.width, height: s.height }
+        ScreenSize {
+            width: s.width,
+            height: s.height,
+        }
     }
 }
 
 impl From<ScreenSize> for HubScreenSize {
     fn from(s: ScreenSize) -> Self {
-        HubScreenSize { width: s.width, height: s.height }
+        HubScreenSize {
+            width: s.width,
+            height: s.height,
+        }
     }
 }
 
@@ -934,20 +1088,49 @@ impl From<HubMouseButton> for MouseButton {
 
 #[derive(uniffi::Enum)]
 pub enum HubInputEvent {
-    Move { x: i32, y: i32 },
-    Down { x: i32, y: i32, button: HubMouseButton },
-    Up { x: i32, y: i32, button: HubMouseButton },
-    Wheel { x: i32, y: i32, dx: f64, dy: f64 },
-    Key { code: String, down: bool },
-    Text { text: String },
+    Move {
+        x: i32,
+        y: i32,
+    },
+    Down {
+        x: i32,
+        y: i32,
+        button: HubMouseButton,
+    },
+    Up {
+        x: i32,
+        y: i32,
+        button: HubMouseButton,
+    },
+    Wheel {
+        x: i32,
+        y: i32,
+        dx: f64,
+        dy: f64,
+    },
+    Key {
+        code: String,
+        down: bool,
+    },
+    Text {
+        text: String,
+    },
 }
 
 impl From<InputEvent> for HubInputEvent {
     fn from(e: InputEvent) -> Self {
         match e {
             InputEvent::Move { x, y } => HubInputEvent::Move { x, y },
-            InputEvent::Down { x, y, button } => HubInputEvent::Down { x, y, button: button.into() },
-            InputEvent::Up { x, y, button } => HubInputEvent::Up { x, y, button: button.into() },
+            InputEvent::Down { x, y, button } => HubInputEvent::Down {
+                x,
+                y,
+                button: button.into(),
+            },
+            InputEvent::Up { x, y, button } => HubInputEvent::Up {
+                x,
+                y,
+                button: button.into(),
+            },
             InputEvent::Wheel { x, y, dx, dy } => HubInputEvent::Wheel { x, y, dx, dy },
             InputEvent::Key { code, down } => HubInputEvent::Key { code, down },
             InputEvent::Text { text } => HubInputEvent::Text { text },
@@ -959,8 +1142,16 @@ impl From<HubInputEvent> for InputEvent {
     fn from(e: HubInputEvent) -> Self {
         match e {
             HubInputEvent::Move { x, y } => InputEvent::Move { x, y },
-            HubInputEvent::Down { x, y, button } => InputEvent::Down { x, y, button: button.into() },
-            HubInputEvent::Up { x, y, button } => InputEvent::Up { x, y, button: button.into() },
+            HubInputEvent::Down { x, y, button } => InputEvent::Down {
+                x,
+                y,
+                button: button.into(),
+            },
+            HubInputEvent::Up { x, y, button } => InputEvent::Up {
+                x,
+                y,
+                button: button.into(),
+            },
             HubInputEvent::Wheel { x, y, dx, dy } => InputEvent::Wheel { x, y, dx, dy },
             HubInputEvent::Key { code, down } => InputEvent::Key { code, down },
             HubInputEvent::Text { text } => InputEvent::Text { text },
@@ -976,14 +1167,36 @@ pub enum HubTarget {
 
 #[derive(uniffi::Enum)]
 pub enum HubAction {
-    Click { at: HubTarget, button: HubMouseButton, count: u8 },
-    Move { at: HubTarget },
-    Drag { at: HubTarget, to_x: i32, to_y: i32 },
-    Scroll { at: HubTarget, dx: i32, dy: i32 },
-    Type { text: String },
-    Key { keys: String },
-    Open { target: String },
-    Wait { ms: u32 },
+    Click {
+        at: HubTarget,
+        button: HubMouseButton,
+        count: u8,
+    },
+    Move {
+        at: HubTarget,
+    },
+    Drag {
+        at: HubTarget,
+        to_x: i32,
+        to_y: i32,
+    },
+    Scroll {
+        at: HubTarget,
+        dx: i32,
+        dy: i32,
+    },
+    Type {
+        text: String,
+    },
+    Key {
+        keys: String,
+    },
+    Open {
+        target: String,
+    },
+    Wait {
+        ms: u32,
+    },
 }
 
 #[derive(uniffi::Enum)]
@@ -994,10 +1207,22 @@ pub enum HubMark {
 
 #[derive(uniffi::Enum)]
 pub enum HubCall {
-    Look { edge: u32 },
-    Act { edge: u32, actions: Vec<HubAction>, confirm: Option<String> },
-    Show { text: String, marks: Vec<HubMark> },
-    Approve { agent: String, task: String },
+    Look {
+        edge: u32,
+    },
+    Act {
+        edge: u32,
+        actions: Vec<HubAction>,
+        confirm: Option<String>,
+    },
+    Show {
+        text: String,
+        marks: Vec<HubMark>,
+    },
+    Approve {
+        agent: String,
+        task: String,
+    },
 }
 
 fn target(t: Target) -> HubTarget {
@@ -1010,10 +1235,22 @@ fn target(t: Target) -> HubTarget {
 impl From<Action> for HubAction {
     fn from(a: Action) -> Self {
         match a {
-            Action::Click { at, button, count } => HubAction::Click { at: target(at), button: button.into(), count },
+            Action::Click { at, button, count } => HubAction::Click {
+                at: target(at),
+                button: button.into(),
+                count,
+            },
             Action::Move { at } => HubAction::Move { at: target(at) },
-            Action::Drag { at, to_x, to_y } => HubAction::Drag { at: target(at), to_x, to_y },
-            Action::Scroll { at, dx, dy } => HubAction::Scroll { at: target(at), dx, dy },
+            Action::Drag { at, to_x, to_y } => HubAction::Drag {
+                at: target(at),
+                to_x,
+                to_y,
+            },
+            Action::Scroll { at, dx, dy } => HubAction::Scroll {
+                at: target(at),
+                dx,
+                dy,
+            },
             Action::Type { text } => HubAction::Type { text },
             Action::Key { keys } => HubAction::Key { keys },
             Action::Open { target } => HubAction::Open { target },
@@ -1026,7 +1263,15 @@ impl From<Call> for HubCall {
     fn from(call: Call) -> Self {
         match call {
             Call::Look { edge } => HubCall::Look { edge },
-            Call::Act { edge, actions, confirm } => HubCall::Act { edge, actions: actions.into_iter().map(Into::into).collect(), confirm },
+            Call::Act {
+                edge,
+                actions,
+                confirm,
+            } => HubCall::Act {
+                edge,
+                actions: actions.into_iter().map(Into::into).collect(),
+                confirm,
+            },
             Call::Show { text, marks } => HubCall::Show {
                 text,
                 marks: marks
@@ -1073,22 +1318,45 @@ pub enum HubCallAnswer {
         picture: HubPicture,
     },
     Shown,
-    Approval { allowed: bool },
+    Approval {
+        allowed: bool,
+    },
 }
 
 impl From<HubCallAnswer> for CallAnswer {
     fn from(answer: HubCallAnswer) -> Self {
         match answer {
-            HubCallAnswer::Screen { app, title, screen, elements, note, picture } => CallAnswer::Screen(ScreenAnswer {
+            HubCallAnswer::Screen {
+                app,
+                title,
+                screen,
+                elements,
+                note,
+                picture,
+            } => CallAnswer::Screen(ScreenAnswer {
                 app,
                 title,
                 screen: screen.into(),
                 elements: elements
                     .into_iter()
-                    .map(|e| Element { id: e.id, role: e.role, label: e.label, value: e.value, focused: e.focused, x: e.x, y: e.y, w: e.w, h: e.h })
+                    .map(|e| Element {
+                        id: e.id,
+                        role: e.role,
+                        label: e.label,
+                        value: e.value,
+                        focused: e.focused,
+                        x: e.x,
+                        y: e.y,
+                        w: e.w,
+                        h: e.h,
+                    })
                     .collect(),
                 note,
-                picture: Picture { width: picture.width, height: picture.height, jpeg: picture.jpeg },
+                picture: Picture {
+                    width: picture.width,
+                    height: picture.height,
+                    jpeg: picture.jpeg,
+                },
             }),
             HubCallAnswer::Shown => CallAnswer::Shown,
             HubCallAnswer::Approval { allowed } => CallAnswer::Approval(allowed),
@@ -1117,16 +1385,36 @@ impl From<SessionInfo> for HubSessionInfo {
             SessionKind::Control => HubSessionKind::Control,
             SessionKind::Agent => HubSessionKind::Agent,
         };
-        HubSessionInfo { id: s.id, from: s.from, kind }
+        HubSessionInfo {
+            id: s.id,
+            from: s.from,
+            kind,
+        }
     }
 }
 
 /// A whole BGRA frame as one JPEG whose longest side is at most `edge`: the picture of a `Look`/`Act` answer.
 #[uniffi::export]
-pub fn encode_screen_picture(width: u32, height: u32, stride: u32, bgra: Vec<u8>, edge: u32) -> FfiResult<HubPicture> {
-    let frame = Frame { width, height, stride: stride as usize, bgra: &bgra, dirty: None };
+pub fn encode_screen_picture(
+    width: u32,
+    height: u32,
+    stride: u32,
+    bgra: Vec<u8>,
+    edge: u32,
+) -> FfiResult<HubPicture> {
+    let frame = Frame {
+        width,
+        height,
+        stride: stride as usize,
+        bgra: &bgra,
+        dirty: None,
+    };
     let picture = screen::encode_picture(&frame, edge, screen::DEFAULT_QUALITY)?;
-    Ok(HubPicture { width: picture.width, height: picture.height, jpeg: picture.jpeg })
+    Ok(HubPicture {
+        width: picture.width,
+        height: picture.height,
+        jpeg: picture.jpeg,
+    })
 }
 
 #[derive(uniffi::Record)]
@@ -1163,7 +1451,13 @@ impl HubRemoteScreen {
         self.screen
             .take_changes()
             .into_iter()
-            .map(|p| HubScreenPatch { x: p.rect.x, y: p.rect.y, width: p.rect.w, height: p.rect.h, bgra: p.bgra })
+            .map(|p| HubScreenPatch {
+                x: p.rect.x,
+                y: p.rect.y,
+                width: p.rect.w,
+                height: p.rect.h,
+                bgra: p.bgra,
+            })
             .collect()
     }
 
@@ -1188,12 +1482,24 @@ impl HubRemoteScreen {
 pub enum HubConnectionState {
     Connecting,
     Online,
-    Offline { reason: String },
+    Offline {
+        reason: String,
+    },
     /// The server refused the device link itself (e.g. an older server): chat works, devices do not.
-    Unavailable { reason: String },
-    NeedsAccessLogin { url: String },
+    Unavailable {
+        reason: String,
+    },
+    NeedsAccessLogin {
+        url: String,
+    },
+    /// Show the app key field: Cloudflare's browser check stops the app.
+    CloudflareChallenge {
+        app_key_sent: bool,
+    },
     Replaced,
-    Refused { reason: String },
+    Refused {
+        reason: String,
+    },
     Disabled,
 }
 
@@ -1204,7 +1510,12 @@ impl From<ConnectionState> for HubConnectionState {
             ConnectionState::Online => HubConnectionState::Online,
             ConnectionState::Offline { reason } => HubConnectionState::Offline { reason },
             ConnectionState::Unavailable { reason } => HubConnectionState::Unavailable { reason },
-            ConnectionState::NeedsAccessLogin { url } => HubConnectionState::NeedsAccessLogin { url: url.to_string() },
+            ConnectionState::NeedsAccessLogin { url } => HubConnectionState::NeedsAccessLogin {
+                url: url.to_string(),
+            },
+            ConnectionState::CloudflareChallenge { app_key_sent } => {
+                HubConnectionState::CloudflareChallenge { app_key_sent }
+            }
             ConnectionState::Replaced => HubConnectionState::Replaced,
             ConnectionState::Refused { reason } => HubConnectionState::Refused { reason },
             ConnectionState::Disabled => HubConnectionState::Disabled,
@@ -1252,21 +1563,49 @@ impl From<AssistEvent> for HubAssistEvent {
 
 #[derive(uniffi::Enum)]
 pub enum HubEvent {
-    Connection { state: HubConnectionState },
+    Connection {
+        state: HubConnectionState,
+    },
     /// The server's newest turns of an open conversation, replacing the local ones.
-    Conversation { id: String, page: HubTurnPage },
+    Conversation {
+        id: String,
+        page: HubTurnPage,
+    },
     /// More history is stored: `HubClient.turn_index` has more turns.
-    IndexGrew { conversation: String },
-    Turn { conversation: String, turn: HubTurn, change: HubTurnChange },
-    Notification { notification: HubNotification },
-    Devices { devices: Vec<HubDevice> },
+    IndexGrew {
+        conversation: String,
+    },
+    Turn {
+        conversation: String,
+        turn: HubTurn,
+        change: HubTurnChange,
+    },
+    Notification {
+        notification: HubNotification,
+    },
+    Devices {
+        devices: Vec<HubDevice>,
+    },
     /// A viewed screen has changes: `HubRemoteScreen.take_changes`.
-    ScreenChanged { session: u32 },
-    ScreenResized { session: u32, size: HubScreenSize },
-    SessionClosed { session: u32, reason: String },
+    ScreenChanged {
+        session: u32,
+    },
+    ScreenResized {
+        session: u32,
+        size: HubScreenSize,
+    },
+    SessionClosed {
+        session: u32,
+        reason: String,
+    },
     /// Who uses this device now.
-    Hosting { sessions: Vec<HubSessionInfo> },
-    Assist { assist: String, event: HubAssistEvent },
+    Hosting {
+        sessions: Vec<HubSessionInfo>,
+    },
+    Assist {
+        assist: String,
+        event: HubAssistEvent,
+    },
     SignedOut,
 }
 
@@ -1281,7 +1620,11 @@ impl TurnCache {
         for turn in &page.turns {
             self.keep(turn);
         }
-        HubTurnPage { turns: page.turns.iter().map(|t| HubTurn::from(&**t)).collect(), has_more: page.has_more, revision: page.revision.value() }
+        HubTurnPage {
+            turns: page.turns.iter().map(|t| HubTurn::from(&**t)).collect(),
+            has_more: page.has_more,
+            revision: page.revision.value(),
+        }
     }
 
     /// Keeps `turn` unless a newer version of it is already there.
@@ -1298,13 +1641,20 @@ impl TurnCache {
         let previous = self.keep(turn);
         match change {
             TurnChange::Replaced => HubTurnChange::Replaced,
-            TurnChange::Finished(status) => HubTurnChange::Finished { status: status.into() },
+            TurnChange::Finished(status) => HubTurnChange::Finished {
+                status: status.into(),
+            },
             TurnChange::Parts(parts) => HubTurnChange::Parts {
                 parts: parts
                     .into_iter()
                     .map(|p| {
-                        let first_changed_block = first_changed_block(previous.as_deref(), turn, &p.response, &p.part);
-                        HubPartChange { response: p.response, part: p.part, first_changed_block }
+                        let first_changed_block =
+                            first_changed_block(previous.as_deref(), turn, &p.response, &p.part);
+                        HubPartChange {
+                            response: p.response,
+                            part: p.part,
+                            first_changed_block,
+                        }
                     })
                     .collect(),
             },
@@ -1322,7 +1672,9 @@ impl TurnCache {
     fn text(&self, turn: &str, response: &str, part: &str) -> Option<String> {
         let turn = lock(&self.turns).get(turn)?.clone();
         match find_part(&turn, response, part)? {
-            api::Part::Text { text, .. } | api::Part::Thinking { text, .. } => Some(text.to_string()),
+            api::Part::Text { text, .. } | api::Part::Thinking { text, .. } => {
+                Some(text.to_string())
+            }
             api::Part::Tool(tool) => Some(tool.output.clone()),
             api::Part::Other { summary, .. } => Some(summary.clone()),
         }
@@ -1330,7 +1682,12 @@ impl TurnCache {
 }
 
 fn find_part<'a>(turn: &'a Turn, response: &str, part: &str) -> Option<&'a api::Part> {
-    turn.responses.iter().find(|r| r.id == response)?.parts.iter().find(|p| p.id() == part)
+    turn.responses
+        .iter()
+        .find(|r| r.id == response)?
+        .parts
+        .iter()
+        .find(|p| p.id() == part)
 }
 
 fn first_changed_block(previous: Option<&Turn>, turn: &Turn, response: &str, part: &str) -> u32 {
@@ -1338,26 +1695,65 @@ fn first_changed_block(previous: Option<&Turn>, turn: &Turn, response: &str, par
         Some(api::Part::Text { blocks, .. }) => Some(blocks.clone()),
         _ => None,
     };
-    let (Some(before), Some(now)) = (previous.and_then(blocks), blocks(turn)) else { return 0 };
-    before.iter().zip(now.iter()).take_while(|(a, b)| Arc::ptr_eq(a, b)).count() as u32
+    let (Some(before), Some(now)) = (previous.and_then(blocks), blocks(turn)) else {
+        return 0;
+    };
+    before
+        .iter()
+        .zip(now.iter())
+        .take_while(|(a, b)| Arc::ptr_eq(a, b))
+        .count() as u32
 }
 
 fn hub_event(event: Event, cache: &TurnCache) -> HubEvent {
     match event {
-        Event::Connection(state) => HubEvent::Connection { state: state.into() },
-        Event::Conversation { id, change: ConversationChange::Newest(page) } => HubEvent::Conversation { id, page: cache.page(page) },
-        Event::Conversation { id, change: ConversationChange::IndexGrew } => HubEvent::IndexGrew { conversation: id },
-        Event::Turn { conversation, turn, change } => {
+        Event::Connection(state) => HubEvent::Connection {
+            state: state.into(),
+        },
+        Event::Conversation {
+            id,
+            change: ConversationChange::Newest(page),
+        } => HubEvent::Conversation {
+            id,
+            page: cache.page(page),
+        },
+        Event::Conversation {
+            id,
+            change: ConversationChange::IndexGrew,
+        } => HubEvent::IndexGrew { conversation: id },
+        Event::Turn {
+            conversation,
+            turn,
+            change,
+        } => {
             let change = cache.turn_change(&turn, change);
-            HubEvent::Turn { conversation, turn: HubTurn::from(&*turn), change }
+            HubEvent::Turn {
+                conversation,
+                turn: HubTurn::from(&*turn),
+                change,
+            }
         }
-        Event::Notification(notification) => HubEvent::Notification { notification: notification.into() },
-        Event::Devices(devices) => HubEvent::Devices { devices: devices.into_iter().map(Into::into).collect() },
+        Event::Notification(notification) => HubEvent::Notification {
+            notification: notification.into(),
+        },
+        Event::Devices(devices) => HubEvent::Devices {
+            devices: devices.into_iter().map(Into::into).collect(),
+        },
         Event::Session(SessionEvent::Picture { session }) => HubEvent::ScreenChanged { session },
-        Event::Session(SessionEvent::Resized { session, screen }) => HubEvent::ScreenResized { session, size: screen.into() },
-        Event::Session(SessionEvent::Closed { session, reason }) => HubEvent::SessionClosed { session, reason },
-        Event::Session(SessionEvent::Hosting(sessions)) => HubEvent::Hosting { sessions: sessions.into_iter().map(Into::into).collect() },
-        Event::Assist { assist, event } => HubEvent::Assist { assist, event: event.into() },
+        Event::Session(SessionEvent::Resized { session, screen }) => HubEvent::ScreenResized {
+            session,
+            size: screen.into(),
+        },
+        Event::Session(SessionEvent::Closed { session, reason }) => {
+            HubEvent::SessionClosed { session, reason }
+        }
+        Event::Session(SessionEvent::Hosting(sessions)) => HubEvent::Hosting {
+            sessions: sessions.into_iter().map(Into::into).collect(),
+        },
+        Event::Assist { assist, event } => HubEvent::Assist {
+            assist,
+            event: event.into(),
+        },
         Event::SignedOut => HubEvent::SignedOut,
     }
 }
@@ -1382,12 +1778,22 @@ pub struct HubClient {
 impl HubClient {
     /// `secrets`: the Keychain/Keystore; without it, files with mode 0600 in `data_dir`.
     #[uniffi::constructor]
-    pub fn new(config: HubConfig, listener: Arc<dyn HubEventListener>, secrets: Option<Arc<dyn HubSecretStore>>) -> FfiResult<Arc<Self>> {
-        let mut core_config = ClientConfig::new(parse_url(&config.server)?, PathBuf::from(config.data_dir), config.device.into());
+    pub fn new(
+        config: HubConfig,
+        listener: Arc<dyn HubEventListener>,
+        secrets: Option<Arc<dyn HubSecretStore>>,
+    ) -> FfiResult<Arc<Self>> {
+        let mut core_config = ClientConfig::new(
+            parse_url(&config.server)?,
+            PathBuf::from(config.data_dir),
+            config.device.into(),
+        );
         core_config.secrets = secrets.map(|s| Arc::new(ForeignSecrets(s)) as Arc<dyn SecretStore>);
         let cache = Arc::new(TurnCache::default());
         let events = cache.clone();
-        let client = Client::new(core_config, move |event| listener.on_event(hub_event(event, &events)))?;
+        let client = Client::new(core_config, move |event| {
+            listener.on_event(hub_event(event, &events))
+        })?;
         Ok(Arc::new(Self { client, cache }))
     }
 
@@ -1407,7 +1813,14 @@ impl HubClient {
         self.client
             .web_cookies()
             .into_iter()
-            .map(|c| HubWebCookie { name: c.name, value: c.value, domain: c.domain, path: c.path, secure: c.secure, http_only: c.http_only })
+            .map(|c| HubWebCookie {
+                name: c.name,
+                value: c.value,
+                domain: c.domain,
+                path: c.path,
+                secure: c.secure,
+                http_only: c.http_only,
+            })
             .collect()
     }
 
@@ -1415,12 +1828,30 @@ impl HubClient {
         Ok(self.client.login(&username, &password).await?.into())
     }
 
-    pub async fn change_password(&self, current: Option<String>, new: String) -> FfiResult<HubUser> {
-        Ok(self.client.change_password(current.as_deref(), &new).await?.into())
+    pub async fn change_password(
+        &self,
+        current: Option<String>,
+        new: String,
+    ) -> FfiResult<HubUser> {
+        Ok(self
+            .client
+            .change_password(current.as_deref(), &new)
+            .await?
+            .into())
     }
 
     pub async fn logout(&self) -> FfiResult<()> {
         Ok(self.client.logout().await?)
+    }
+
+    /// The server's app key (nil forgets it); ask for it on `CoreError.CloudflareChallenge` or
+    /// `HubConnectionState.CloudflareChallenge`.
+    pub async fn set_app_key(&self, key: Option<String>) -> FfiResult<()> {
+        Ok(self.client.set_app_key(key.as_deref()).await?)
+    }
+
+    pub fn has_app_key(&self) -> bool {
+        self.client.has_app_key()
     }
 
     pub async fn set_access_cookie(&self, value: String) -> FfiResult<()> {
@@ -1436,7 +1867,13 @@ impl HubClient {
     }
 
     pub async fn projects(&self) -> FfiResult<Vec<HubProject>> {
-        Ok(self.client.projects().await?.into_iter().map(Into::into).collect())
+        Ok(self
+            .client
+            .projects()
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
     }
 
     pub async fn create_project(&self, name: String) -> FfiResult<HubProject> {
@@ -1444,19 +1881,39 @@ impl HubClient {
     }
 
     pub async fn conversations(&self, project: String) -> FfiResult<Vec<HubConversation>> {
-        Ok(self.client.conversations(&project).await?.into_iter().map(Into::into).collect())
+        Ok(self
+            .client
+            .conversations(&project)
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
     }
 
-    pub async fn create_conversation(&self, project: String, title: Option<String>) -> FfiResult<HubConversation> {
-        Ok(self.client.create_conversation(&project, title.as_deref()).await?.into())
+    pub async fn create_conversation(
+        &self,
+        project: String,
+        title: Option<String>,
+    ) -> FfiResult<HubConversation> {
+        Ok(self
+            .client
+            .create_conversation(&project, title.as_deref())
+            .await?
+            .into())
     }
 
     pub async fn open_conversation(&self, id: String) -> FfiResult<HubTurnPage> {
         Ok(self.cache.page(self.client.open_conversation(&id).await?))
     }
 
-    pub async fn earlier_turns(&self, conversation: String, before: String) -> FfiResult<HubTurnPage> {
-        Ok(self.cache.page(self.client.earlier_turns(&conversation, &before).await?))
+    pub async fn earlier_turns(
+        &self,
+        conversation: String,
+        before: String,
+    ) -> FfiResult<HubTurnPage> {
+        Ok(self
+            .cache
+            .page(self.client.earlier_turns(&conversation, &before).await?))
     }
 
     pub async fn turn_index(&self, conversation: String) -> FfiResult<HubTurnIndex> {
@@ -1464,31 +1921,60 @@ impl HubClient {
         let turns = index
             .turns
             .into_iter()
-            .map(|t| HubTurnSummary { id: t.id, created_at: t.created_at, weight: t.weight, status: t.status.into() })
+            .map(|t| HubTurnSummary {
+                id: t.id,
+                created_at: t.created_at,
+                weight: t.weight,
+                status: t.status.into(),
+            })
             .collect();
-        Ok(HubTurnIndex { turns, revision: index.revision.value() })
+        Ok(HubTurnIndex {
+            turns,
+            revision: index.revision.value(),
+        })
     }
 
     /// These turns, in the order asked.
     pub async fn turns(&self, ids: Vec<String>) -> FfiResult<Vec<HubTurn>> {
-        let page = api::TurnPage { turns: self.client.turns(&ids).await?, has_more: false, revision: crate::revision::Revision::default() };
+        let page = api::TurnPage {
+            turns: self.client.turns(&ids).await?,
+            has_more: false,
+            revision: crate::revision::Revision::default(),
+        };
         Ok(self.cache.page(page).turns)
     }
 
-    pub async fn send(&self, conversation: String, prompt: String, accounts: Vec<HubAccountChoice>, attachments: Vec<String>) -> FfiResult<HubTurn> {
-        let turn = self.client.send(&conversation, &prompt, &choices(accounts), &attachments).await?;
+    pub async fn send(
+        &self,
+        conversation: String,
+        prompt: String,
+        accounts: Vec<HubAccountChoice>,
+        attachments: Vec<String>,
+    ) -> FfiResult<HubTurn> {
+        let turn = self
+            .client
+            .send(&conversation, &prompt, &choices(accounts), &attachments)
+            .await?;
         self.cache.keep(&turn);
         Ok(HubTurn::from(&*turn))
     }
 
     /// Finishes an interrupted turn in a new one.
-    pub async fn continue_turn(&self, turn: String, accounts: Vec<HubAccountChoice>) -> FfiResult<HubTurn> {
+    pub async fn continue_turn(
+        &self,
+        turn: String,
+        accounts: Vec<HubAccountChoice>,
+    ) -> FfiResult<HubTurn> {
         let turn = self.client.continue_turn(&turn, &choices(accounts)).await?;
         self.cache.keep(&turn);
         Ok(HubTurn::from(&*turn))
     }
 
-    pub async fn rename_conversation(&self, id: String, title: String) -> FfiResult<HubConversation> {
+    pub async fn rename_conversation(
+        &self,
+        id: String,
+        title: String,
+    ) -> FfiResult<HubConversation> {
         Ok(self.client.rename_conversation(&id, &title).await?.into())
     }
 
@@ -1498,7 +1984,13 @@ impl HubClient {
 
     /// Files uploaded for the next message and not sent yet.
     pub async fn draft_attachments(&self, conversation: String) -> FfiResult<Vec<HubAttachment>> {
-        Ok(self.client.draft_attachments(&conversation).await?.into_iter().map(Into::into).collect())
+        Ok(self
+            .client
+            .draft_attachments(&conversation)
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
     }
 
     pub async fn delete_attachment(&self, id: String) -> FfiResult<()> {
@@ -1514,13 +2006,24 @@ impl HubClient {
     }
 
     /// Rows of a Markdown part from `from` on, of the turn's latest version.
-    pub fn blocks(&self, turn: String, response: String, part: String, from: u32) -> Vec<MdBlockRow> {
-        let Some(blocks) = self.cache.blocks(&turn, &response, &part) else { return Vec::new() };
+    pub fn blocks(
+        &self,
+        turn: String,
+        response: String,
+        part: String,
+        from: u32,
+    ) -> Vec<MdBlockRow> {
+        let Some(blocks) = self.cache.blocks(&turn, &response, &part) else {
+            return Vec::new();
+        };
         blocks
             .iter()
             .enumerate()
             .skip(from as usize)
-            .map(|(index, block)| MdBlockRow { id: index as u64, block: MdBlock::from(&**block) })
+            .map(|(index, block)| MdBlockRow {
+                id: index as u64,
+                block: MdBlock::from(&**block),
+            })
             .collect()
     }
 
@@ -1530,9 +2033,17 @@ impl HubClient {
     }
 
     pub async fn notifications(&self, all: bool) -> FfiResult<HubNotificationList> {
-        let filter = if all { api::NotificationFilter::All } else { api::NotificationFilter::Unread };
+        let filter = if all {
+            api::NotificationFilter::All
+        } else {
+            api::NotificationFilter::Unread
+        };
         let list = self.client.notifications(filter).await?;
-        Ok(HubNotificationList { items: list.items.into_iter().map(Into::into).collect(), unread: list.unread, revision: list.revision.value() })
+        Ok(HubNotificationList {
+            items: list.items.into_iter().map(Into::into).collect(),
+            unread: list.unread,
+            revision: list.revision.value(),
+        })
     }
 
     /// The app came to the front or woke up: reads notifications now if the device link cannot bring them.
@@ -1574,35 +2085,65 @@ impl HubClient {
             .collect())
     }
 
-    pub async fn upload(&self, conversation: String, path: String, progress: Option<Arc<dyn HubProgress>>) -> FfiResult<HubAttachment> {
+    pub async fn upload(
+        &self,
+        conversation: String,
+        path: String,
+        progress: Option<Arc<dyn HubProgress>>,
+    ) -> FfiResult<HubAttachment> {
         let report = move |sent: u64| {
             if let Some(progress) = &progress {
                 progress.on_progress(sent);
             }
         };
-        Ok(self.client.upload(&conversation, std::path::Path::new(&path), report).await?.into())
+        Ok(self
+            .client
+            .upload(&conversation, std::path::Path::new(&path), report)
+            .await?
+            .into())
     }
 
     /// Saves a server path to `dest` (which must not exist) with the login; returns the bytes written and the
     /// suggested name. Phones keep downloads inside the app, so no "from the internet" mark is set.
-    pub async fn download(&self, path: String, dest: String, progress: Option<Arc<dyn HubProgress>>) -> FfiResult<HubDownload> {
+    pub async fn download(
+        &self,
+        path: String,
+        dest: String,
+        progress: Option<Arc<dyn HubProgress>>,
+    ) -> FfiResult<HubDownload> {
         let report = move |written: u64| {
             if let Some(progress) = &progress {
                 progress.on_progress(written);
             }
         };
-        let saved = self.client.download(&path, std::path::Path::new(&dest), report, |_, _| Ok(())).await?;
-        Ok(HubDownload { bytes: saved.bytes, filename: saved.filename })
+        let saved = self
+            .client
+            .download(&path, std::path::Path::new(&dest), report, |_, _| Ok(()))
+            .await?;
+        Ok(HubDownload {
+            bytes: saved.bytes,
+            filename: saved.filename,
+        })
     }
 
     /// Premultiplied RGBA, scaled so the longest side is at most `max_px`.
     pub async fn image(&self, url: String, max_px: u32) -> FfiResult<HubImage> {
         let image = self.client.image(&url, max_px, PixelFormat::Rgba).await?;
-        Ok(HubImage { width: image.width, height: image.height, rgba: image.pixels.clone() })
+        Ok(HubImage {
+            width: image.width,
+            height: image.height,
+            rgba: image.pixels.clone(),
+        })
     }
 
     pub async fn devices(&self) -> FfiResult<Vec<HubDevice>> {
-        Ok(self.client.devices().await?.into_iter().map(Into::into).collect())
+        Ok(self
+            .client
+            .devices()
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
     }
 
     /// Whether the server allows sessions and agent calls at all (`DEVICE_CONTROL`); known once online.
@@ -1611,7 +2152,11 @@ impl HubClient {
     }
 
     pub fn known_devices(&self) -> Vec<HubDevice> {
-        self.client.known_devices().into_iter().map(Into::into).collect()
+        self.client
+            .known_devices()
+            .into_iter()
+            .map(Into::into)
+            .collect()
     }
 
     pub async fn remove_device(&self, id: String) -> FfiResult<()> {
@@ -1641,7 +2186,8 @@ impl HubClient {
     }
 
     pub fn set_host(&self, host: Option<Arc<dyn HubDeviceHost>>) {
-        self.client.set_host(host.map(|h| Arc::new(ForeignHost(h)) as Arc<dyn DeviceHost>));
+        self.client
+            .set_host(host.map(|h| Arc::new(ForeignHost(h)) as Arc<dyn DeviceHost>));
     }
 
     /// Some(reason) while the device cannot be shown or used safely (e.g. locked); nil lifts it.
@@ -1650,7 +2196,11 @@ impl HubClient {
     }
 
     pub fn hosted_sessions(&self) -> Vec<HubSessionInfo> {
-        self.client.hosted_sessions().into_iter().map(Into::into).collect()
+        self.client
+            .hosted_sessions()
+            .into_iter()
+            .map(Into::into)
+            .collect()
     }
 
     pub fn end_hosted_session(&self, session: u32) -> FfiResult<()> {
@@ -1658,11 +2208,22 @@ impl HubClient {
     }
 
     pub async fn open_device(&self, id: String, control: bool) -> FfiResult<Arc<HubRemoteScreen>> {
-        Ok(Arc::new(HubRemoteScreen { screen: self.client.open_device(&id, control).await? }))
+        Ok(Arc::new(HubRemoteScreen {
+            screen: self.client.open_device(&id, control).await?,
+        }))
     }
 
-    pub async fn assist_start(&self, device: String, account: Option<String>, model: Option<String>, text: String) -> FfiResult<String> {
-        Ok(self.client.assist_start(&device, account.as_deref(), model.as_deref(), &text).await?)
+    pub async fn assist_start(
+        &self,
+        device: String,
+        account: Option<String>,
+        model: Option<String>,
+        text: String,
+    ) -> FfiResult<String> {
+        Ok(self
+            .client
+            .assist_start(&device, account.as_deref(), model.as_deref(), &text)
+            .await?)
     }
 
     pub fn assist_say(&self, assist: String, text: String) -> FfiResult<()> {

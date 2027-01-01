@@ -6,13 +6,14 @@
 //   node client/ci/standin/server.mjs
 //
 // Environment: STANDIN_PORT (8787), STANDIN_HOST (127.0.0.1), STANDIN_USERNAME (person), STANDIN_PASSWORD
-// (standin-password), STANDIN_LONG_TURNS (300, turns of the "Long conversation").
+// (standin-password), STANDIN_LONG_TURNS (300, turns of the "Long conversation"), STANDIN_APP_KEY (none: when set,
+// the stand-in plays Cloudflare's browser check, see appKeyMissing).
 //
 // Prompts may carry directives: `chunks=N delay=MS` streams N numbered words ("w001 w002 …") one every MS ms;
 // `question` ends the answer with a question card and sends a notification; `fail` ends it with an error.
 // Test control, from this computer only: GET /standin/state; POST /standin/open {device, control},
 // /standin/input {session, events}, /standin/close {session}, /standin/call {device, op, args},
-// /standin/notify {title, body}.
+// /standin/notify {title, body, kind (question or house, as the real server's notifyUser), conversationId}.
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -53,6 +54,14 @@ class HttpError extends Error {
 
 const cookieOf = (req) => (req.headers.cookie || '').split(/;\s*/).map((c) => c.split('=')).find(([k]) => k === COOKIE)?.[1];
 const signedIn = (req) => store.sessions.has(cookieOf(req));
+// Cloudflare's browser check stops apps with a 403 and `cf-mitigated: challenge`; a rule on the server's zone lets a
+// request through when it carries the app key. Checked before anything else, for HTTP and the WebSocket upgrade.
+const APP_KEY = process.env.STANDIN_APP_KEY || '';
+const APP_KEY_HEADER = 'x-agenthub-app-key';
+const CHALLENGE_PAGE = '<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>Checking your browser</body></html>';
+const appKeyMissing = (req) => APP_KEY !== '' && req.headers[APP_KEY_HEADER] !== APP_KEY;
+const challengeHead = (length) => ({ 'Content-Type': 'text/html; charset=utf-8', 'cf-mitigated': 'challenge', 'Content-Length': length });
+
 const isLoopback = (req) => ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
 
 function json(res, status, body, headers = {}) {
@@ -337,7 +346,8 @@ route('GET', /^\/api\/search$/, ({ url }) => {
 
 route('GET', /^\/house\/?$/, ({ res }) => {
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-  res.end('<!doctype html><meta name="viewport" content="width=device-width"><title>The House</title><h1>The House (stand-in)</h1><p>Signed in.</p>');
+  res.end('<!doctype html><meta name="viewport" content="width=device-width"><title>The House</title><h1>The House (stand-in)</h1><p>Signed in.</p>'
+    + '<p><a id="inside" href="/house/">The House again</a> · <a id="outside" href="https://example.invalid/elsewhere">A page elsewhere</a></p>');
 });
 
 route('GET', /^\/standin\/state$/, () => hub.state(), { open: true, local: true });
@@ -346,8 +356,12 @@ route('POST', /^\/standin\/input$/, async ({ req }) => { const { session, events
 route('POST', /^\/standin\/close$/, async ({ req }) => { hub.viewerClose(Number((await readJson(req)).session)); return { ok: true }; }, { open: true, local: true });
 route('POST', /^\/standin\/call$/, async ({ req }) => { const { device, op, args } = await readJson(req); return hub.callDevice(String(device), op, args || {}); }, { open: true, local: true });
 route('POST', /^\/standin\/notify$/, async ({ req }) => {
-  const { title = 'Stand-in', body = 'A notification from the stand-in' } = await readJson(req);
-  const n = { id: uid(), kind: 'question', title, body, options: [], projectId: null, conversationId: null, turnId: null, responseId: null, url: '/', status: 'unread', createdAt: now() };
+  const { title = 'Stand-in', body = 'A notification from the stand-in', kind = 'question', conversationId = null } = await readJson(req);
+  if (kind !== 'question' && kind !== 'house') throw new HttpError(400, 'kind is question or house');
+  const projectId = conversationId ? own(store.conversations, conversationId, 'Conversation').project_id : null;
+  // The address the real server gives it (server/src/notifications.js urlOf).
+  const url = kind === 'house' ? '/house/' : conversationId ? `/p/${projectId}/c/${conversationId}` : '/';
+  const n = { id: uid(), kind, title, body, options: [], projectId, conversationId, turnId: null, responseId: null, url, status: 'unread', createdAt: now() };
   store.notifications.unshift(n);
   hub.notify(n);
   return n;
@@ -375,13 +389,26 @@ async function handle(req, res) {
 }
 
 const server = http.createServer((req, res) => {
+  if (appKeyMissing(req)) {
+    res.writeHead(403, challengeHead(Buffer.byteLength(CHALLENGE_PAGE)));
+    return res.end(CHALLENGE_PAGE);
+  }
   handle(req, res).catch((e) => {
     if (res.headersSent) return res.destroy();
     json(res, e.status || 500, { error: e.message });
   });
 });
 
+// A client that resets the connection while it is refused must not take the stand-in down for the rest of a test run.
+server.on('clientError', (_error, socket) => socket.destroy());
+
 server.on('upgrade', (req, socket) => {
+  socket.on('error', () => socket.destroy());
+  if (appKeyMissing(req)) {
+    const head = challengeHead(Buffer.byteLength(CHALLENGE_PAGE));
+    const lines = Object.entries(head).map(([k, v]) => `${k}: ${v}\r\n`).join('');
+    return socket.end(`HTTP/1.1 403 Forbidden\r\n${lines}Connection: close\r\n\r\n${CHALLENGE_PAGE}`);
+  }
   const url = new URL(req.url, 'http://standin');
   if (url.pathname !== '/device/ws' || req.headers.upgrade?.toLowerCase() !== 'websocket') return refuseUpgrade(socket, 404, 'Not Found');
   if (!signedIn(req)) return refuseUpgrade(socket, 401, 'Unauthorized');

@@ -1,7 +1,7 @@
 //! Who is signed in, to which server, and the core [`Client`] that belongs to it. [`Session`] is a gpui global;
 //! observe it to hear about sign-in, sign-out and the server ending the login.
 
-use agenthub_core::{Capability, Client, ClientConfig, DeviceInfo, Event, Platform, PushRegistration, api::{Meta, User}};
+use agenthub_core::{Capability, Client, ClientConfig, ConnectionState, DeviceInfo, Event, Platform, PushRegistration, api::{Meta, User}};
 use gpui::{App, AsyncApp, Global, Task};
 use url::Url;
 
@@ -30,6 +30,9 @@ pub enum Phase {
     MustChangePassword { client: Client, user: User },
     /// `user` and `meta` are `None` until the server answered (it may be out of reach for a while).
     SignedIn { client: Client, user: Option<User>, meta: Option<Meta> },
+    /// The saved login could not be checked because Cloudflare's browser check stops the app: it needs the server's
+    /// app key first. `app_key_sent`: a key was sent and still not accepted.
+    NeedsAppKey { client: Client, app_key_sent: bool },
 }
 
 /// Tells one client's events apart from those of the client before it.
@@ -40,13 +43,23 @@ pub struct Session {
     phase: Phase,
     client_id: ClientId,
     unread: u32,
+    /// While signed in, Cloudflare's browser check stops the connection; `true`: although the app key was sent.
+    cloudflare_challenge: Option<bool>,
+    /// The live connection as the client last reported it.
+    connection: Option<ConnectionState>,
 }
 
 impl Global for Session {}
 
 impl Session {
     pub(super) fn install(cx: &mut App) {
-        cx.set_global(Session { phase: Phase::SignedOut(SignedOutReason::NotSignedIn), client_id: ClientId(0), unread: 0 });
+        cx.set_global(Session {
+            phase: Phase::SignedOut(SignedOutReason::NotSignedIn),
+            client_id: ClientId(0),
+            unread: 0,
+            cloudflare_challenge: None,
+            connection: None,
+        });
     }
 
     pub fn phase(cx: &App) -> &Phase {
@@ -79,6 +92,28 @@ impl Session {
         match &cx.try_global::<Session>()?.phase {
             Phase::SignedIn { meta, .. } => meta.clone(),
             _ => None,
+        }
+    }
+
+    /// Whether Cloudflare's browser check stops the signed-in connection: `Some(true)` although the app key was sent.
+    pub fn cloudflare_challenge(cx: &App) -> Option<bool> {
+        cx.try_global::<Session>()?.cloudflare_challenge
+    }
+
+    /// The live connection (device link) as the client last reported it; `None` before the first report.
+    pub fn connection(cx: &App) -> Option<ConnectionState> {
+        cx.try_global::<Session>()?.connection.clone()
+    }
+
+    pub(super) fn set_connection(state: Option<ConnectionState>, cx: &mut App) {
+        if Session::connection(cx) != state {
+            cx.global_mut::<Session>().connection = state;
+        }
+    }
+
+    pub(super) fn set_cloudflare_challenge(challenge: Option<bool>, cx: &mut App) {
+        if Session::cloudflare_challenge(cx) != challenge {
+            cx.global_mut::<Session>().cloudflare_challenge = challenge;
         }
     }
 
@@ -196,6 +231,7 @@ pub(super) fn restore_saved(on_event: EventHandler, cx: &mut App) {
                 Ok(Restored::SignedIn(SignedIn::MustChangePassword(user))) => Phase::MustChangePassword { client, user },
                 Ok(Restored::Unchecked) => Phase::SignedIn { client: client.clone(), user: None, meta: None },
                 Ok(Restored::SignedOut) => Phase::SignedOut(SignedOutReason::NotSignedIn),
+                Err(LoginError::CloudflareChallenge { app_key_sent }) => Phase::NeedsAppKey { client, app_key_sent },
                 Err(e) => {
                     log::error!("checking the saved login: {e}");
                     Phase::SignedOut(SignedOutReason::NotSignedIn)
@@ -207,6 +243,49 @@ pub(super) fn restore_saved(on_event: EventHandler, cx: &mut App) {
     .detach();
 }
 
+/// Keeps the app key the person entered for the saved login of [`Phase::NeedsAppKey`] and checks the login again.
+pub fn provide_app_key(key: String, cx: &mut App) -> Task<Result<(), LoginError>> {
+    let Phase::NeedsAppKey { client, .. } = Session::phase(cx).clone() else {
+        return Task::ready(Err(LoginError::Refused("No app key is asked for.".into())));
+    };
+    let id = cx.global::<Session>().client_id;
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        login::set_app_key(&client, Some(&key)).await?;
+        let restored = login::restore(&client).await;
+        cx.update(|cx| {
+            if !Session::is_current(id, cx) {
+                return Ok(());
+            }
+            let phase = match restored? {
+                Restored::SignedIn(SignedIn::Ready(user)) => Phase::SignedIn { client, user: Some(user), meta: None },
+                Restored::SignedIn(SignedIn::MustChangePassword(user)) => Phase::MustChangePassword { client, user },
+                Restored::Unchecked => Phase::SignedIn { client, user: None, meta: None },
+                Restored::SignedOut => Phase::SignedOut(SignedOutReason::NotSignedIn),
+            };
+            enter(phase, cx);
+            Ok(())
+        })
+    })
+}
+
+/// Leaves the saved login that waits for an app key, for signing in to another server.
+pub fn skip_app_key(cx: &mut App) {
+    if matches!(Session::phase(cx), Phase::NeedsAppKey { .. }) {
+        Session::next_client_id(cx);
+        Session::set_phase(Phase::SignedOut(SignedOutReason::NotSignedIn), cx);
+    }
+}
+
+/// What the sign-in page asks for.
+#[derive(Clone, Debug)]
+pub struct SignInAttempt {
+    pub server: Url,
+    pub username: String,
+    pub password: String,
+    /// The server's app key for Cloudflare's browser check, if one was entered; kept with the login.
+    pub app_key: Option<String>,
+}
+
 /// A sign-in that did not work, with the client it tried, if one started (the Access login needs it).
 pub struct SignInFailure {
     pub client: Option<Client>,
@@ -214,16 +293,16 @@ pub struct SignInFailure {
 }
 
 /// Signs in to `server`; on success the session holds the new client (or asks for a new password first).
-pub(super) fn sign_in(
-    server: Url,
-    username: String,
-    password: String,
-    on_event: EventHandler,
-    cx: &mut App,
-) -> Task<Result<(), SignInFailure>> {
+pub(super) fn sign_in(attempt: SignInAttempt, on_event: EventHandler, cx: &mut App) -> Task<Result<(), SignInFailure>> {
+    let SignInAttempt { server, username, password, app_key } = attempt;
     let started = start_client(server.clone(), on_event, cx);
     cx.spawn(async move |cx: &mut AsyncApp| {
         let (id, client) = started.await.map_err(|e| SignInFailure { client: None, error: LoginError::Refused(e.to_string()) })?;
+        if let Some(key) = app_key.as_deref()
+            && let Err(error) = login::set_app_key(&client, Some(key)).await
+        {
+            return Err(SignInFailure { client: Some(client), error });
+        }
         let signed_in = match login::sign_in(&client, &username, &password).await {
             Ok(signed_in) => signed_in,
             Err(error) => return Err(SignInFailure { client: Some(client), error }),
@@ -267,7 +346,7 @@ pub fn replace_temporary_password(new: String, repeated: String, cx: &mut App) -
 pub fn sign_out(cx: &mut App) -> Task<()> {
     let client = match Session::phase(cx) {
         Phase::SignedIn { client, .. } | Phase::MustChangePassword { client, .. } => client.clone(),
-        Phase::SignedOut(_) | Phase::Restoring => return Task::ready(()),
+        Phase::SignedOut(_) | Phase::Restoring | Phase::NeedsAppKey { .. } => return Task::ready(()),
     };
     leave(SignedOutReason::NotSignedIn, cx);
     cx.spawn(async move |_: &mut AsyncApp| {
@@ -342,5 +421,7 @@ fn leave(reason: SignedOutReason, cx: &mut App) {
     super::signing_out(cx);
     Session::next_client_id(cx);
     Session::set_unread(0, cx);
+    Session::set_cloudflare_challenge(None, cx);
+    Session::set_connection(None, cx);
     Session::set_phase(Phase::SignedOut(reason), cx);
 }

@@ -31,6 +31,7 @@ import com.agenthub.core.HubTurn
 import com.agenthub.core.HubTurnChange
 import com.agenthub.core.HubTurnPage
 import com.agenthub.core.HubUser
+import com.agenthub.kit.CloudflareChallengeException
 import com.agenthub.kit.CoreApi
 import com.agenthub.kit.CoreEvent
 import com.agenthub.kit.CoreException
@@ -41,6 +42,8 @@ import com.agenthub.kit.RemoteInput
 import com.agenthub.kit.RemoteScreen
 import com.agenthub.kit.ScreenPatch
 import com.agenthub.kit.ServerAddress
+import com.agenthub.kit.NoAnswerException
+import com.agenthub.kit.TimedOutException
 import com.agenthub.kit.WebCookie
 import com.agenthub.kit.model.Account
 import com.agenthub.kit.model.AssistEvent
@@ -135,6 +138,8 @@ class CoreBridge private constructor(
     override fun webCookies(): List<WebCookie> =
         client.webCookies().map { WebCookie(it.name, it.value, it.domain, it.path, it.secure, it.httpOnly) }
     override suspend fun setAccessCookie(cookie: String) = call { client.setAccessCookie(cookie) }
+    override suspend fun setAppKey(key: String?) = call { client.setAppKey(key) }
+    override fun hasAppKey(): Boolean = client.hasAppKey()
 
     fun setDeviceConnection(enabled: Boolean) = client.setDeviceConnection(enabled)
 
@@ -147,13 +152,13 @@ class CoreBridge private constructor(
     private suspend fun <T> call(block: suspend () -> T): T = try {
         block()
     } catch (e: HubError) {
-        throw CoreException(e.message ?: "AgentHub failed", e)
+        throw e.toKit()
     }
 
     private fun <T> sync(block: () -> T): T = try {
         block()
     } catch (e: HubError) {
-        throw CoreException(e.message ?: "AgentHub failed", e)
+        throw e.toKit()
     }
 
     // ------------------------------------------------------------ events
@@ -332,11 +337,22 @@ private fun HubTurnChange.toKit(): TurnChange = when (this) {
     is HubTurnChange.Finished -> TurnChange.Finished(status.toKit())
 }
 
+/** The core's error with its plain text (uniffi's `message` is "reason=…"), a Cloudflare check and no answer as their own kinds. */
+private fun HubError.toKit(): CoreException = when (this) {
+    is HubError.CloudflareChallenge -> CloudflareChallengeException(reason, appKeySent, this)
+    is HubError.SignedOut -> CoreException(reason, this)
+    is HubError.NeedsAccessLogin -> CoreException(reason, this)
+    is HubError.Failed -> CoreException(reason, this)
+    is HubError.Unreachable -> NoAnswerException(reason, this)
+    is HubError.TimedOut -> TimedOutException(reason, this)
+}
+
 private fun HubConnectionState.toKit(): ConnectionState = when (this) {
     HubConnectionState.Connecting -> ConnectionState.Connecting
     HubConnectionState.Online -> ConnectionState.Online
     is HubConnectionState.Offline -> ConnectionState.Offline(reason)
     is HubConnectionState.NeedsAccessLogin -> ConnectionState.NeedsAccessLogin(url)
+    is HubConnectionState.CloudflareChallenge -> ConnectionState.CloudflareChallenge(appKeySent)
     HubConnectionState.Replaced -> ConnectionState.Replaced
     is HubConnectionState.Refused -> ConnectionState.Refused(reason)
     is HubConnectionState.Unavailable -> ConnectionState.Unavailable(reason)

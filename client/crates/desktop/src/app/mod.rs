@@ -57,7 +57,8 @@ pub struct PendingConversation(pub String);
 
 impl Global for PendingConversation {}
 
-pub fn run(options: Options, cx: &mut App) {
+/// `instance`: this process's claim to be the person's only AgentHub, when it could be made.
+pub fn run(options: Options, instance: Option<crate::shell::single_instance::First>, cx: &mut App) {
     gpui_component::init(cx);
     theme::set_mode(Mode::from_appearance(cx.window_appearance()), cx);
     // Closing the window keeps AgentHub running (notifications, devices, the shortcut); Quit ends it.
@@ -70,6 +71,9 @@ pub fn run(options: Options, cx: &mut App) {
         ..Default::default()
     };
     let start = crate::shell::start_with(cx, shell_options);
+    if let Some(first) = instance {
+        first.watch(cx);
+    }
     cx.observe_global::<crate::shell::Session>(|cx| {
         crate::chat::library::sync_with_session(cx);
     })
@@ -103,7 +107,10 @@ pub fn run(options: Options, cx: &mut App) {
 
 #[cfg(debug_assertions)]
 fn sign_in_at_start(sign_in: SignIn, cx: &mut App) {
-    let signing_in = crate::shell::sign_in(sign_in.server, sign_in.username, sign_in.password, cx);
+    let signing_in = crate::shell::sign_in(
+        crate::shell::SignInAttempt { server: sign_in.server, username: sign_in.username, password: sign_in.password, app_key: None },
+        cx,
+    );
     cx.spawn(async move |_| {
         if let Err(e) = signing_in.await {
             log::error!("signing in at start failed: {e}");
@@ -146,6 +153,15 @@ pub fn open_main_window(cx: &mut App) {
     })
     .detach();
     cx.activate(true);
+}
+
+/// The id of the conversation the main window shows now; `None` without a main window or conversation on screen.
+#[cfg(debug_assertions)]
+pub fn shown_conversation(cx: &App) -> Option<String> {
+    let window = cx.try_global::<MainWindow>()?.0;
+    let root = window.read(cx).ok()?;
+    let frame = root.view().clone().downcast::<shell::Shell>().ok()?;
+    frame.read(cx).shown_conversation(cx)
 }
 
 /// Opens the main window on a conversation (a notification was clicked).

@@ -56,33 +56,37 @@ class EndToEndTest {
     private val server = arguments.getString("server") ?: error("Pass -e server <address of the stand-in>")
     private val packageName = instrumentation.targetContext.packageName
 
+    /** The running test's name, and whether something it waited for already failed to show. */
+    private var testName = ""
+    private var missRecorded = false
+
     /**
      * A failed test leaves a picture of the screen as it was then, and what every thread of the app (whose process
-     * this test shares) was doing, for an agent's call that never answered.
+     * this test shares) was doing, for an agent's call that never answered. The first [find] that fails leaves the
+     * same (`missing-…`), since a test's cleanup changes the screen before it ends.
      */
     @get:Rule
     val screenOnFailure = object : TestWatcher() {
-        override fun failed(e: Throwable, description: Description) {
-            screenshot("failed-${description.methodName}")
-            record("threads-${description.methodName}.txt", Thread.getAllStackTraces().entries.joinToString("\n\n") { (thread, stack) ->
-                "${thread.name} (${thread.state})\n" + stack.joinToString("\n") { "    at $it" }
-            })
+        override fun starting(description: Description) {
+            testName = description.methodName
         }
+
+        override fun failed(e: Throwable, description: Description) = recordScreenAndThreads("failed-${description.methodName}")
+    }
+
+    private fun recordScreenAndThreads(name: String) {
+        screenshot(name)
+        record("threads-$name.txt", Thread.getAllStackTraces().entries.joinToString("\n\n") { (thread, stack) ->
+            "${thread.name} (${thread.state})\n" + stack.joinToString("\n") { "    at $it" }
+        })
     }
 
     @Test
     fun a_signsInAndShowsProjects() {
         launch()
         // The first screen (sign-in or projects) shows once the core has loaded; until then neither does.
-        find(By.res(java.util.regex.Pattern.compile("sign-in|projects")), timeoutMs = 20_000)
-        if (device.hasObject(By.res("sign-in"))) {
-            find(By.res("server")).text = server
-            if (server.startsWith("http://")) find(By.res("plain-http-warning"))
-            find(By.res("username")).text = arguments.getString("username") ?: "person"
-            // Text set this way opens no keyboard, so nothing covers the button (and Back would leave the app).
-            find(By.res("password")).text = arguments.getString("password") ?: "standin-password"
-            find(By.res("sign-in")).click()
-        }
+        find(SIGN_IN_OR_PROJECTS, timeoutMs = 20_000)
+        if (device.hasObject(By.res("sign-in-form"))) signIn(server)
         find(By.res("projects"), timeoutMs = 20_000)
         screenshot("01-projects")
     }
@@ -175,12 +179,7 @@ class EndToEndTest {
      */
     @Test
     fun i_tappingAllowApprovesTheAgent() {
-        startControlService()
-        home()
-        find(By.desc("Settings")).click()
-        val agents = find(By.res("settings-allow-agents"))
-        if (!agents.isChecked) agents.click()
-        SystemClock.sleep(1500)
+        allowAgents()
         val phone = phoneId()
         var answer: String? = null
         val approval = Thread {
@@ -217,12 +216,7 @@ class EndToEndTest {
      */
     @Test
     fun k_agentTextLeavesWhenAQuestionOpens() {
-        startControlService()
-        home()
-        find(By.desc("Settings")).click()
-        val agents = find(By.res("settings-allow-agents"))
-        if (!agents.isChecked) agents.click()
-        SystemClock.sleep(1500)
+        allowAgents()
         val phone = phoneId()
         val show = JSONObject().put("text", "Tap Allow to continue").put("marks", org.json.JSONArray())
         val shown = JSONObject(call(phone, "show", show)).getJSONObject("result")
@@ -245,18 +239,15 @@ class EndToEndTest {
      * System UI's own questions are guarded, its notification shade is not. Another app's screen-recording request
      * (here this test's own, which AgentHub's consent gate does not cover) shows System UI's dialog; an agent's tap on
      * its positive button is refused. What the dialog consists of goes to `systemui-dialog.txt` beside the pictures,
-     * since the rule rests on its button ids. Then a tap on a notification in the shade still works. The request comes
-     * from ScreenCaptureRequestActivity, which waits for its result (System UI closes the dialog at once otherwise) and
+     * since the rule rests on its button ids, and the agent's look to `look-recording-consent.json`. Then a tap on a
+     * notification in the shade still works; AgentHub's earlier notifications are cleared first, as Android bundles an
+     * app's notifications into one collapsed group whose lines are not separate controls. The request comes from
+     * ScreenCaptureRequestActivity, which waits for its result (System UI closes the dialog at once otherwise) and
      * covers AgentHub, whose own windows would refuse the tap for another reason.
      */
     @Test
     fun l_systemUiQuestionsAreGuardedAndTheShadeIsNot() {
-        startControlService()
-        home()
-        find(By.desc("Settings")).click()
-        val agents = find(By.res("settings-allow-agents"))
-        if (!agents.isChecked) agents.click()
-        SystemClock.sleep(1500)
+        allowAgents()
         val phone = phoneId()
 
         instrumentation.context.startActivity(
@@ -270,7 +261,9 @@ class EndToEndTest {
             screenshot("17-recording-consent")
             val positive = parts.firstOrNull { it.resourceName == "android:id/button1" } ?: dialog
             val label = positive.text ?: positive.contentDescription
-            val element = elementLabelled(look(phone), label) ?: throw AssertionError("The agent does not see \"$label\"")
+            val screen = look(phone)
+            record("look-recording-consent.json", screen.toString(2))
+            val element = elementLabelled(screen, label) ?: throw AssertionError("The agent does not see \"$label\"")
             val tapped = act(phone, JSONObject().put("type", "click").put("element", element).put("button", "left").put("count", 1))
             assertTrue(
                 "an agent's tap on System UI's \"$label\" is refused as a permission dialog: $tapped",
@@ -283,10 +276,19 @@ class EndToEndTest {
             device.wait(Until.gone(By.pkg("com.android.systemui").res("android:id/button1")), 5_000)
         }
 
+        androidx.core.app.NotificationManagerCompat.from(instrumentation.targetContext).cancelAll()
         post("/standin/notify", JSONObject().put("title", "Shade check").put("body", "A notification to tap"))
         SystemClock.sleep(2000)
         assertTrue(act(phone, JSONObject().put("type", "key").put("keys", "notifications")).let { !it.has("error") })
-        val notification = elementLabelled(look(phone), "Shade check") ?: throw AssertionError("No stand-in notification in the shade")
+        // The shade is still opening for a moment after the key; an agent looks again.
+        var shade = look(phone)
+        val deadline = SystemClock.uptimeMillis() + 5_000
+        while (elementLabelled(shade, "Shade check") == null && SystemClock.uptimeMillis() < deadline) {
+            SystemClock.sleep(500)
+            shade = look(phone)
+        }
+        record("look-shade.json", shade.toString(2))
+        val notification = elementLabelled(shade, "Shade check") ?: throw AssertionError("No stand-in notification in the shade")
         val opened = act(phone, JSONObject().put("type", "click").put("element", notification).put("button", "left").put("count", 1))
         assertTrue("a tap on a notification in the shade works: $opened", !opened.has("error"))
         device.pressBack()
@@ -298,12 +300,7 @@ class EndToEndTest {
      */
     @Test
     fun m_aControlCharacterInTypedTextRefusesTheWholeAct() {
-        startControlService()
-        home()
-        find(By.desc("Settings")).click()
-        val agents = find(By.res("settings-allow-agents"))
-        if (!agents.isChecked) agents.click()
-        SystemClock.sleep(1500)
+        allowAgents()
         val refused = act(
             phoneId(),
             JSONObject().put("type", "key").put("keys", "home"),
@@ -316,9 +313,288 @@ class EndToEndTest {
         assertTrue("Home was not pressed", device.wait(Until.hasObject(By.res("settings-allow-agents")), 2_000))
     }
 
+    /**
+     * The indicator over all apps names whoever uses the phone and goes when they are gone: the stand-in viewer
+     * watching (ended once with Stop in the connection notification, once with the indicator's own Stop), then an agent
+     * asking (ended with the indicator's Stop, which also refuses the open question).
+     */
+    @Test
+    fun n_theIndicatorShowsWhoUsesThePhoneAndStopEndsIt() {
+        startControlService()
+        home()
+        find(By.desc("Settings")).click()
+        val control = find(By.res("settings-allow-control"))
+        if (!control.isChecked) control.click()
+        val agents = find(By.res("settings-allow-agents"))
+        if (!agents.isChecked) agents.click()
+        SystemClock.sleep(1500)
+        val phone = phoneId()
+        try {
+            val session = JSONObject(request("POST", "/standin/open", JSONObject().put("device", phone).put("control", false).toString())).getInt("session")
+            allowEntireScreenSharing()
+            val watched = By.pkg(packageName).textContains("sees this screen")
+            find(watched, timeoutMs = 15_000)
+            screenshot("18-indicator-viewer")
+            device.openNotification()
+            tapNotificationStop()
+            assertTrue("Stop in the notification ends the viewer's session", device.wait(Until.gone(watched), 10_000))
+            assertTrue("the stand-in viewer's session is over", !standInSessionOpen(session))
+            device.pressBack()
+
+            val again = JSONObject(request("POST", "/standin/open", JSONObject().put("device", phone).put("control", false).toString())).getInt("session")
+            allowEntireScreenSharing()
+            find(watched, timeoutMs = 15_000)
+            find(By.pkg(packageName).text("Stop")).click()
+            assertTrue("Stop in the indicator ends the viewer's session", device.wait(Until.gone(watched), 10_000))
+            assertTrue("the second viewer's session is over", !standInSessionOpen(again))
+
+            var answer: String? = null
+            val approve = Thread {
+                answer = call(phone, "approve", JSONObject().put("agent", "Stand-in agent").put("task", "Tidy the home screen"))
+            }.apply { start() }
+            find(By.pkg(packageName).text("Allow"), timeoutMs = 15_000)
+            val working = By.pkg(packageName).textContains("An agent is using this phone")
+            find(working)
+            screenshot("19-indicator-agent")
+            find(By.pkg(packageName).text("Stop")).click()
+            approve.join(10_000)
+            assertTrue("Stop refuses the open question: $answer", answer?.contains("\"allowed\":false") == true)
+            // The indicator stays a few seconds after the last call (AGENT_LINGER in crates/core), then goes.
+            assertTrue("the indicator goes once the agent is gone", device.wait(Until.gone(working), 20_000))
+            screenshot("20-indicator-gone")
+        } finally {
+            home()
+            find(By.desc("Settings")).click()
+            find(By.res("settings-allow-control")).let { if (it.isChecked) it.click() }
+        }
+    }
+
+    /**
+     * A server behind Cloudflare's browser check (the stand-in started with STANDIN_APP_KEY): signing in shows the
+     * app key field with the core's explanation, a wrong key is called wrong, the right one signs in, and Settings
+     * says a key is kept. Afterwards the key is forgotten and the phone signs in to the ordinary stand-in again.
+     */
+    @Test
+    fun o_signsInThroughCloudflaresCheckWithTheAppKey() {
+        val keyed = arguments.getString("keyedServer") ?: error("Pass -e keyedServer <the stand-in behind the check>")
+        val appKey = arguments.getString("appKey") ?: error("Pass -e appKey <its key>")
+        signOut()
+        try {
+            signIn(keyed)
+            // A sign-in whose answer never comes ends after 20 s with a message, and Sign in tries again.
+            if (device.wait(Until.findObject(By.res("app-key")), 25_000) == null) {
+                find(By.textContains("did not answer in time"))
+                screenshot("21-sign-in-timed-out")
+                pressSignIn()
+            }
+            find(By.res("app-key"), timeoutMs = 25_000)
+            find(By.textContains("asks for a browser check, which an app cannot pass"))
+            screenshot("21-app-key-asked")
+            find(By.res("app-key")).text = "not-the-key"
+            pressSignIn()
+            find(By.textContains("although the app key was sent"), timeoutMs = 20_000)
+            find(By.res("app-key")).text = appKey
+            pressSignIn()
+            find(By.res("projects"), timeoutMs = 20_000)
+            screenshot("22-signed-in-with-app-key")
+            find(By.desc("Settings")).click()
+            val status = scrollSettingsTo(By.res("app-key-status"))
+            assertTrue("Settings says a key is kept: ${status.text}", status.text.startsWith("Kept on this phone"))
+            screenshot("23-settings-app-key")
+            scrollSettingsTo(By.text("Forget key")).click()
+            find(By.text("Save key"))
+            assertTrue("the key is forgotten", scrollSettingsTo(By.res("app-key-status")).text.startsWith("None"))
+            // The check stops the app again: Home keeps the stored projects, with the reason and Try again above them.
+            find(By.desc("Back")).click()
+            find(By.res("reach-notice").hasDescendant(By.textContains("asks for a browser check")), timeoutMs = 25_000)
+            find(By.res("reach-try-again"))
+            find(By.res("projects").hasDescendant(By.text("Demo")))
+            screenshot("25-projects-kept-behind-the-check")
+        } finally {
+            signOut()
+            signIn(server)
+            find(By.res("projects"), timeoutMs = 20_000)
+        }
+    }
+
+    /**
+     * An agent's look ends within about 5 s while the app in front does not answer, although Android waits up to 5 s
+     * for each request to that app: the answer says part of the screen could not be read and still has its picture.
+     * No UI Automator query touches the app while it is frozen, since each would wait for it too.
+     */
+    @Test
+    fun p_aLookEndsInTimeWhileAnAppDoesNotAnswer() {
+        allowAgents()
+        val phone = phoneId()
+        val other = instrumentation.context
+        other.startActivity(Intent(other, NotAnsweringActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        find(By.pkg(other.packageName).text(NotAnsweringActivity.LABEL), timeoutMs = 15_000)
+        // Its window was seen at most a second after it was drawn; it freezes FREEZE_AFTER_MS after its animation.
+        SystemClock.sleep(NotAnsweringActivity.FREEZE_AFTER_MS + 1_500)
+        try {
+            val startedMs = SystemClock.uptimeMillis()
+            val answer = JSONObject(call(phone, "look", JSONObject().put("edge", 640)))
+            val tookMs = SystemClock.uptimeMillis() - startedMs
+            screenshot("24-look-while-an-app-does-not-answer")
+            val screen = answer.getJSONObject("result")
+            assertTrue("the look answers without an error: $screen", !screen.has("error"))
+            assertTrue("the look ends within $LOOK_LIMIT_MS ms, not $tookMs ms", tookMs <= LOOK_LIMIT_MS)
+            assertTrue("the look says part of the screen was not read: ${screen.optString("note")}", screen.optString("note").contains("could not be read in time"))
+            assertRealPicture(answer)
+        } finally {
+            // Waits until it answers again and has closed, so the next test finds a working phone.
+            SystemClock.sleep(NotAnsweringActivity.FROZEN_MS)
+            device.wait(Until.gone(By.pkg(other.packageName)), 15_000)
+        }
+    }
+
+    /**
+     * An agent's look gives what is on the screen: the elements (here the projects list) and a real picture of the size
+     * it states, not a blank one (Android gives a picture only to a service allowed to take screenshots).
+     */
+    @Test
+    fun q_aLookShowsTheScreenAsItIs() {
+        allowAgents()
+        home()
+        val answer = JSONObject(call(phoneId(), "look", JSONObject().put("edge", 640)))
+        val screen = answer.getJSONObject("result")
+        assertTrue("the look answers without an error: $screen", !screen.has("error"))
+        assertNotNull("the agent sees the project \"Demo\": $screen", elementLabelled(screen, "Demo"))
+        assertRealPicture(answer)
+    }
+
+    /** AgentHub control on, with agents allowed in Settings. */
+    private fun allowAgents() {
+        startControlService()
+        home()
+        find(By.desc("Settings")).click()
+        val agents = find(By.res("settings-allow-agents"))
+        if (!agents.isChecked) agents.click()
+        SystemClock.sleep(1500)
+    }
+
+    /** Fills in the sign-in screen for `address` with the stand-in's account and signs in. */
+    private fun signIn(address: String) {
+        find(By.res("server"), timeoutMs = 20_000).text = address
+        if (address.startsWith("http://")) find(By.res("plain-http-warning"))
+        find(By.res("username")).text = arguments.getString("username") ?: "person"
+        // Text set this way opens no keyboard, so nothing covers the button (and Back would leave the app).
+        find(By.res("password")).text = arguments.getString("password") ?: "standin-password"
+        pressSignIn()
+    }
+
+    /** Sign in, scrolled to on a small screen, once it takes a press. */
+    private fun pressSignIn() {
+        val button = By.res("sign-in").enabled(true)
+        if (!device.hasObject(button)) scrollTo(By.res("sign-in"))
+        find(button, timeoutMs = 20_000).click()
+    }
+
+    /**
+     * From wherever the app is to its sign-in screen, through Settings' Sign out when signed in. The home screen may
+     * show no projects (Cloudflare's check stopping a server whose app key was forgotten), only its Settings button.
+     */
+    private fun signOut() {
+        launch()
+        val signIn = By.res("sign-in-form")
+        val home = By.pkg(packageName).desc("Settings")
+        val deadline = SystemClock.uptimeMillis() + 20_000
+        while (!device.hasObject(signIn) && !device.hasObject(home)) {
+            if (SystemClock.uptimeMillis() >= deadline) find(signIn)
+            if (device.hasObject(By.desc("Back"))) device.pressBack()
+            SystemClock.sleep(500)
+        }
+        if (device.hasObject(signIn)) return
+        find(By.desc("Settings")).click()
+        scrollSettingsTo(By.res("sign-out")).click()
+        find(By.res("sign-in-form"), timeoutMs = 20_000)
+    }
+
+    /** Scrolls Settings until `selector` shows. */
+    private fun scrollSettingsTo(selector: BySelector): UiObject2 = scrollTo(selector) ?: throw AssertionError("Not in Settings: $selector")
+
+    /** `selector` on AgentHub's screen, scrolled to (down, then up) when it lies outside; null when it is nowhere. */
+    private fun scrollTo(selector: BySelector): UiObject2? {
+        device.findObject(selector)?.let { return it }
+        val list = find(By.pkg(packageName).scrollable(true))
+        return list.scrollUntil(Direction.DOWN, Until.findObject(selector)) ?: list.scrollUntil(Direction.UP, Until.findObject(selector))
+    }
+
+    /** Android's screen-sharing dialog for AgentHub: the whole screen (not one app), then Start. */
+    private fun allowEntireScreenSharing() {
+        val start = find(By.pkg("com.android.systemui").res("android:id/button1"), timeoutMs = 15_000)
+        device.findObject(By.pkg("com.android.systemui").res("com.android.systemui:id/screen_share_mode_spinner"))?.let { spinner ->
+            spinner.click()
+            find(By.pkg("com.android.systemui").text(java.util.regex.Pattern.compile("(?i).*entire screen.*"))).click()
+        }
+        (device.findObject(By.pkg("com.android.systemui").res("android:id/button1")) ?: start).click()
+    }
+
+    /**
+     * The Stop action of AgentHub's connection notification in the open shade, expanded when needed (picture
+     * 18-notification-stop). When it is not there, the shade's picture, its window content (`shade.xml`) and Android's
+     * notification records (`notifications.txt`) go beside the pictures.
+     */
+    private fun tapNotificationStop() {
+        val title = By.pkg("com.android.systemui").textContains("can see this screen")
+        val stop = By.pkg("com.android.systemui").text(java.util.regex.Pattern.compile("(?i)stop"))
+        val notification = device.wait(Until.findObject(title), 10_000) ?: run {
+            screenshot("failed-shade")
+            record("shade.xml", java.io.ByteArrayOutputStream().also { device.dumpWindowHierarchy(it) }.toString())
+            record("notifications.txt", device.executeShellCommand("dumpsys notification --noredact"))
+            throw AssertionError("AgentHub's notification is not in the shade")
+        }
+        if (!device.wait(Until.hasObject(stop), 2_000)) expand(notification)
+        val action = find(stop)
+        screenshot("18-notification-stop")
+        action.click()
+    }
+
+    /** Expands a collapsed notification in the shade with the Expand button of its card. */
+    private fun expand(title: UiObject2) {
+        var card: UiObject2? = title
+        while (card != null) {
+            card.findObject(By.desc("Expand"))?.let { it.click(); return }
+            card = card.parent
+        }
+        throw AssertionError("No Expand button around \"${title.text}\"")
+    }
+
+    private fun standInSessionOpen(session: Int): Boolean = JSONObject(get("/standin/state")).getJSONArray("sessions").let { list ->
+        (0 until list.length()).map(list::getJSONObject).any { it.getInt("id") == session && it.getBoolean("open") }
+    }
+
     // ------------------------------------------------------------ helpers
 
-    private fun look(phone: String): JSONObject = JSONObject(call(phone, "look", JSONObject().put("edge", 640))).getJSONObject("result")
+    /** The agent's look; a look that answers must have a real picture. */
+    private fun look(phone: String): JSONObject {
+        val answer = JSONObject(call(phone, "look", JSONObject().put("edge", 640)))
+        if (!answer.getJSONObject("result").has("error")) assertRealPicture(answer)
+        return answer.getJSONObject("result")
+    }
+
+    /**
+     * The picture of a look's answer (the stand-in passes it on in base64) is a JPEG of the size the answer states,
+     * its long side at most the asked 640, and shows something: not one colour, not black.
+     */
+    private fun assertRealPicture(answer: JSONObject) {
+        val stated = answer.getJSONObject("result").getJSONObject("picture")
+        val encoded = answer.optString("picture").takeIf { it.isNotEmpty() } ?: throw AssertionError("The look has no picture: ${answer.getJSONObject("result")}")
+        val bytes = android.util.Base64.decode(encoded, android.util.Base64.DEFAULT)
+        val picture = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: throw AssertionError("The look's picture is not an image (${bytes.size} bytes)")
+        try {
+            assertTrue(
+                "the picture is ${picture.width}×${picture.height} as stated ($stated), at most 640 on its long side",
+                picture.width == stated.getInt("width") && picture.height == stated.getInt("height") && maxOf(picture.width, picture.height) in 1..640,
+            )
+            val pixels = IntArray(picture.width * picture.height).also { picture.getPixels(it, 0, picture.width, 0, 0, picture.width, picture.height) }
+            val brightness = pixels.map { (Color.red(it) + Color.green(it) + Color.blue(it)) / 3 }
+            assertTrue("the picture is not black: brightest ${brightness.max()}", brightness.max() > 64)
+            assertTrue("the picture is not one colour: ${brightness.min()}..${brightness.max()}", brightness.max() - brightness.min() > 64)
+        } finally {
+            picture.recycle()
+        }
+    }
 
     private fun act(phone: String, vararg actions: JSONObject): JSONObject = JSONObject(
         call(phone, "act", JSONObject().put("edge", 640).put("actions", org.json.JSONArray().apply { actions.forEach { put(it) } })),
@@ -363,8 +639,14 @@ class EndToEndTest {
         find(By.res("chat"), timeoutMs = 10_000)
     }
 
-    private fun find(selector: BySelector, timeoutMs: Long = 5_000): UiObject2 =
-        device.wait(Until.findObject(selector), timeoutMs) ?: throw AssertionError("Not on screen: $selector")
+    private fun find(selector: BySelector, timeoutMs: Long = 5_000): UiObject2 {
+        device.wait(Until.findObject(selector), timeoutMs)?.let { return it }
+        if (!missRecorded) {
+            missRecorded = true
+            recordScreenAndThreads("missing-$testName")
+        }
+        throw AssertionError("Not on screen: $selector")
+    }
 
     private fun screenshot(name: String) {
         val dir = instrumentation.targetContext.getExternalFilesDir("screenshots")!!
@@ -377,19 +659,24 @@ class EndToEndTest {
      * it the service); on a phone the person does it in Settings.
      */
     private fun startControlService() {
-        // Through UiDevice, whose accessibility connection keeps the services on (instrumentation.uiAutomation would
-        // reconnect without that flag). Cleared first: writing the value it already has would not start the service.
-        device.executeShellCommand("settings delete secure enabled_accessibility_services")
-        device.executeShellCommand("settings put secure enabled_accessibility_services $packageName/$packageName.device.ControlService")
-        device.executeShellCommand("settings put secure accessibility_enabled 1")
         val accessibility = instrumentation.targetContext.getSystemService(AccessibilityManager::class.java)
-        val deadline = SystemClock.uptimeMillis() + 10_000
-        while (accessibility.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
-                .none { it.resolveInfo.serviceInfo.packageName == packageName }
-        ) {
-            check(SystemClock.uptimeMillis() < deadline) { "AgentHub's control service did not start" }
-            SystemClock.sleep(200)
+        fun running() = accessibility.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+            .any { it.resolveInfo.serviceInfo.packageName == packageName }
+        // Android sometimes misses a setting that changes twice at once; then it is written again.
+        repeat(SERVICE_START_ATTEMPTS) {
+            // Through UiDevice, whose accessibility connection keeps the services on (instrumentation.uiAutomation
+            // would reconnect without that flag). Cleared first: writing the value it already has would not start it.
+            device.executeShellCommand("settings delete secure enabled_accessibility_services")
+            SystemClock.sleep(1_000)
+            device.executeShellCommand("settings put secure enabled_accessibility_services $packageName/$packageName.device.ControlService")
+            device.executeShellCommand("settings put secure accessibility_enabled 1")
+            val deadline = SystemClock.uptimeMillis() + 10_000
+            while (SystemClock.uptimeMillis() < deadline) {
+                if (running()) return
+                SystemClock.sleep(200)
+            }
         }
+        error("AgentHub's control service did not start")
     }
 
     /** Whether a picture of the screen holds `color` (give or take a little) within `timeoutMs`. */
@@ -413,6 +700,10 @@ class EndToEndTest {
     private companion object {
         /** The heading above an agent's text (ControlOverlay's MarksView); nothing else on these screens has it. */
         val AGENT_SHOWS_ORANGE = Color.rgb(255, 170, 0)
+        /** How long an agent's look may take, the stand-in's way to and from the phone included. */
+        const val LOOK_LIMIT_MS = 5_000L
+        const val SERVICE_START_ATTEMPTS = 3
+        val SIGN_IN_OR_PROJECTS: BySelector = By.res(java.util.regex.Pattern.compile("sign-in-form|projects"))
     }
 
     private fun desktopInputs(): Int = JSONObject(get("/standin/state")).getJSONArray("desktopInputs").length()

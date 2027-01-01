@@ -12,6 +12,9 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.text.StaticLayout
+import android.text.TextPaint
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -46,7 +49,7 @@ class ControlOverlay(private val service: AccessibilityService, private val onOu
             HostingIndicator.Nobody -> return hide()
             is HostingIndicator.Watched -> "${hosting.by.joinToString()} sees this screen"
             is HostingIndicator.Controlled -> "${hosting.by.joinToString()} controls this phone"
-            is HostingIndicator.AgentWorking -> "An agent is using this phone · touch to stop"
+            is HostingIndicator.AgentWorking -> "An agent is using this phone"
         }
         val view = indicator ?: indicatorView().also {
             windows.addView(it, params(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, touchable = true, gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL))
@@ -60,22 +63,35 @@ class ControlOverlay(private val service: AccessibilityService, private val onOu
         indicator = null
     }
 
-    @SuppressLint("ClickableViewAccessibility") // Only watches touches outside it; its button is an ordinary button.
+    /**
+     * A pill at the top centre within the status bar's height (taller only with a large text setting), so the top bar
+     * of the app below stays usable. The whole pill is the Stop button; the text gives way (ellipsized) to "Stop" on a
+     * narrow screen.
+     */
+    @SuppressLint("ClickableViewAccessibility") // Only watches touches outside it; clicks are handled as usual.
     private fun indicatorView(): View {
         val row = LinearLayout(service).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             background = rounded(Color.argb(235, 200, 30, 50))
-            setPadding(dp(14), dp(6), dp(6), dp(6))
+            setPadding(dp(12), 0, dp(12), 0)
+            minimumHeight = dp(INDICATOR_HEIGHT_DP)
+            setOnClickListener { StopAllReceiver.stopAll(service) }
         }
         row.addView(TextView(service).apply {
             tag = TAG_TEXT
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, INDICATOR_TEXT_SP)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
-        row.addView(Button(service).apply {
+        row.addView(TextView(service).apply {
             text = "Stop"
-            setOnClickListener { StopAllReceiver.stopAll(service) }
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, INDICATOR_TEXT_SP)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(12), 0, 0, 0)
         })
         row.setOnTouchListener { _, event ->
             if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) onOutsideTouch(event.eventTime)
@@ -194,26 +210,61 @@ class ControlOverlay(private val service: AccessibilityService, private val onOu
 
     private fun dp(value: Int): Int = (value * service.resources.displayMetrics.density).toInt()
 
+    /**
+     * Frames around the marked areas, and the agent's text in a box above the navigation bar, wrapped to the screen's
+     * width in the person's text size.
+     */
     private class MarksView(context: Context, private val text: String, private val rects: List<PixelRect>) : View(context) {
-        private val frame = Paint().apply { style = Paint.Style.STROKE; strokeWidth = 6f; color = Color.rgb(255, 170, 0) }
-        private val bubble = Paint().apply { color = Color.argb(230, 30, 30, 30) }
-        private val words = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 42f }
-        private val heading = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(255, 170, 0); textSize = 32f }
+        private val metrics = context.resources.displayMetrics
+        private val frame = Paint().apply { style = Paint.Style.STROKE; strokeWidth = px(TypedValue.COMPLEX_UNIT_DIP, 3f); color = ORANGE }
+        private val bubble = Paint().apply { color = Color.argb(245, 30, 30, 30) }
+        private val words = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = px(TypedValue.COMPLEX_UNIT_SP, 16f) }
+        private val heading = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { color = ORANGE; textSize = px(TypedValue.COMPLEX_UNIT_SP, 13f) }
+        private val padding = px(TypedValue.COMPLEX_UNIT_DIP, 16f)
         private val location = IntArray(2)
+        private var headingLayout: StaticLayout? = null
+        private var wordsLayout: StaticLayout? = null
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            val lineWidth = (w - 2 * padding).toInt().coerceAtLeast(1)
+            headingLayout = StaticLayout.Builder.obtain(Prompts.AGENT_SHOWS_HEADING, 0, Prompts.AGENT_SHOWS_HEADING.length, heading, lineWidth).build()
+            wordsLayout = StaticLayout.Builder.obtain(text, 0, text.length, words, lineWidth)
+                .setMaxLines(TEXT_MAX_LINES).setEllipsize(TextUtils.TruncateAt.END).build()
+        }
 
         override fun onDraw(canvas: Canvas) {
             getLocationOnScreen(location)
             for (r in rects) canvas.drawRect((r.left - location[0]).toFloat(), (r.top - location[1]).toFloat(), (r.right - location[0]).toFloat(), (r.bottom - location[1]).toFloat(), frame)
+            val headingLines = headingLayout ?: return
+            val textLines = wordsLayout ?: return
             if (text.isEmpty()) return
-            val top = height * 0.78f
-            canvas.drawRect(0f, top, width.toFloat(), top + 170f, bubble)
-            canvas.drawText(Prompts.AGENT_SHOWS_HEADING, 32f, top + 55f, heading)
-            canvas.drawText(text, 0, text.length, 32f, top + 125f, words)
+            val gap = padding / 4
+            val boxHeight = padding + headingLines.height + gap + textLines.height + padding
+            val top = height - boxHeight - px(TypedValue.COMPLEX_UNIT_DIP, NAVIGATION_CLEARANCE_DP)
+            canvas.drawRect(0f, top, width.toFloat(), top + boxHeight, bubble)
+            canvas.save()
+            canvas.translate(padding, top + padding)
+            headingLines.draw(canvas)
+            canvas.translate(0f, headingLines.height + gap)
+            textLines.draw(canvas)
+            canvas.restore()
+        }
+
+        private fun px(unit: Int, value: Float): Float = TypedValue.applyDimension(unit, value, metrics)
+
+        private companion object {
+            val ORANGE = Color.rgb(255, 170, 0)
+            const val TEXT_MAX_LINES = 6
+            /** Keeps the box above a gesture or button navigation bar. */
+            const val NAVIGATION_CLEARANCE_DP = 56f
         }
     }
 
     private companion object {
         const val TAG_TEXT = "indicator-text"
+        /** No taller than a status bar (24 dp or more), which it covers. */
+        const val INDICATOR_HEIGHT_DP = 24
+        const val INDICATOR_TEXT_SP = 12f
         const val SHOW_MS = 6000L
         const val SHOW_MAX_CHARS = 200
     }

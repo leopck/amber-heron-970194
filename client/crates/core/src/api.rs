@@ -187,11 +187,22 @@ pub struct Response {
 
 #[derive(Clone, Debug)]
 pub enum Part {
-    Text { id: String, text: Arc<str>, blocks: Arc<[Arc<Block>]> },
-    Thinking { id: String, text: Arc<str> },
+    Text {
+        id: String,
+        text: Arc<str>,
+        blocks: Arc<[Arc<Block>]>,
+    },
+    Thinking {
+        id: String,
+        text: Arc<str>,
+    },
     Tool(ToolPart),
     /// A part this client does not know; `summary` is something short to show.
-    Other { id: String, kind: String, summary: String },
+    Other {
+        id: String,
+        kind: String,
+        summary: String,
+    },
 }
 
 impl Part {

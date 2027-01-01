@@ -23,6 +23,8 @@ final class Hub {
     private(set) var meta: HubMeta?
     /// Set when Cloudflare Access wants a login before the server can be reached.
     var accessLogin: URL?
+    /// Set when Cloudflare's browser check stopped the app; the sign-in screen and Settings then ask for the app key.
+    private(set) var appKeyProblem: AppKeyProblem?
     /// Where a tapped notification leads; the root view consumes it.
     var pendingRoute: AppRoute?
 
@@ -47,25 +49,61 @@ final class Hub {
 
     /// Restores the saved login, if any. Called once at launch.
     func start() async {
+        // Leaves the "not reachable" screen at once, so its Try again button cannot start a second client.
+        phase = .starting
         #if DEBUG
-        // UI tests start from the sign-in screen (UITests/ScreenshotTests.swift).
-        if UserDefaults.standard.bool(forKey: "AgentHubResetLogin") { settings.server = nil }
+        if await followUITestLaunchOptions() { return }
         #endif
         guard let server = settings.server else { phase = .signedOut; return }
         do {
-            let client = try makeClient(server: server)
+            let client = try await makeClient(server: server)
             meta = try await client.meta()
             if let user = meta?.user { signedIn(user, with: client) } else { phase = .signedOut }
         } catch CoreError.SignedOut {
+            phase = .signedOut
+        } catch CoreError.CloudflareChallenge(_, let appKeySent) {
+            appKeyProblem = AppKeyProblem(appKeySent: appKeySent)
             phase = .signedOut
         } catch {
             phase = .unreachable(message: error.userMessage)
         }
     }
 
-    func signIn(server: URL, username: String, password: String) async throws {
-        let client = try makeClient(server: server)
-        let user = try await client.login(username: username, password: password)
+    #if DEBUG
+    /// UI tests (UITests/ScreenshotTests.swift) start with nothing kept from an earlier test, such as a saved app key,
+    /// and may pass a login to use without the sign-in form. After a sign-in through the form iOS offers to save the
+    /// password, and its sheet arrives at an unforeseeable moment over the app and takes the next tap.
+    /// Returns true when the launch options signed in (or failed to), so `start` has nothing left to do.
+    private func followUITestLaunchOptions() async -> Bool {
+        let options = UserDefaults.standard
+        if options.bool(forKey: "AgentHubResetLogin") {
+            settings.server = nil
+            try? Keychain(accessGroup: settings.keychainGroup).removeAll()
+        }
+        guard let server = options.string(forKey: "AgentHubTestServer").flatMap(URL.init(string:)),
+              let username = options.string(forKey: "AgentHubTestUsername"),
+              let password = options.string(forKey: "AgentHubTestPassword") else { return false }
+        do {
+            try await signIn(server: server, username: username, password: password, appKey: nil)
+        } catch {
+            phase = .unreachable(message: error.userMessage)
+        }
+        return true
+    }
+    #endif
+
+    /// `appKey`: for Cloudflare's browser check; nil keeps the one the core holds.
+    func signIn(server: URL, username: String, password: String, appKey: String?) async throws {
+        let client = try await makeClient(server: server)
+        if let appKey { try await client.setAppKey(key: appKey) }
+        let user: HubUser
+        do {
+            user = try await client.login(username: username, password: password)
+        } catch CoreError.CloudflareChallenge(let reason, let appKeySent) {
+            appKeyProblem = AppKeyProblem(appKeySent: appKeySent)
+            throw CoreError.CloudflareChallenge(reason: reason, appKeySent: appKeySent)
+        }
+        appKeyProblem = nil
         settings.server = server
         meta = try await client.meta()
         signedIn(user, with: client)
@@ -90,6 +128,15 @@ final class Hub {
         }
     }
 
+    /// Keeps (or with nil forgets) the app key; live answers and the device link try again with it.
+    func setAppKey(_ key: String?) async throws {
+        guard let client else { return }
+        try await client.setAppKey(key: key)
+        appKeyProblem = nil
+    }
+
+    var hasAppKey: Bool { client?.hasAppKey() ?? false }
+
     func refreshMeta() async {
         guard let client else { return }
         if let fresh = try? await client.meta() { meta = fresh }
@@ -102,7 +149,7 @@ final class Hub {
 
     // MARK: Setup
 
-    private func makeClient(server: URL) throws -> HubClient {
+    private func makeClient(server: URL) async throws -> HubClient {
         tearDown()
         let (stream, continuation) = AsyncStream.makeStream(of: HubEvent.self)
         let config = HubConfig(
@@ -110,9 +157,13 @@ final class Hub {
             dataDir: settings.dataDirectory.path(percentEncoded: false),
             device: devices.thisDevice(push: .keep)
         )
-        let client = try HubClient(
-            config: config, listener: EventRelay(continuation: continuation),
-            secrets: CoreSecrets(keychain: Keychain(accessGroup: settings.keychainGroup)))
+        let listener = EventRelay(continuation: continuation)
+        let secrets = CoreSecrets(keychain: Keychain(accessGroup: settings.keychainGroup))
+        // The core opens its store and reads the login from the keychain here, which takes long on a cold device;
+        // the main thread keeps taking touches meanwhile.
+        let client = try await Task.detached {
+            try HubClient(config: config, listener: listener, secrets: secrets)
+        }.value
         self.client = client
         eventTask = Task { [weak self] in
             for await event in stream { self?.handle(event) }
@@ -158,6 +209,8 @@ final class Hub {
             connection = state
             deviceControlAllowed = client?.serverAllowsDeviceControl() ?? false
             if case .needsAccessLogin(let url) = state { accessLogin = URL(string: url) }
+            if case .cloudflareChallenge(let appKeySent) = state { appKeyProblem = AppKeyProblem(appKeySent: appKeySent) }
+            if case .online = state { appKeyProblem = nil }
         case .conversation(let id, let page):
             conversation(id)?.applyNewest(page)
         case .indexGrew:

@@ -4,7 +4,9 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use agenthub_core::markdown::Document;
-use agenthub_core::screen::{EncodedRect, Frame, Rect, ScreenEncoder, ScreenImage, DEFAULT_QUALITY};
+use agenthub_core::screen::{
+    DEFAULT_QUALITY, EncodedRect, Frame, Rect, ScreenEncoder, ScreenImage,
+};
 
 const WIDTH: u32 = 1920;
 const HEIGHT: u32 = 1080;
@@ -13,7 +15,12 @@ fn report(name: &str, mut samples: Vec<Duration>) {
     samples.sort();
     let median = samples[samples.len() / 2];
     let p95 = samples[samples.len() * 95 / 100];
-    println!("{name:<58} median {:>10.3} ms   p95 {:>10.3} ms   (n={})", ms(median), ms(p95), samples.len());
+    println!(
+        "{name:<58} median {:>10.3} ms   p95 {:>10.3} ms   (n={})",
+        ms(median),
+        ms(p95),
+        samples.len()
+    );
 }
 
 fn ms(d: Duration) -> f64 {
@@ -52,17 +59,26 @@ fn markdown() {
         doc.push(std::str::from_utf8(piece).expect("ASCII"));
     }
     doc.push("A paragraph being written: ");
-    report("markdown: append 18 B to a 200 KB answer (prose)", time(2000, || doc.push(black_box(delta))));
+    report(
+        "markdown: append 18 B to a 200 KB answer (prose)",
+        time(2000, || doc.push(black_box(delta))),
+    );
 
     let mut code = Document::parse(&base);
     code.push("```python\n");
     for i in 0..3000 {
         code.push(&format!("value_{i} = compute({i})  # a comment\n"));
     }
-    report("markdown: append a line to a 200 KB answer (open code)", time(2000, || code.push(black_box("x = 1  # more\n"))));
+    report(
+        "markdown: append a line to a 200 KB answer (open code)",
+        time(2000, || code.push(black_box("x = 1  # more\n"))),
+    );
 
     let megabyte = answer(1024 * 1024);
-    report("markdown: parse 1 MB at once", time(10, || drop(black_box(Document::parse(&megabyte)))));
+    report(
+        "markdown: parse 1 MB at once",
+        time(10, || drop(black_box(Document::parse(&megabyte)))),
+    );
     let streamed = time(3, || {
         let mut doc = Document::new();
         for piece in megabyte.as_bytes().chunks(40) {
@@ -70,7 +86,10 @@ fn markdown() {
         }
         black_box(doc.blocks().len());
     });
-    report("markdown: stream 1 MB in 40 B deltas (whole answer)", streamed);
+    report(
+        "markdown: stream 1 MB in 40 B deltas (whole answer)",
+        streamed,
+    );
 }
 
 /// A desktop-like screen: text-ish noise on a light background.
@@ -90,45 +109,82 @@ fn screen() -> Vec<u8> {
 }
 
 fn frame<'a>(pixels: &'a [u8], dirty: Option<&'a [Rect]>) -> Frame<'a> {
-    Frame { width: WIDTH, height: HEIGHT, stride: WIDTH as usize * 4, bgra: pixels, dirty }
+    Frame {
+        width: WIDTH,
+        height: HEIGHT,
+        stride: WIDTH as usize * 4,
+        bgra: pixels,
+        dirty,
+    }
 }
 
 fn codec() {
     let mut pixels = screen();
     let mut encoder = ScreenEncoder::new(DEFAULT_QUALITY);
     let full = encoder.encode(&frame(&pixels, None)).unwrap().unwrap();
-    report("screen: encode 1920x1080, fully changed", time(30, || {
-        encoder.reset();
-        black_box(encoder.encode(&frame(&pixels, None)).unwrap());
-    }));
+    report(
+        "screen: encode 1920x1080, fully changed",
+        time(30, || {
+            encoder.reset();
+            black_box(encoder.encode(&frame(&pixels, None)).unwrap());
+        }),
+    );
     let bytes: usize = full.iter().map(|r| r.jpeg.len()).sum();
-    println!("{:<58} {} rectangles, {} KB", "screen: fully changed frame on the wire", full.len(), bytes / 1024);
+    println!(
+        "{:<58} {} rectangles, {} KB",
+        "screen: fully changed frame on the wire",
+        full.len(),
+        bytes / 1024
+    );
 
     let mut line_rects: Vec<EncodedRect> = Vec::new();
     let mut flip = 0u8;
-    report("screen: encode 1920x1080, one changed line (OS dirty rect)", time(200, || {
-        flip = flip.wrapping_add(1);
-        let row = (500 * WIDTH * 4) as usize;
-        pixels[row..row + (WIDTH * 4) as usize].fill(flip);
-        let dirty = [Rect::new(0, 500, WIDTH, 1)];
-        line_rects = encoder.encode(&frame(&pixels, Some(&dirty))).unwrap().unwrap();
-    }));
-    report("screen: encode 1920x1080, one changed line (no dirty rect)", time(100, || {
-        flip = flip.wrapping_add(1);
-        let row = (700 * WIDTH * 4) as usize;
-        pixels[row..row + (WIDTH * 4) as usize].fill(flip);
-        black_box(encoder.encode(&frame(&pixels, None)).unwrap());
-    }));
+    report(
+        "screen: encode 1920x1080, one changed line (OS dirty rect)",
+        time(200, || {
+            flip = flip.wrapping_add(1);
+            let row = (500 * WIDTH * 4) as usize;
+            pixels[row..row + (WIDTH * 4) as usize].fill(flip);
+            let dirty = [Rect::new(0, 500, WIDTH, 1)];
+            line_rects = encoder
+                .encode(&frame(&pixels, Some(&dirty)))
+                .unwrap()
+                .unwrap();
+        }),
+    );
+    report(
+        "screen: encode 1920x1080, one changed line (no dirty rect)",
+        time(100, || {
+            flip = flip.wrapping_add(1);
+            let row = (700 * WIDTH * 4) as usize;
+            pixels[row..row + (WIDTH * 4) as usize].fill(flip);
+            black_box(encoder.encode(&frame(&pixels, None)).unwrap());
+        }),
+    );
     let line_bytes: usize = line_rects.iter().map(|r| r.jpeg.len()).sum();
-    println!("{:<58} {} rectangles, {} KB", "screen: one-line change on the wire", line_rects.len(), line_bytes / 1024);
+    println!(
+        "{:<58} {} rectangles, {} KB",
+        "screen: one-line change on the wire",
+        line_rects.len(),
+        line_bytes / 1024
+    );
 
     let mut image = ScreenImage::new(WIDTH, HEIGHT).unwrap();
-    report("screen: decode 1920x1080, fully changed", time(30, || drop(black_box(image.apply(&full).unwrap()))));
-    report("screen: decode 1920x1080, one changed line", time(200, || drop(black_box(image.apply(&line_rects).unwrap()))));
+    report(
+        "screen: decode 1920x1080, fully changed",
+        time(30, || drop(black_box(image.apply(&full).unwrap()))),
+    );
+    report(
+        "screen: decode 1920x1080, one changed line",
+        time(200, || drop(black_box(image.apply(&line_rects).unwrap()))),
+    );
 }
 
 fn main() {
-    println!("{} threads available", std::thread::available_parallelism().map_or(1, |n| n.get()));
+    println!(
+        "{} threads available",
+        std::thread::available_parallelism().map_or(1, |n| n.get())
+    );
     markdown();
     codec();
 }

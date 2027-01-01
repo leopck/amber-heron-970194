@@ -66,8 +66,9 @@ class PhoneHostImpl(context: Context, private val settings: Settings) : PhoneHos
     override fun stopCapture() {
         Gates.injection.sharingEnded()
         val stopping = synchronized(this) { capture.also { capture = null } } ?: return
-        stopping.stop()
+        // Not a mediaProjection service any more before the projection stops: Android refuses that type after.
         DeviceConnectionService.endProjection()
+        stopping.stop()
     }
 
     override fun input(events: List<RemoteInput>) {

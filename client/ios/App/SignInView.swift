@@ -6,6 +6,7 @@ struct SignInView: View {
     @State private var server = ""
     @State private var username = ""
     @State private var password = ""
+    @State private var appKey = ""
     @State private var problem: String?
     @State private var busy = false
 
@@ -39,6 +40,16 @@ struct SignInView: View {
                         .accessibilityIdentifier("password")
                         .onSubmit(signIn)
                 }
+                if let appKeyProblem = hub.appKeyProblem {
+                    Section {
+                        SecureField("App key", text: $appKey)
+                            .accessibilityIdentifier("app-key")
+                    } header: {
+                        Text("App key")
+                    } footer: {
+                        Text(appKeyProblem.explanation).foregroundStyle(.orange)
+                    }
+                }
                 if let problem {
                     Section { Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.red) }
                 }
@@ -56,13 +67,15 @@ struct SignInView: View {
             .hubListStyle()
             .frame(maxWidth: 560) // a readable form on iPad and in wide windows
             .frame(maxWidth: .infinity)
-            .background(.hubBackground)
+            .hubPageBackground()
             .navigationTitle("AgentHub")
             .onAppear { server = hub.server?.absoluteString ?? server }
         }
     }
 
     private func signIn() {
+        // Return in the password field still submits while the button is disabled.
+        guard !busy else { return }
         let url: URL
         do { url = try ServerAddress.parse(server) } catch {
             problem = error.localizedDescription
@@ -72,9 +85,13 @@ struct SignInView: View {
         Task {
             defer { busy = false }
             do {
-                try await hub.signIn(server: url, username: username, password: password)
+                let key = appKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                try await hub.signIn(server: url, username: username, password: password, appKey: key.isEmpty ? nil : key)
                 password = ""
+                appKey = ""
                 problem = nil
+            } catch CoreError.CloudflareChallenge {
+                problem = nil // the app key section says what to do
             } catch {
                 problem = error.userMessage
             }
@@ -101,6 +118,7 @@ struct SettingsView: View {
                     Text("This copy of the app was built without push notifications, which need a paid Apple developer membership. New questions show up while AgentHub runs and when iOS lets it refresh in the background.")
                 }
             }
+            AppKeySection()
             Section {
                 Button("Sign out", role: .destructive) { Task { await hub.signOut() } }
             }
@@ -119,6 +137,54 @@ struct SettingsView: View {
         case .refused(let reason): String(localized: "Refused: \(reason)")
         case .disabled: String(localized: "Paused")
         case .unavailable: String(localized: "Chat only: this server has no device connection")
+        case .cloudflareChallenge(let appKeySent):
+            appKeySent ? String(localized: "Stopped by Cloudflare: the app key is not accepted")
+                : String(localized: "Stopped by Cloudflare: an app key is needed")
+        }
+    }
+}
+
+/// The app key for Cloudflare's browser check, kept in the shared keychain (the screen broadcast uses it too).
+private struct AppKeySection: View {
+    @Environment(Hub.self) private var hub
+    @State private var key = ""
+    @State private var problem: String?
+    @State private var kept = false
+
+    var body: some View {
+        Section {
+            SecureField(kept ? "Kept; type to replace" : "App key", text: $key)
+            HStack {
+                Button("Save") { save(key.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                    .disabled(key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Spacer()
+                if kept { Button("Forget", role: .destructive) { save(nil) } }
+            }
+            .buttonStyle(.borderless)
+        } header: {
+            Text("App key")
+        } footer: {
+            if let problem {
+                Text(problem).foregroundStyle(.red)
+            } else if let appKeyProblem = hub.appKeyProblem {
+                Text(appKeyProblem.explanation).foregroundStyle(.orange)
+            } else {
+                Text("Only needed when Cloudflare's browser check stands in front of your AgentHub. It is sent only to your AgentHub, over https.")
+            }
+        }
+        .onAppear { kept = hub.hasAppKey }
+    }
+
+    private func save(_ value: String?) {
+        Task {
+            do {
+                try await hub.setAppKey(value)
+                key = ""
+                problem = nil
+                kept = hub.hasAppKey
+            } catch {
+                problem = error.userMessage
+            }
         }
     }
 }

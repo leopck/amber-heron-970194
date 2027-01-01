@@ -1,9 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application>
-        <!-- EndToEndTest's stand-in for another app asking to record the screen. -->
+        <!-- EndToEndTest's stand-in for another app asking to record the screen; started from the app's own uid. -->
         <activity
             android:name="com.agenthub.android.ScreenCaptureRequestActivity"
-            android:exported="false" />
+            android:exported="true" />
+        <!-- EndToEndTest's stand-in for another app whose main thread stops answering. -->
+        <activity
+            android:name="com.agenthub.android.NotAnsweringActivity"
+            android:exported="true" />
     </application>
 </manifest>

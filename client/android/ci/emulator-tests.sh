@@ -9,6 +9,9 @@ out=$2
 APP=com.agenthub.android
 SERVER=http://10.0.2.2:8787
 ACCOUNT=(-e username person -e password standin-password)
+# The stand-in behind a Cloudflare-like browser check (test o). The core sends the app key over plain http only to a
+# loopback address, so the emulator reaches it on its own 127.0.0.1 through `adb reverse`.
+KEYED=(-e keyedServer http://127.0.0.1:8789 -e appKey standin-app-key)
 mkdir -p "$out"
 
 # `am instrument` exits 0 even when tests fail; its report ends in "OK (n tests)" only when all passed.
@@ -65,6 +68,7 @@ status=0
 
 # A notification's banner would lie over the app's toolbar when the next test starts and take its taps.
 adb shell settings put global heads_up_notifications_enabled 0
+adb reverse tcp:8789 tcp:8789
 install -g "$apks/agenthub-debug.apk"
 install "$apks/agenthub-e2e.apk"
 E2E_RUNNER="$APP.test/androidx.test.runner.AndroidJUnitRunner"
@@ -97,7 +101,9 @@ for theme in light dark; do
   adb shell rm -rf "$shots"
   adb logcat -c
   for test in "${tests[@]}"; do
-    instrument "e2e-$theme-${test#*#}" -e class "$test" -e server "$SERVER" "${ACCOUNT[@]}" "$E2E_RUNNER" || status=1
+    # A test that failed with the notification shade open would leave it over every later one.
+    adb shell cmd statusbar collapse
+    instrument "e2e-$theme-${test#*#}" -e class "$test" -e server "$SERVER" "${ACCOUNT[@]}" "${KEYED[@]}" "$E2E_RUNNER" || status=1
     pull_screenshots "$out/screenshots-$theme" || status=1
   done
   adb logcat -d >"$out/logcat-e2e-$theme.txt"
@@ -106,6 +112,7 @@ adb shell cmd uimode night no
 adb uninstall "$APP.test"
 adb uninstall "$APP"
 
+adb shell cmd statusbar collapse
 install -g "$apks/agenthub-benchmark.apk"
 install "$apks/scroll-benchmark.apk"
 # An emulator's frame times say little about a phone; the run shows the benchmark works and catches big regressions.

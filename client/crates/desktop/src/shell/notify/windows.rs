@@ -88,6 +88,27 @@ fn keep(toast: ToastNotification) {
     }
 }
 
+#[cfg(debug_assertions)]
+pub fn delivered(_wait: std::time::Duration) -> Result<Vec<(String, Option<Target>)>, NotifyError> {
+    let history = ToastNotificationManager::History()
+        .and_then(|history| history.GetHistoryWithId(&HSTRING::from(APP_ID)))
+        .map_err(|e| error("reading the Action Center", e))?;
+    let count = history.Size().map_err(|e| error("reading the Action Center", e))?;
+    let mut found = Vec::new();
+    for index in 0..count {
+        let toast = history.GetAt(index).map_err(|e| error("reading a toast", e))?;
+        let tag = toast.Tag().map(|t| t.to_string_lossy()).unwrap_or_default();
+        let launch = toast
+            .Content()
+            .and_then(|content| content.DocumentElement())
+            .and_then(|element| element.GetAttribute(&HSTRING::from("launch")))
+            .map(|launch| launch.to_string_lossy())
+            .unwrap_or_default();
+        found.push((tag, Target::decode(&launch)));
+    }
+    Ok(found)
+}
+
 /// Windows limits a toast's tag to 64 characters.
 fn tag(id: &str) -> String {
     id.chars().take(64).collect()

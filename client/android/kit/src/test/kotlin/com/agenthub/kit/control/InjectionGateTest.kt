@@ -145,6 +145,20 @@ class InjectionGateTest {
         gate.check(listOf(allowPoint), windows = listOf(wifi), focus = wifi.kind)
     }
 
+    /** Android 14 and later withhold windows marked as sensitive (some permission dialogs) from AgentHub's service. */
+    @Test
+    fun `touches never reach a window whose content Android withholds`() {
+        val gate = InjectionGate()
+        val kinds = WindowKinds(ownPackage = "com.agenthub.android", settingsPackage = "com.android.settings")
+        val withheld = kinds.of(null, isAccessibilityOverlay = false, namesAgentHub = { false }, hasDialogButton = { false })
+        assertEquals(WindowKind.Withheld, withheld)
+        val dialog = ScreenWindow(allowButton, withheld)
+        val refused = assertFailsWith<InjectionRefusedException> { gate.check(listOf(allowPoint), windows = listOf(dialog)) }
+        assertEquals(InjectionGate.WITHHELD_REFUSAL, refused.message)
+        gate.check(listOf(DisplayPoint(10f, 10f)), windows = listOf(dialog))
+        assertEquals(WindowKind.AgentHub, kinds.of(null, isAccessibilityOverlay = true, namesAgentHub = { false }, hasDialogButton = { false }))
+    }
+
     @Test
     fun `calls run one after another`() {
         val gate = InjectionGate()

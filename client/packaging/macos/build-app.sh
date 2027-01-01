@@ -12,6 +12,9 @@
 #   AGENTHUB_SIGN_IDENTITY="AgentHub Local Signing" client/packaging/macos/build-app.sh
 # The bundle identifier defaults to org.agenthub.desktop; set AGENTHUB_BUNDLE_ID to use your own. Never change it
 # for an installed app: macOS keeps its permissions per identifier.
+#
+# AGENTHUB_APP_BINARY=<path> packages that binary instead of building the release one, e.g. the debug build for the
+# live test on a CI runner (client/ci/shell-live-test.sh); such an app is not reproducible.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -35,12 +38,16 @@ stamp="$(/bin/date -u -r "$epoch" +%Y%m%d%H%M.%S)"
 export MACOSX_DEPLOYMENT_TARGET=13.0
 # Paths of this machine must not end up in the binary: they differ between machines and name the user.
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$client_dir=/agenthub/client --remap-path-prefix=$HOME=/home"
-(cd "$client_dir" && cargo build --locked --release --target "$target" -p agenthub)
+binary="${AGENTHUB_APP_BINARY:-}"
+if [[ -z "$binary" ]]; then
+  (cd "$client_dir" && cargo build --locked --release --target "$target" -p agenthub)
+  binary="$CARGO_TARGET_DIR/$target/release/agenthub"
+fi
 
 app="$out_dir/AgentHub.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "$CARGO_TARGET_DIR/$target/release/agenthub" "$app/Contents/MacOS/AgentHub"
+cp "$binary" "$app/Contents/MacOS/AgentHub"
 sed -e "s/@VERSION@/$version/g" -e "s/@BUNDLE_ID@/$bundle_id/g" "$here/Info.plist.in" >"$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 printf 'APPL????' >"$app/Contents/PkgInfo"

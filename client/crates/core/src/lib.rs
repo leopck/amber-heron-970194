@@ -11,8 +11,8 @@ mod images;
 mod live;
 pub mod markdown;
 mod net;
-pub mod revision;
 mod notifications;
+pub mod revision;
 pub mod screen;
 pub mod secret;
 mod store;
@@ -27,14 +27,19 @@ mod bindings;
 uniffi::setup_scaffolding!("agenthub");
 
 pub use client::Client;
-pub use config::{Capability, ClientConfig, DeviceInfo, Platform, PollIntervals, PushRegistration, PushTarget};
+pub use config::{
+    Capability, ClientConfig, DeviceInfo, Platform, PollIntervals, PushRegistration, PushTarget,
+};
 pub use device::{AgentStopper, DeviceLink, RemoteScreen};
 pub use download::{MarkFromInternet, safe_file_name};
 pub use error::{Error, Result};
-pub use event::{AssistEvent, ConnectionState, ConversationChange, Event, PartRef, SessionEvent, TurnChange};
+pub use event::{
+    AssistEvent, ConnectionState, ConversationChange, Event, PartRef, SessionEvent, TurnChange,
+};
 pub use host::{
-    APPROVAL_TIMEOUT, Action, Call, CallAnswer, CancelToken, DeviceHost, Element, FrameSink, InputEvent, Mark, MouseButton,
-    Picture, ScreenAnswer, ScreenSize, SessionInfo, SessionKind, Target,
+    APPROVAL_TIMEOUT, Action, Call, CallAnswer, CancelToken, DeviceHost, Element, FrameSink,
+    InputEvent, Mark, MouseButton, Picture, ScreenAnswer, ScreenSize, SessionInfo, SessionKind,
+    Target,
 };
 pub use net::credentials::WebCookie;
 pub use revision::Revision;

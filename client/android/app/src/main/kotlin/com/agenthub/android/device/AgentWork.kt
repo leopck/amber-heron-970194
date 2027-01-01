@@ -18,6 +18,7 @@ import com.agenthub.kit.control.ApproveQuestion
 import com.agenthub.kit.control.Call
 import com.agenthub.kit.control.CaptureGeometry
 import com.agenthub.kit.control.ElementFilter
+import com.agenthub.kit.control.ForegroundApp
 import com.agenthub.kit.control.Mark
 import com.agenthub.kit.control.PixelRect
 import com.agenthub.kit.control.Prompts
@@ -71,8 +72,11 @@ class AgentWork(private val context: Context) {
         val plans = call.actions.map(planner::plan)
         val risks = ActRisks(call.actions, call.confirm)
         val allowed = HashSet<String>()
-        val recognised = risks.all(planner, freshElements(service, geometry), service.foregroundApp())
+        val before = screenNow(service, geometry)
+        val recognised = risks.all(planner, before.elements, before.app)
         if (recognised.isNotEmpty() || call.confirm != null) {
+            // The person is not asked about a first step the phone would refuse anyway; later steps may meet another screen.
+            plans.firstOrNull()?.forEach(service::check)
             askToAct(recognised, call.confirm, stepsRan = false, cancelled)
             allowed += recognised
         }
@@ -83,9 +87,10 @@ class AgentWork(private val context: Context) {
             if (personTookOverAtMs > startedAtMs) { note = "Stopped after ${index} of ${call.actions.size} steps: the person touched the phone"; break }
             // The screen may have changed since the batch was checked (an app opened, a button appeared): look again
             // just before a press, and ask if it needs the person now.
-            val now = if (risks.presses(index)) freshElements(service, geometry) else emptyList()
-            val asked = risks.risks(index, planner, now, service.foregroundApp()).filter { it !in allowed }
+            val now = if (risks.presses(index)) screenNow(service, geometry) else ScreenNow(emptyList(), service.foregroundApp())
+            val asked = risks.risks(index, planner, now.elements, now.app).filter { it !in allowed }
             if (asked.isNotEmpty()) {
+                plans[index].forEach(service::check)
                 askToAct(asked, agentText = null, stepsRan = index > 0, cancelled)
                 allowed += asked
             }
@@ -107,13 +112,16 @@ class AgentWork(private val context: Context) {
         }
     }
 
+    /** The screen's elements (all of them, not only those an agent is given) and the app in front, for the checks. */
+    private class ScreenNow(val elements: List<ScreenElement>, val app: ForegroundApp)
+
     /**
-     * All of the screen's elements now, without the limit of what an agent is given. A screen that could not be read
-     * completely counts as unreadable (no elements), so a press there is asked about rather than judged on a part.
+     * The screen as it is now. A screen that could not be read completely counts as unreadable (no elements), so a
+     * press there is asked about rather than judged on a part.
      */
-    private fun freshElements(service: ControlService, geometry: CaptureGeometry): List<ScreenElement> {
+    private fun screenNow(service: ControlService, geometry: CaptureGeometry): ScreenNow {
         val read = service.readNodes()
-        return if (read.isComplete) ElementFilter.select(read.facts, geometry.display) else emptyList()
+        return ScreenNow(if (read.isComplete) ElementFilter.select(read.facts, geometry.display) else emptyList(), read.app)
     }
 
     private fun waitUntilSettled(service: ControlService) {
@@ -157,25 +165,28 @@ class AgentWork(private val context: Context) {
 
     // ------------------------------------------------------------ the screen as an agent sees it
 
+    /** Ends within [LOOK_MS] (and the time to compress the picture), even while an app does not answer. */
     private fun screenAnswer(geometry: CaptureGeometry, edge: Int, note: String?): CallAnswer.Screen {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) throw AgentRefusedException("Agents need Android 11 or newer on this phone to see the screen")
+        val deadlineMs = SystemClock.uptimeMillis() + LOOK_MS
         val service = ControlService.require()
         val read = service.readNodes()
         val found = ElementFilter.select(read.facts, geometry.display)
         elements = found
         return CallAnswer.Screen(
-            app = service.foregroundApp().name,
+            app = read.app.name,
             title = null,
             screen = geometry.capture,
             elements = found.take(ElementFilter.MAX_ELEMENTS).map { it.toAnswer(geometry) },
-            note = listOfNotNull(note, PARTLY_READ.takeUnless { read.isComplete }).joinToString("; ").ifEmpty { null },
-            picture = picture(service, edge),
+            note = listOfNotNull(note, PARTLY_READ.takeUnless { read.isComplete }, WITHHELD.takeIf { read.hasWithheldWindow })
+                .joinToString("; ").ifEmpty { null },
+            picture = picture(service, edge, deadlineMs),
         )
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
-    private fun picture(service: ControlService, edge: Int): Picture {
-        val shot = screenshot(service)
+    private fun picture(service: ControlService, edge: Int, deadlineMs: Long): Picture {
+        val shot = screenshot(service, deadlineMs)
         try {
             val scale = minOf(1f, edge.toFloat() / max(shot.width, shot.height))
             val size = PixelSize(max(1, (shot.width * scale).roundToInt()), max(1, (shot.height * scale).roundToInt()))
@@ -191,9 +202,12 @@ class AgentWork(private val context: Context) {
         }
     }
 
-    /** Android allows one screenshot about every third of a second; a refused one is tried again once. */
+    /**
+     * Android allows one screenshot about every third of a second; a refused one is tried again once if there is time
+     * before `deadlineMs`.
+     */
     @RequiresApi(Build.VERSION_CODES.R)
-    private fun screenshot(service: ControlService): Bitmap {
+    private fun screenshot(service: ControlService, deadlineMs: Long): Bitmap {
         repeat(2) { attempt ->
             val done = CountDownLatch(1)
             var bitmap: Bitmap? = null
@@ -212,9 +226,9 @@ class AgentWork(private val context: Context) {
                     done.countDown()
                 }
             })
-            done.await(SCREENSHOT_TIMEOUT_S, TimeUnit.SECONDS)
+            done.await(max(0L, deadlineMs - SystemClock.uptimeMillis()), TimeUnit.MILLISECONDS)
             bitmap?.let { return it }
-            if (attempt == 0) SystemClock.sleep(SCREENSHOT_INTERVAL_MS)
+            if (attempt == 0 && SystemClock.uptimeMillis() + SCREENSHOT_INTERVAL_MS < deadlineMs) SystemClock.sleep(SCREENSHOT_INTERVAL_MS)
             else throw AgentRefusedException("Android did not give a picture of the screen (error $failure)")
         }
         throw AgentRefusedException("Android did not give a picture of the screen")
@@ -222,9 +236,14 @@ class AgentWork(private val context: Context) {
 
     private companion object {
         const val JPEG_QUALITY = 70
-        /** Android answers a screenshot request within a frame or two; a look must end within a few seconds. */
-        const val SCREENSHOT_TIMEOUT_S = 2L
+        /**
+         * How long a look may take: reading the screen ([ControlService.READ_NODES_MS]), then the picture, which
+         * Android gives within a frame or two.
+         */
+        const val LOOK_MS = 4_500L
         const val PARTLY_READ = "Part of the screen could not be read in time; elements may be missing (the picture is complete)"
+        const val WITHHELD =
+            "Android does not let this phone read a window on the screen (as some of its permission dialogs): it is in the picture, but nothing in it can be touched"
         const val SCREENSHOT_INTERVAL_MS = 350L
     }
 }

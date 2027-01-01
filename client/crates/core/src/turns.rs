@@ -53,8 +53,14 @@ pub(crate) fn attachment(value: &Value) -> Attachment {
 
 /// A file entry: a path string or an object with a `path` and `size`.
 fn generated_file(value: &Value) -> Option<GeneratedFile> {
-    let path = value.as_str().map(str::to_string).or_else(|| str_field(value, "path"))?;
-    Some(GeneratedFile { path, size: value.get("size").and_then(Value::as_u64) })
+    let path = value
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| str_field(value, "path"))?;
+    Some(GeneratedFile {
+        path,
+        size: value.get("size").and_then(Value::as_u64),
+    })
 }
 
 /// What a part holds besides its other fields.
@@ -91,7 +97,10 @@ impl LivePart {
     }
 
     fn id(&self) -> &str {
-        self.fields.get("id").and_then(Value::as_str).unwrap_or_default()
+        self.fields
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
     }
 
     /// Fields of a `part` event override, except empty ones (as on the server).
@@ -133,11 +142,22 @@ impl LivePart {
 
     fn part(&self) -> Part {
         let id = self.id().to_string();
-        let kind = self.fields.get("type").and_then(Value::as_str).unwrap_or("unknown");
+        let kind = self
+            .fields
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
         let value = Value::Object(self.fields.clone());
         match &self.content {
-            Content::Markdown(doc) => Part::Text { id, text: Arc::from(doc.text()), blocks: Arc::from(doc.blocks()) },
-            Content::Plain(text) => Part::Thinking { id, text: Arc::from(text.as_str()) },
+            Content::Markdown(doc) => Part::Text {
+                id,
+                text: Arc::from(doc.text()),
+                blocks: Arc::from(doc.blocks()),
+            },
+            Content::Plain(text) => Part::Thinking {
+                id,
+                text: Arc::from(text.as_str()),
+            },
             Content::Nothing if kind == "tool" => {
                 let output = text_or_json(value.get("output"));
                 let shown_length = output.encode_utf16().count() as u64;
@@ -145,16 +165,24 @@ impl LivePart {
                     id,
                     name: string(&value, "name"),
                     input: text_or_json(value.get("input")),
-                    output_length: value.get("outputLength").and_then(Value::as_u64).unwrap_or(shown_length),
+                    output_length: value
+                        .get("outputLength")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(shown_length),
                     output,
                     status: status_field(&value, "status"),
-                    truncated: value.get("outputTruncated").and_then(Value::as_bool).unwrap_or(false),
+                    truncated: value
+                        .get("outputTruncated")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                 })
             }
             Content::Nothing => Part::Other {
                 id,
                 kind: kind.to_string(),
-                summary: str_field(&value, "note").or_else(|| str_field(&value, "title")).unwrap_or_else(|| kind.to_string()),
+                summary: str_field(&value, "note")
+                    .or_else(|| str_field(&value, "title"))
+                    .unwrap_or_else(|| kind.to_string()),
             },
         }
     }
@@ -180,7 +208,14 @@ impl LiveResponse {
         let parts: Vec<LivePart> = value
             .get("parts")
             .and_then(Value::as_array)
-            .map(|parts| parts.iter().enumerate().filter(|(_, p)| p.is_object()).map(|(i, p)| LivePart::new(p, i)).collect())
+            .map(|parts| {
+                parts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.is_object())
+                    .map(|(i, p)| LivePart::new(p, i))
+                    .collect()
+            })
             .unwrap_or_default();
         let response = Response {
             id: string(value, "id"),
@@ -208,14 +243,29 @@ pub(crate) struct LiveTurn {
 
 impl LiveTurn {
     pub(crate) fn from_json(value: &Value) -> Result<Self> {
-        let id = str_field(value, "id").ok_or_else(|| Error::Protocol("a turn without an id".into()))?;
-        let responses: Vec<LiveResponse> =
-            value.get("responses").and_then(Value::as_array).map(|r| r.iter().map(LiveResponse::new).collect()).unwrap_or_default();
-        let list = |key: &str| value.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+        let id =
+            str_field(value, "id").ok_or_else(|| Error::Protocol("a turn without an id".into()))?;
+        let responses: Vec<LiveResponse> = value
+            .get("responses")
+            .and_then(Value::as_array)
+            .map(|r| r.iter().map(LiveResponse::new).collect())
+            .unwrap_or_default();
+        let list = |key: &str| {
+            value
+                .get(key)
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        };
         let turn = Turn {
             id,
             conversation_id: string(value, "conversation_id"),
-            prompt: Arc::from(value.get("prompt").and_then(Value::as_str).unwrap_or_default()),
+            prompt: Arc::from(
+                value
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            ),
             status: status_field(value, "status"),
             created_at: int(value, "created_at").unwrap_or(0),
             attachments: list("attachments").iter().map(attachment).collect(),
@@ -223,7 +273,10 @@ impl LiveTurn {
             responses: responses.iter().map(|r| r.response.clone()).collect(),
             revision: revision::next(),
         };
-        Ok(Self { turn: Arc::new(turn), responses })
+        Ok(Self {
+            turn: Arc::new(turn),
+            responses,
+        })
     }
 
     pub(crate) fn turn(&self) -> &Arc<Turn> {
@@ -243,7 +296,9 @@ impl LiveTurn {
     fn apply_event(&mut self, event: &Value) -> Result<Option<TurnChange>> {
         match event.get("type").and_then(Value::as_str) {
             Some("snapshot") => {
-                let turn = event.get("turn").ok_or_else(|| Error::Protocol("a snapshot without a turn".into()))?;
+                let turn = event
+                    .get("turn")
+                    .ok_or_else(|| Error::Protocol("a snapshot without a turn".into()))?;
                 *self = Self::from_json(turn)?;
                 Ok(Some(TurnChange::Replaced))
             }
@@ -263,7 +318,10 @@ impl LiveTurn {
 
     fn apply_to_response(&mut self, kind: &str, event: &Value) -> Option<TurnChange> {
         let response_id = event.get("responseId").and_then(Value::as_str)?;
-        let index = self.responses.iter().position(|r| r.response.id == response_id)?;
+        let index = self
+            .responses
+            .iter()
+            .position(|r| r.response.id == response_id)?;
         let live = &mut self.responses[index];
         let changed_part = match kind {
             "status" => {
@@ -292,7 +350,12 @@ impl LiveTurn {
             live.response.parts[part] = live.parts[part].part();
         }
         let refs = changed_part
-            .map(|part| vec![PartRef { response: response_id.to_string(), part: live.parts[part].id().to_string() }])
+            .map(|part| {
+                vec![PartRef {
+                    response: response_id.to_string(),
+                    part: live.parts[part].id().to_string(),
+                }]
+            })
             .unwrap_or_default();
         Arc::make_mut(&mut self.turn).responses[index] = self.responses[index].response.clone();
         Some(TurnChange::Parts(refs))
@@ -311,8 +374,10 @@ fn update_status(response: &mut Response, event: &Value) {
 /// Auto routing moved the answer to another account: it starts again.
 fn reroute(live: &mut LiveResponse, event: &Value) {
     let response = &mut live.response;
-    response.account_id = str_field(event, "accountId").unwrap_or(std::mem::take(&mut response.account_id));
-    response.provider = str_field(event, "provider").unwrap_or(std::mem::take(&mut response.provider));
+    response.account_id =
+        str_field(event, "accountId").unwrap_or(std::mem::take(&mut response.account_id));
+    response.provider =
+        str_field(event, "provider").unwrap_or(std::mem::take(&mut response.provider));
     response.label = str_field(event, "label").unwrap_or(std::mem::take(&mut response.label));
     response.model = str_field(event, "model");
     response.status = Status::Queued;
@@ -386,7 +451,11 @@ impl PendingChange {
         if !taken.any {
             return None;
         }
-        Some(if taken.replaced { TurnChange::Replaced } else { TurnChange::Parts(taken.parts) })
+        Some(if taken.replaced {
+            TurnChange::Replaced
+        } else {
+            TurnChange::Parts(taken.parts)
+        })
     }
 }
 
@@ -414,18 +483,41 @@ mod tests {
     #[test]
     fn applies_deltas_parts_and_the_end_like_the_web() {
         let mut live = LiveTurn::from_json(&turn_json()).unwrap();
-        assert_eq!(live.turn().responses[0].parts.len(), 2, "a malformed part is kept as an empty text part");
-        let change = live.apply(&json!({"type": "delta", "responseId": "r1", "id": "p1", "text": " world"})).unwrap();
-        assert_eq!(change, Some(TurnChange::Parts(vec![PartRef { response: "r1".into(), part: "p1".into() }])));
+        assert_eq!(
+            live.turn().responses[0].parts.len(),
+            2,
+            "a malformed part is kept as an empty text part"
+        );
+        let change = live
+            .apply(&json!({"type": "delta", "responseId": "r1", "id": "p1", "text": " world"}))
+            .unwrap();
+        assert_eq!(
+            change,
+            Some(TurnChange::Parts(vec![PartRef {
+                response: "r1".into(),
+                part: "p1".into()
+            }]))
+        );
         assert_eq!(text_of(live.turn()), "Hello world");
 
         live.apply(&json!({"type": "part", "responseId": "r1", "part": {"id": "tool1", "type": "tool", "name": "Bash", "input": "ls", "status": "running"}})).unwrap();
         live.apply(&json!({"type": "part", "responseId": "r1", "part": {"id": "tool1", "output": "a b", "status": "done", "name": ""}})).unwrap();
-        let Part::Tool(tool) = &live.turn().responses[0].parts[2] else { panic!() };
-        assert_eq!((tool.name.as_str(), tool.output.as_str(), &tool.status), ("Bash", "a b", &Status::Done));
+        let Part::Tool(tool) = &live.turn().responses[0].parts[2] else {
+            panic!()
+        };
+        assert_eq!(
+            (tool.name.as_str(), tool.output.as_str(), &tool.status),
+            ("Bash", "a b", &Status::Done)
+        );
 
-        assert_eq!(live.apply(&json!({"type": "delta", "responseId": "nope", "id": "p1", "text": "x"})).unwrap(), None);
-        let done = live.apply(&json!({"type": "turn_done", "status": "done"})).unwrap();
+        assert_eq!(
+            live.apply(&json!({"type": "delta", "responseId": "nope", "id": "p1", "text": "x"}))
+                .unwrap(),
+            None
+        );
+        let done = live
+            .apply(&json!({"type": "turn_done", "status": "done"}))
+            .unwrap();
         assert_eq!(done, Some(TurnChange::Finished(Status::Done)));
         assert_eq!(live.turn().status, Status::Done);
     }
@@ -433,8 +525,18 @@ mod tests {
     #[test]
     fn a_route_event_starts_the_answer_again() {
         let mut live = LiveTurn::from_json(&turn_json()).unwrap();
-        live.apply(&json!({"type": "route", "responseId": "r1", "accountId": "b", "label": "Other"})).unwrap();
+        live.apply(
+            &json!({"type": "route", "responseId": "r1", "accountId": "b", "label": "Other"}),
+        )
+        .unwrap();
         let response = &live.turn().responses[0];
-        assert_eq!((response.account_id.as_str(), response.parts.len(), &response.status), ("b", 0, &Status::Queued));
+        assert_eq!(
+            (
+                response.account_id.as_str(),
+                response.parts.len(),
+                &response.status
+            ),
+            ("b", 0, &Status::Queued)
+        );
     }
 }

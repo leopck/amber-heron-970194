@@ -8,6 +8,10 @@
 //!   `tour: picture <name>` and waits for e2e/run.mjs to save a screenshot as `<name>.png` in `--tour-pictures`.
 //!
 //! The tour asks e2e/run.mjs on stdout to stop and start the server.
+//!
+//! `--tour-scenario standin-app-key` runs against a stand-in behind a Cloudflare-like browser check: the tour signs
+//! in without the app key (`AGENTHUB_APP_KEY`) and must be stopped, then with it, gets a live answer, and shows the
+//! chat's notice for a wrong key.
 
 use std::{
     cell::RefCell,
@@ -28,14 +32,14 @@ use super::{
 use crate::{
     chat::{
         composer::ComposerEvent,
-        library::{self, Library, Loadable},
+        library::{self, Library, Loadable, Reach},
         page::ConversationPage,
         prepare::part_key,
         row::TurnState,
         sidebar::ConversationList,
         view::ChatEvent,
     },
-    shell::{self, Presence, Session},
+    shell::{self, Presence, Session, login::LoginError},
     theme::{self, Mode},
 };
 
@@ -52,6 +56,8 @@ const REST_STEP: Duration = Duration::from_millis(100);
 const SETTLE: Duration = Duration::from_millis(500);
 /// How long a screenshot by e2e/run.mjs may take.
 const SCREENSHOT_PATIENCE: Duration = Duration::from_secs(20);
+/// An app key the server does not know.
+const WRONG_APP_KEY: &str = "not-the-servers-app-key";
 
 /// The server the tour runs against and what it holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,6 +66,8 @@ pub enum Scenario {
     Repository,
     /// client/ci/standin: its own fixed data, kept in memory only.
     Standin,
+    /// The stand-in behind Cloudflare's browser check (`STANDIN_APP_KEY`): signing in through it with the app key.
+    StandinAppKey,
 }
 
 impl Scenario {
@@ -67,7 +75,7 @@ impl Scenario {
     fn conversation(self) -> (&'static str, usize) {
         match self {
             Scenario::Repository => ("Release checklist", 3),
-            Scenario::Standin => ("Welcome", 2),
+            Scenario::Standin | Scenario::StandinAppKey => ("Welcome", 2),
         }
     }
 
@@ -80,7 +88,7 @@ impl Scenario {
     fn search(self) -> &'static str {
         match self {
             Scenario::Repository => "Pricing",
-            Scenario::Standin => "Long",
+            Scenario::Standin | Scenario::StandinAppKey => "Long",
         }
     }
 
@@ -120,6 +128,10 @@ pub enum TourError {
     Start(String),
     #[error("the main window is gone")]
     NoWindow,
+    #[error("signing in: {0}")]
+    SignIn(#[from] LoginError),
+    #[error("{0}")]
+    Unexpected(String),
 }
 
 impl From<anyhow::Error> for TourError {
@@ -148,7 +160,7 @@ pub fn run_offscreen(options: TourOptions) -> Result<(), TourError> {
     let async_cx = cx.update(|cx| cx.to_async());
     cx.foreground_executor()
         .spawn(async move {
-            let result = walk(options.scenario, mode_suffix(options.mode), walk_camera, async_cx).await;
+            let result = walk(options, walk_camera, async_cx).await;
             *walk_outcome.borrow_mut() = Some(result);
         })
         .detach();
@@ -170,7 +182,7 @@ pub fn start_on_screen(options: TourOptions, cx: &mut App) {
     let async_cx = cx.to_async();
     cx.foreground_executor()
         .spawn(async move {
-            let result = walk(options.scenario, mode_suffix(options.mode), Camera::OnScreen(dir), async_cx).await;
+            let result = walk(options, Camera::OnScreen(dir), async_cx).await;
             finish(result);
         })
         .detach();
@@ -207,7 +219,7 @@ fn mode_suffix(mode: Mode) -> &'static str {
     }
 }
 
-/// Starts the app as `app::run` does, but quiet (nothing outside its window), and signs in.
+/// Starts the app as `app::run` does, but quiet (nothing outside its window).
 fn start_quiet(options: &TourOptions, cx: &mut App) -> Result<(), TourError> {
     let shell_options = shell::Options { data_dir: Some(options.data_dir.clone()), presence: Presence::Headless, ..Default::default() };
     gpui_component::init(cx);
@@ -218,8 +230,6 @@ fn start_quiet(options: &TourOptions, cx: &mut App) -> Result<(), TourError> {
         library::sync_with_session(cx);
     })
     .detach();
-    let sign_in = options.sign_in.clone();
-    shell::sign_in(sign_in.server, sign_in.username, sign_in.password, cx).detach();
     Ok(())
 }
 
@@ -331,9 +341,17 @@ fn in_window(parts: &Parts, cx: &mut AsyncApp, f: impl FnOnce(&mut Window, &mut 
     cx.update_window(parts.window, |_, window, cx| f(window, cx)).map_err(|_| TourError::NoWindow)
 }
 
-async fn walk(scenario: Scenario, suffix: &'static str, camera: Camera, mut cx: AsyncApp) -> Result<(), TourError> {
+async fn walk(options: TourOptions, camera: Camera, mut cx: AsyncApp) -> Result<(), TourError> {
     let cx = &mut cx;
+    let (scenario, suffix) = (options.scenario, mode_suffix(options.mode));
     let snap = |name: &str| format!("chat-{name}-{suffix}");
+    let app_key = match scenario {
+        Scenario::StandinAppKey => Some(sign_in_past_cloudflare(&options.sign_in, cx).await?),
+        Scenario::Repository | Scenario::Standin => {
+            sign_in_as(&options.sign_in, None, cx).await?;
+            None
+        }
+    };
     wait(cx, PATIENCE, "the signed-in chat", |_, _| true).await?;
     let parts = cx.update(parts).ok_or(TourError::NoWindow)?;
 
@@ -341,6 +359,10 @@ async fn walk(scenario: Scenario, suffix: &'static str, camera: Camera, mut cx: 
     let conversation = find_conversation(&parts, title, cx).await?;
     in_window(&parts, cx, |window, cx| parts.page.update(cx, |page, cx| page.open(conversation.clone(), window, cx)))?;
     wait(cx, PATIENCE, "the conversation's turns", move |p, cx| turn_count(p, cx) == turns && is_settled(p, cx)).await?;
+    if let Some(key) = app_key {
+        live_answer(&parts, &camera, &snap, cx).await?;
+        return wrong_app_key_and_back(&parts, &key, &camera, &snap, cx).await;
+    }
     camera.snap(&snap("conversation"), cx).await?;
 
     if scenario.has_long_tool_output() {
@@ -370,6 +392,58 @@ async fn walk(scenario: Scenario, suffix: &'static str, camera: Camera, mut cx: 
         camera.snap(&snap("after-idle"), cx).await?;
     }
     Ok(())
+}
+
+async fn sign_in_as(sign_in: &SignIn, app_key: Option<String>, cx: &mut AsyncApp) -> Result<(), LoginError> {
+    let attempt = shell::SignInAttempt {
+        server: sign_in.server.clone(),
+        username: sign_in.username.clone(),
+        password: sign_in.password.clone(),
+        app_key,
+    };
+    cx.update(|cx| shell::sign_in(attempt, cx)).await
+}
+
+/// Signs in without the app key, which Cloudflare's check must stop, then with it; returns the key.
+async fn sign_in_past_cloudflare(sign_in: &SignIn, cx: &mut AsyncApp) -> Result<String, TourError> {
+    let key = std::env::var("AGENTHUB_APP_KEY").map_err(|_| TourError::Start("the app-key scenario needs AGENTHUB_APP_KEY".into()))?;
+    match sign_in_as(sign_in, None, cx).await {
+        Err(LoginError::CloudflareChallenge { app_key_sent: false }) => println!("tour: stopped by Cloudflare's check without the app key"),
+        other => return Err(TourError::Unexpected(format!("signing in without the app key gave {other:?}, not Cloudflare's check"))),
+    }
+    sign_in_as(sign_in, Some(key.clone()), cx).await?;
+    println!("tour: signed in with the app key");
+    Ok(key)
+}
+
+async fn live_answer(parts: &Parts, camera: &Camera, snap: &impl Fn(&str) -> String, cx: &mut AsyncApp) -> Result<(), TourError> {
+    let before = cx.update(|cx| turn_count(parts, cx));
+    send(parts, "Does the app key let us through? chunks=30 delay=40", cx)?;
+    wait(cx, PATIENCE, "a running answer", |p, cx| last_state(p, cx) == Some(TurnState::Running)).await?;
+    wait(cx, PATIENCE, "the finished answer", move |p, cx| {
+        turn_count(p, cx) == before + 1 && last_state(p, cx) == Some(TurnState::Done)
+    })
+    .await?;
+    camera.snap(&snap("app-key-answered"), cx).await
+}
+
+/// Swaps in a key the server does not know, shows the chat's notice, and puts the right key back.
+async fn wrong_app_key_and_back(
+    parts: &Parts,
+    key: &str,
+    camera: &Camera,
+    snap: &impl Fn(&str) -> String,
+    cx: &mut AsyncApp,
+) -> Result<(), TourError> {
+    let client = cx.update(|cx| parts.library.read(cx).client().clone());
+    shell::login::set_app_key(&client, Some(WRONG_APP_KEY)).await?;
+    // The device link notices the new key at once; offscreen there is none, so the list asks the server again.
+    parts.library.update(cx, |library, cx| library.refresh_projects(cx));
+    let stopped = Reach::CloudflareChallenge { app_key_sent: true };
+    wait(cx, RECONNECT_PATIENCE, "the notice about the wrong app key", move |p, cx| p.library.read(cx).reach() == stopped).await?;
+    camera.snap(&snap("app-key-wrong"), cx).await?;
+    shell::login::set_app_key(&client, Some(key)).await?;
+    wait(cx, RECONNECT_PATIENCE, "the chat back with the right app key", |p, cx| !p.library.read(cx).is_offline()).await
 }
 
 async fn stream_and_stop(parts: &Parts, camera: &Camera, snap: &impl Fn(&str) -> String, cx: &mut AsyncApp) -> Result<(), TourError> {

@@ -146,7 +146,7 @@ jobs:
   windows-device:
     name: Windows device (desktop duplication, SendInput, hooks, UI Automation)
     runs-on: windows-2025
-    timeout-minutes: 40
+    timeout-minutes: 75
     defaults:
       run: { shell: pwsh, working-directory: client }
     steps:
@@ -181,6 +181,14 @@ jobs:
         timeout-minutes: 20
         env: { AGENTHUB_DEVICE_LIVE_TESTS: disposable-runner }
         run: cargo run -p agenthub -- --overlay-live-test
+      # Notifications, tray/menu bar, a second start, the House and start at sign-in on the real desktop
+      # (client/ci/shell-live-test.sh); its pictures go to $RUNNER_TEMP/pictures/shell, inside the uploaded folder.
+      - name: The app around the conversations on the real desktop
+        if: always()
+        timeout-minutes: 20
+        shell: bash
+        env: { AGENTHUB_DEVICE_LIVE_TESTS: disposable-runner }
+        run: ci/shell-live-test.sh
       - name: Screenshot
         if: always()
         run: |
@@ -232,6 +240,15 @@ jobs:
           $pictures = New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\chat-tour"
           node client/crates/desktop/e2e/run.mjs client\target\debug\agenthub.exe $pictures
           if ($LASTEXITCODE) { throw "the chat tour exited with $LASTEXITCODE" }
+      # A second stand-in with a random app key: signing in without it is stopped, with it a live answer arrives, and a
+      # wrong key shows the chat's notice.
+      - name: App-key check, light and dark (client/crates/desktop/e2e/run.mjs, client/ci/standin)
+        timeout-minutes: 10
+        env: { E2E_SERVER: standin-app-key, E2E_ON_SCREEN: '1' }
+        run: |
+          $pictures = New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\chat-tour"
+          node client/crates/desktop/e2e/run.mjs client\target\debug\agenthub.exe $pictures
+          if ($LASTEXITCODE) { throw "the app-key check exited with $LASTEXITCODE" }
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: windows-chat-tour, path: '${{ runner.temp }}/chat-tour', retention-days: 3, if-no-files-found: ignore }
@@ -392,7 +409,7 @@ jobs:
   macos-desktop:
     name: Mac desktop (ScreenCaptureKit, CGEvent, event tap, Accessibility)
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 75
     defaults:
       run: { shell: bash, working-directory: client }
     steps:
@@ -427,6 +444,14 @@ jobs:
         timeout-minutes: 20
         env: { AGENTHUB_DEVICE_LIVE_TESTS: disposable-runner }
         run: cargo run -p agenthub -- --overlay-live-test
+      # Notifications, tray/menu bar, a second start, the House and start at sign-in on the real desktop
+      # (client/ci/shell-live-test.sh); its pictures go to $RUNNER_TEMP/pictures/shell, inside the uploaded folder.
+      - name: The app around the conversations on the real desktop
+        if: always()
+        timeout-minutes: 20
+        shell: bash
+        env: { AGENTHUB_DEVICE_LIVE_TESTS: disposable-runner }
+        run: ci/shell-live-test.sh
       - name: Screenshot
         if: always()
         run: mkdir -p "$RUNNER_TEMP/pictures" && screencapture -x "$RUNNER_TEMP/pictures/desktop.png"
