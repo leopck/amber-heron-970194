@@ -471,7 +471,8 @@ impl ChatView {
         match links::resolve(&href, base) {
             Ok(LinkTarget::Web(url)) => cx.open_url(url.as_str()),
             Ok(LinkTarget::Download { path, name }) => cx.emit(ChatEvent::Download { path: path.into(), name: name.into() }),
-            Err(refused) => log::info!("not opening a link to {href}: {refused}"),
+            // The link is part of the answer, which stays out of the log.
+            Err(refused) => log::info!("not opening a link of the answer: {refused}"),
         }
     }
 

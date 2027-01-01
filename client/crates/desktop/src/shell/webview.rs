@@ -11,9 +11,10 @@ use gpui::{
 };
 use gpui_component::button::Button;
 use url::Url;
+#[cfg(not(target_os = "macos"))]
+use wry::cookie::Cookie;
 use wry::{
     NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder,
-    cookie::Cookie,
     dpi::{LogicalPosition, LogicalSize},
 };
 
@@ -100,16 +101,19 @@ pub struct WebWindow {
 }
 
 impl WebWindow {
-    /// The value of cookie `name` the web view holds for `url`.
-    pub fn cookie(&self, url: &Url, name: &str) -> Option<String> {
-        let Content::Shown { webview, .. } = &self.content else { return None };
-        match webview.cookies_for_url(url.as_str()) {
+    /// Hands the value of cookie `name` the web view holds for `url` to `done`, on the UI thread.
+    pub fn read_cookie(&self, url: &Url, name: &str, done: impl FnOnce(Option<String>) + 'static) {
+        let Content::Shown { webview, .. } = &self.content else { return done(None) };
+        #[cfg(target_os = "macos")]
+        super::web_cookies::find(webview, name, url.host_str().unwrap_or_default(), done);
+        #[cfg(not(target_os = "macos"))]
+        done(match webview.cookies_for_url(url.as_str()) {
             Ok(cookies) => cookies.into_iter().find(|c| c.name() == name).map(|c| c.value().to_owned()),
             Err(e) => {
                 log::error!("reading the web view's cookies: {e}");
                 None
             }
-        }
+        });
     }
 
     fn title_changed(&mut self, title: &str, window: &Window, cx: &mut Context<Self>) {
@@ -221,8 +225,12 @@ pub fn open(
         ..Default::default()
     };
     let opened = cx.open_window(options, move |window, cx| {
+        let loader = sender.clone();
         let content = match build(&spec, sender, window) {
-            Ok(webview) => Content::Shown { webview, laid_out: None },
+            Ok(webview) => {
+                start_loading(&webview, &spec, loader);
+                Content::Shown { webview, laid_out: None }
+            }
             Err(e) => Content::Failed(format!("The page cannot be shown: {e}").into()),
         };
         cx.new(|cx: &mut Context<WebWindow>| {
@@ -305,11 +313,26 @@ fn build(spec: &WebWindowSpec, sender: async_channel::Sender<Request>, window: &
     // Without the handler the page could be clicked past a certificate error: then the page is not opened at all.
     #[cfg(windows)]
     refuse_certificate_errors(&webview).map_err(|e| wry::Error::WebView2Error(webview2_com::Error::WindowsError(e)))?;
-    for cookie in &spec.cookies {
-        webview.set_cookie(&to_wry_cookie(cookie))?;
-    }
-    webview.load_url(spec.url.as_str())?;
     Ok(webview)
+}
+
+/// Puts the login cookies into the web view, then loads the first page: on the Mac once WebKit confirmed them (it
+/// answers on the main run loop, see `web_cookies`), on Windows directly.
+fn start_loading(webview: &WebView, spec: &WebWindowSpec, loader: async_channel::Sender<Request>) {
+    let url = spec.url.clone();
+    #[cfg(target_os = "macos")]
+    super::web_cookies::set_all(webview, &spec.cookies, move || {
+        let _ = loader.try_send(Request::Here(url));
+    });
+    #[cfg(not(target_os = "macos"))]
+    {
+        for cookie in &spec.cookies {
+            if let Err(e) = webview.set_cookie(&to_wry_cookie(cookie)) {
+                log::error!("giving the web view its login: {e}");
+            }
+        }
+        let _ = loader.try_send(Request::Here(url));
+    }
 }
 
 /// Edge's page for a certificate error lets the person continue to the site anyway; the web windows refuse instead,
@@ -343,6 +366,7 @@ fn with_profile(builder: WebViewBuilder<'_>, _: Profile) -> WebViewBuilder<'_> {
     builder
 }
 
+#[cfg(not(target_os = "macos"))]
 fn to_wry_cookie(cookie: &WebCookie) -> Cookie<'static> {
     Cookie::build((cookie.name.clone(), cookie.value.clone()))
         .domain(cookie.domain.clone())

@@ -83,10 +83,11 @@ fn platform_in_front() -> bool {
     }
 }
 
-/// On the Mac gpui's active window is the key window, which an app only has while it is in front.
-#[cfg(not(windows))]
+/// gpui's active window on the Mac is NSApp's main window, which may stay set while another app is in front; the app
+/// itself must be the active one.
+#[cfg(target_os = "macos")]
 fn platform_in_front() -> bool {
-    true
+    objc2::MainThreadMarker::new().is_some_and(|main_thread| objc2_app_kit::NSApplication::sharedApplication(main_thread).isActive())
 }
 
 /// The alerts of the current sign-in.
@@ -119,16 +120,49 @@ pub fn arrived(notification: &Notification, cx: &mut App) {
     if !super::on_desktop(cx) {
         return;
     }
+    let decision = decide(notification, cx);
+    #[cfg(debug_assertions)]
+    DECISIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((notification.id.clone(), format!("{decision:?}")));
+    match decision {
+        Decision::Withdraw => notify::withdraw(&notification.id),
+        Decision::Show(alert) => notify::show(&alert),
+        Decision::InFront | Decision::Seen | Decision::NotShown => {}
+    }
+}
+
+/// What to do with a notification that arrived.
+#[derive(Debug)]
+enum Decision {
+    /// No longer unread: its alert goes.
+    Withdraw,
+    InFront,
+    /// Older than the sign-in, or alerted before.
+    Seen,
+    /// A kind or shape this app does not alert for.
+    NotShown,
+    Show(Alert),
+}
+
+fn decide(notification: &Notification, cx: &mut App) -> Decision {
     if !notification.status.is_unread() {
-        notify::withdraw(&notification.id);
-        return;
+        return Decision::Withdraw;
     }
-    if app_in_front(cx) || !first_news(notification, cx) {
-        return;
+    if app_in_front(cx) {
+        return Decision::InFront;
     }
-    if let Some(alert) = alert_for_notification(notification) {
-        notify::show(&alert);
+    if !first_news(notification, cx) {
+        return Decision::Seen;
     }
+    alert_for_notification(notification).map_or(Decision::NotShown, Decision::Show)
+}
+
+/// Every decision of this run by notification id, in order (for the live test).
+#[cfg(debug_assertions)]
+static DECISIONS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(debug_assertions)]
+pub fn decisions_for(id: &str) -> Vec<String> {
+    DECISIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter(|(d, _)| d == id).map(|(_, what)| what.clone()).collect()
 }
 
 pub fn turn_finished(turn: &Turn, status: &Status, cx: &mut App) {

@@ -4,8 +4,8 @@
 # check (STANDIN_APP_KEY). On the Mac the debug build runs as AgentHub.app, so the system sees the bundle it will see.
 # Afterwards no AgentHub process may be left: the test ends through the app's own Quit.
 #
-# Only for disposable machines (it refuses otherwise): it shows windows, posts system notifications, changes login
-# items, answers the Mac's notification permission question through Accessibility and removes the app's data folder.
+# Only for disposable machines (it refuses otherwise): it shows windows, posts system notifications (on the Mac with
+# provisional permission, so no question is asked), changes login items and removes the app's data folder.
 #
 #   AGENTHUB_DEVICE_LIVE_TESTS=disposable-runner client/ci/shell-live-test.sh
 set -euo pipefail
@@ -20,11 +20,9 @@ standin_url="http://127.0.0.1:$STANDIN_PORT"
 export AGENTHUB_LIVE_SERVER="$standin_url/"
 app_key="live-test-app-key-$RANDOM$RANDOM$RANDOM"
 standin_pid=""
-clicker_pid=""
 
 cleanup() {
   [ -z "$standin_pid" ] || kill "$standin_pid" 2>/dev/null || true
-  [ -z "$clicker_pid" ] || kill "$clicker_pid" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -62,34 +60,6 @@ stop_standin() {
   standin_pid=""
 }
 
-# The Mac asks the person before an app may show notifications; on the runner this clicks Allow (Accessibility).
-start_permission_clicker() {
-  [ "$(uname -s)" = Darwin ] || return 0
-  (
-    for _ in $(seq 240); do
-      osascript >/dev/null 2>&1 <<'SCRIPT' || true
-tell application "System Events"
-  repeat with processName in {"NotificationCenter", "UserNotificationCenter"}
-    if exists process processName then
-      tell process processName
-        repeat with theWindow in windows
-          repeat with candidate in (entire contents of theWindow)
-            try
-              if (class of candidate is button) and (name of candidate is in {"Allow", "Allow Notifications"}) then click candidate
-            end try
-          end repeat
-        end repeat
-      end tell
-    end if
-  end repeat
-end tell
-SCRIPT
-      sleep 1
-    done
-  ) &
-  clicker_pid=$!
-}
-
 no_process_left() {
   sleep 2
   case "$(uname -s)" in
@@ -115,7 +85,6 @@ run_variant() {
 }
 
 failed=0
-start_permission_clicker
 start_standin plain
 run_variant "" || failed=1
 stop_standin

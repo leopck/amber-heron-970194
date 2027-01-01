@@ -4,11 +4,11 @@
 //! Windows: a mutex in the person's own session namespace (`Local\`), named after the data folder, and an event the
 //! second start sets; it first allows the running app to take the foreground (`AllowSetForegroundWindow`), which only
 //! the process the person just started may give. The Mac: LaunchServices keeps bundles to one instance unless asked for
-//! a new one; such a second instance finds the first by its bundle identifier and reopens it, which shows its window.
+//! a new one (`open -n`); such a second instance finds the first by its bundle identifier and asks it, with a
+//! distributed notification, to show its window.
 
 use std::path::Path;
 
-#[cfg(windows)]
 use gpui::App;
 
 #[derive(Debug, thiserror::Error)]
@@ -45,7 +45,6 @@ fn instance_name(data_dir: Option<&Path>) -> String {
     }
 }
 
-#[cfg(windows)]
 fn show_window(cx: &mut App) {
     crate::app::open_main_window(cx);
 }
@@ -174,63 +173,85 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use std::{path::Path, sync::mpsc, time::Duration};
+    use std::{cell::RefCell, path::Path, ptr::NonNull};
 
     use block2::RcBlock;
-    use gpui::App;
-    use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
-    use objc2_foundation::{NSBundle, NSError};
+    use gpui::{App, AsyncApp};
+    use objc2::{rc::Retained, runtime::ProtocolObject};
+    use objc2_app_kit::NSRunningApplication;
+    use objc2_foundation::{NSBundle, NSDistributedNotificationCenter, NSNotification, NSObjectProtocol, NSString};
 
-    use super::{Instance, InstanceError};
+    use super::{Instance, InstanceError, show_window};
 
-    /// How long the second start waits for the first to answer the reopen.
-    const HAND_OVER_WAIT: Duration = Duration::from_secs(5);
+    thread_local! {
+        /// The notification center keeps the observer only while this token lives.
+        static OBSERVER: RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>> = const { RefCell::new(None) };
+    }
 
-    /// The running AgentHub. LaunchServices shows its window on a reopen (gpui's `on_reopen`), so nothing to watch.
-    pub struct First;
+    /// The distributed notification a second start posts: "show your window", nothing else in it.
+    fn show_request(bundle_id: &NSString) -> Retained<NSString> {
+        NSString::from_str(&format!("{bundle_id}.show-window"))
+    }
+
+    /// The running AgentHub; `None` for a run with its own data folder, which no second start addresses.
+    pub struct First {
+        bundle_id: Option<Retained<NSString>>,
+    }
 
     pub struct Second {
-        first: objc2::rc::Retained<NSRunningApplication>,
+        bundle_id: Retained<NSString>,
     }
 
     pub fn claim(data_dir: Option<&Path>) -> Result<Instance, InstanceError> {
         // A run with its own data folder (development, tests) is never the installed app's second start.
         let Some(bundle_id) = NSBundle::mainBundle().bundleIdentifier().filter(|_| data_dir.is_none()) else {
-            return Ok(Instance::First(First));
+            return Ok(Instance::First(First { bundle_id: None }));
         };
         let own = NSRunningApplication::currentApplication().processIdentifier();
-        let other = NSRunningApplication::runningApplicationsWithBundleIdentifier(&bundle_id)
-            .iter()
-            .find(|app| app.processIdentifier() != own);
-        Ok(match other {
-            Some(first) => Instance::Second(Second { first }),
-            None => Instance::First(First),
-        })
+        let other = NSRunningApplication::runningApplicationsWithBundleIdentifier(&bundle_id).iter().any(|app| app.processIdentifier() != own);
+        Ok(if other { Instance::Second(Second { bundle_id }) } else { Instance::First(First { bundle_id: Some(bundle_id) }) })
     }
 
     impl Second {
-        /// Reopens the running AgentHub, which brings it to the front with its window.
+        /// Asks the running AgentHub to show its window; it comes to the front itself.
         pub fn hand_over(self) -> Result<(), InstanceError> {
-            let url = self.first.bundleURL().ok_or_else(|| InstanceError("the running AgentHub has no bundle".into()))?;
-            let configuration = NSWorkspaceOpenConfiguration::configuration();
-            configuration.setActivates(true);
-            configuration.setCreatesNewApplicationInstance(false);
-            let (sender, receiver) = mpsc::channel::<Option<String>>();
-            let done = RcBlock::new(move |_: *mut NSRunningApplication, error: *mut NSError| {
-                // SAFETY: a non-null error is a valid NSError for the duration of the callback.
-                let message = (!error.is_null()).then(|| unsafe { &*error }.localizedDescription().to_string());
-                let _ = sender.send(message);
-            });
-            NSWorkspace::sharedWorkspace().openApplicationAtURL_configuration_completionHandler(&url, &configuration, Some(&done));
-            match receiver.recv_timeout(HAND_OVER_WAIT) {
-                Ok(None) => Ok(()),
-                Ok(Some(message)) => Err(InstanceError(message)),
-                Err(_) => Err(InstanceError("the running AgentHub did not answer".into())),
+            // SAFETY: posting a notification without object or user info.
+            unsafe {
+                NSDistributedNotificationCenter::defaultCenter().postNotificationName_object_userInfo_deliverImmediately(
+                    &show_request(&self.bundle_id),
+                    None,
+                    None,
+                    true,
+                );
             }
+            Ok(())
         }
     }
 
     impl First {
-        pub fn watch(self, _: &mut App) {}
+        /// Shows the window whenever a second start asks for it.
+        pub fn watch(self, cx: &mut App) {
+            let Some(bundle_id) = self.bundle_id else { return };
+            let (sender, receiver) = async_channel::unbounded::<()>();
+            let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+                let _ = sender.try_send(());
+            });
+            // SAFETY: no queue: the block runs where the notification arrives and only sends into a channel.
+            let token = unsafe {
+                NSDistributedNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                    Some(&show_request(&bundle_id)),
+                    None,
+                    None,
+                    &block,
+                )
+            };
+            OBSERVER.with(|observer| *observer.borrow_mut() = Some(token));
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                while receiver.recv().await.is_ok() {
+                    cx.update(show_window);
+                }
+            })
+            .detach();
+        }
     }
 }

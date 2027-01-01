@@ -27,6 +27,8 @@ pub mod single_instance;
 #[cfg(windows)]
 mod title_bar;
 pub mod tray;
+#[cfg(target_os = "macos")]
+mod web_cookies;
 pub mod webview;
 
 use std::{path::PathBuf, rc::Rc};

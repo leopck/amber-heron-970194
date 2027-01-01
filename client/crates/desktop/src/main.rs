@@ -5,6 +5,7 @@ mod chat;
 mod devices;
 mod downloads;
 mod images;
+mod logging;
 mod metrics;
 mod pictures;
 mod shell;
@@ -218,6 +219,18 @@ fn start_password() -> Option<String> {
     if cfg!(debug_assertions) { std::env::var(PASSWORD_VARIABLE).ok() } else { None }
 }
 
+impl Command {
+    /// `--data-dir`, for the commands that keep data.
+    fn data_dir(&self) -> Option<&std::path::Path> {
+        match self {
+            Command::App(options) => options.data_dir.as_deref(),
+            #[cfg(all(debug_assertions, feature = "window-pictures"))]
+            Command::Tour(options) => Some(&options.data_dir),
+            _ => None,
+        }
+    }
+}
+
 /// One AgentHub per person and data folder. `Err` is the exit code of a second start, which hands over to the
 /// first and ends; when the check itself fails, the app starts anyway.
 fn claim_instance(data_dir: Option<&std::path::Path>) -> Result<Option<shell::single_instance::First>, ExitCode> {
@@ -245,6 +258,9 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Err(e) = logging::folder(command.data_dir()).and_then(|folder| logging::install(&folder)) {
+        eprintln!("agenthub: no log file: {e}");
+    }
     match command {
         Command::App(options) => {
             let instance = match claim_instance(options.data_dir.as_deref()) {

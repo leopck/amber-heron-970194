@@ -99,13 +99,20 @@ fn open_window(client: Client, login_url: Url, cx: &mut App) -> Task<Option<Wind
         if !same_origin(&url, &server) {
             return;
         }
-        let Some(cookie) = this.cookie(&server, ACCESS_COOKIE) else { return };
-        if cx.has_global::<AccessLogin>() {
-            cx.global_mut::<AccessLogin>().cookie_received = true;
-        }
-        window.remove_window();
+        let (found, cookie) = async_channel::bounded::<Option<String>>(1);
+        this.read_cookie(&server, ACCESS_COOKIE, move |value| {
+            let _ = found.try_send(value);
+        });
         let client = client.clone();
+        let handle = window.window_handle();
         cx.spawn(async move |_, cx: &mut AsyncApp| {
+            let Ok(Some(cookie)) = cookie.recv().await else { return };
+            cx.update(|cx| {
+                if cx.has_global::<AccessLogin>() {
+                    cx.global_mut::<AccessLogin>().cookie_received = true;
+                }
+                handle.update(cx, |_, window, _| window.remove_window()).ok();
+            });
             let kept = client.set_access_cookie(&cookie).await.map_err(|e| AccessError::Keep(e.to_string()));
             cx.update(|cx| finish(kept, cx));
         })

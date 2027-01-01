@@ -14,7 +14,10 @@ use agenthub_core::{
 };
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, SharedString, Task};
 
-use crate::shell::{Session, session::ClientId};
+use crate::{
+    logging::CONNECTION_TARGET,
+    shell::{Session, session::ClientId},
+};
 
 /// Waits this long after the last keystroke before searching.
 const SEARCH_DELAY: Duration = Duration::from_millis(250);
@@ -87,6 +90,8 @@ pub struct Library {
     /// device link's state alone says nothing about the chat: servers before device support have no device link at
     /// all, and the chat works over plain requests either way.
     reach: Reach,
+    /// The device link's last state, so the log shows only changes.
+    link: Option<ConnectionState>,
     /// Asks the server now and then while the device link is down.
     probing: Option<Task<()>>,
     search: Option<(SharedString, Loadable<Vec<SearchHit>>)>,
@@ -146,6 +151,7 @@ impl Library {
             conversations: HashMap::new(),
             expanded: HashSet::new(),
             reach: Reach::Reachable,
+            link: None,
             probing: None,
             search: None,
             search_task: None,
@@ -375,8 +381,9 @@ impl Library {
     }
 
     fn connection_changed(&mut self, state: ConnectionState, cx: &mut Context<Self>) {
-        if let ConnectionState::Offline { reason } = &state {
-            log::info!("the device link is down: {reason}");
+        if self.link.as_ref() != Some(&state) {
+            log::info!(target: CONNECTION_TARGET, "device link: {state:?}");
+            self.link = Some(state.clone());
         }
         match state {
             ConnectionState::Online => {
@@ -423,6 +430,7 @@ impl Library {
             return;
         }
         self.reach = reach;
+        log::info!(target: CONNECTION_TARGET, "chat requests: {reach:?}");
         if reach == Reach::Reachable {
             self.refresh_projects(cx);
         }

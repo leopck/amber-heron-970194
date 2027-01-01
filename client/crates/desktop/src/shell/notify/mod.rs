@@ -81,7 +81,7 @@ pub fn delivered(wait: std::time::Duration) -> Result<Vec<(String, Option<Target
     platform::delivered(wait)
 }
 
-/// Asks for permission to show alerts and waits up to `wait` for the person's (or the runner's) answer (live test).
+/// Gets provisional permission to show alerts (no question asked) and waits up to `wait` for it (live test).
 #[cfg(all(debug_assertions, target_os = "macos"))]
 pub fn ask_permission(wait: std::time::Duration) -> Result<bool, NotifyError> {
     platform::ask_permission(wait)

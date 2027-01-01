@@ -5,7 +5,8 @@ use std::str::FromStr;
 
 use global_hotkey::hotkey::HotKey;
 use gpui::{
-    AnyView, App, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render, SharedString, Styled, Subscription,
+    AnyView, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription,
     Window, div, prelude::FluentBuilder, px,
 };
 use gpui_component::{
@@ -219,6 +220,23 @@ impl SettingsPage {
             .child(self.shortcut.clone())
     }
 
+    fn log_file(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme(cx).clone();
+        let reveal_label = if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in Explorer" };
+        let section = section("Log file", &t);
+        match crate::logging::log_file() {
+            Some(path) => section.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w_0().child(muted(path.display().to_string(), &t)))
+                    .child(Button::new("reveal-log").label(reveal_label).on_click(move |_, _, cx| cx.reveal_path(path))),
+            ),
+            None => section.child(muted("No log file (it could not be opened).", &t)),
+        }
+    }
+
     fn start_at_login(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx).clone();
         let section = section("Start", &t);
@@ -247,7 +265,7 @@ fn section(title: &'static str, t: &crate::theme::Theme) -> gpui::Div {
 impl Render for SettingsPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx).clone();
-        div().size_full().bg(t.bg).flex().justify_center().pt(px(32.)).child(
+        div().id("settings").size_full().overflow_y_scroll().bg(t.bg).flex().justify_center().py(px(32.)).child(
             div()
                 .w(px(PAGE_WIDTH))
                 .flex()
@@ -259,7 +277,8 @@ impl Render for SettingsPage {
                 .child(self.this_computer(cx))
                 .child(self.appearance(cx))
                 .child(self.shortcut(cx))
-                .child(self.start_at_login(cx)),
+                .child(self.start_at_login(cx))
+                .child(self.log_file(cx)),
         )
     }
 }

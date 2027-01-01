@@ -627,7 +627,7 @@ fn unavailable_reason(status: u16, message: &str) -> String {
     let message = message.trim();
     match status {
         404 | 200 => format!("This server has no device link (it answered {status})"),
-        _ if message.is_empty() || message.starts_with('<') => {
+        _ if message.is_empty() => {
             format!("The server refused the device link ({status})")
         }
         _ => format!("The server refused the device link ({status}): {message}"),
@@ -670,14 +670,14 @@ fn refused_upgrade(
         // close code 4401 on an open socket) tells for certain; until then the main connection retries.
         return Error::SignedOut;
     }
-    let body = response
+    let message = response
         .body()
         .as_deref()
-        .map(String::from_utf8_lossy)
+        .and_then(crate::net::http::server_message)
         .unwrap_or_default();
     Error::Server {
         status: status.as_u16(),
-        message: body.chars().take(200).collect(),
+        message,
     }
 }
 

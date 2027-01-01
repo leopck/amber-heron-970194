@@ -51,7 +51,7 @@ const POLL: Duration = Duration::from_millis(200);
 const QUIET: Duration = Duration::from_secs(5);
 /// Long enough for a window to draw before its picture is taken.
 const SETTLE: Duration = Duration::from_millis(1200);
-/// The permission question on the Mac, clicked by the runner's Accessibility helper.
+/// How long the Mac may take to grant provisional permission.
 #[cfg(target_os = "macos")]
 const PERMISSION_WAIT: Duration = Duration::from_secs(60);
 const DEFAULT_SERVER: &str = "http://127.0.0.1:8787/";
@@ -107,10 +107,12 @@ fn run(variant: Variant, cx: &mut App) {
                 std::process::exit(1);
             }
         };
+        test.keep_out_of_log("the password", test.password.clone());
         match variant {
             Variant::Plain => test.plain(cx).await,
             Variant::AppKey => test.app_key(cx).await,
         }
+        test.log_holds_no_secrets();
         let failed = report(&test.checks, variant);
         if failed {
             std::process::exit(1);
@@ -161,6 +163,8 @@ struct Test {
     password: String,
     pictures: PathBuf,
     checks: Vec<Check>,
+    /// What must never reach the log file, by what it is: the password, keys, cookies, texts the test sent.
+    secrets: Vec<(&'static str, String)>,
 }
 
 impl Test {
@@ -175,7 +179,40 @@ impl Test {
             password: std::env::var("STANDIN_PASSWORD").unwrap_or_else(|_| "standin-password".into()),
             pictures,
             checks: Vec::new(),
+            secrets: Vec::new(),
         })
+    }
+
+    fn keep_out_of_log(&mut self, what: &'static str, value: String) {
+        if !value.is_empty() {
+            self.secrets.push((what, value));
+        }
+    }
+
+    /// The app's log file, printed for the job log, holds none of the secrets and texts the test used.
+    fn log_holds_no_secrets(&mut self) {
+        match crate::logging::log_file() {
+            Some(path) => {
+                println!("----- the app's log file {} -----", path.display());
+                match std::fs::read_to_string(path) {
+                    Ok(text) => println!("{text}"),
+                    Err(e) => println!("(cannot be read: {e})"),
+                }
+                println!("----- end of the log file -----");
+            }
+            None => println!("----- the app has no log file -----"),
+        }
+        let values: Vec<&str> = self.secrets.iter().map(|(_, value)| value.as_str()).collect();
+        let outcome = match crate::logging::secrets_in_log_files(&values) {
+            Ok(found) if found.is_empty() => Ok(()),
+            Ok(found) => {
+                let names: Vec<&str> =
+                    self.secrets.iter().filter(|(_, value)| found.contains(&value.as_str())).map(|(what, _)| *what).collect();
+                Err(format!("found {}", names.join(", ")))
+            }
+            Err(e) => Err(format!("the log files cannot be searched: {e}")),
+        };
+        self.check("the log file holds no password, key, cookie or message text", outcome);
     }
 
     fn check(&mut self, name: &'static str, outcome: Result<(), String>) {
@@ -208,7 +245,11 @@ impl Test {
         let attempt = SignInAttempt { server: self.server.clone(), username: self.username.clone(), password: self.password.clone(), app_key };
         cx.update(|cx| super::sign_in(attempt, cx)).await.map_err(|e| e.to_string())?;
         wait_until(cx, WAIT, |cx| matches!(Session::phase(cx), Phase::SignedIn { user: Some(_), .. })).await?;
-        cx.update(|cx| Session::client(cx)).ok_or_else(|| "signed in without a client".into())
+        let client = cx.update(|cx| Session::client(cx)).ok_or("signed in without a client")?;
+        for cookie in client.web_cookies() {
+            self.keep_out_of_log("a login cookie", cookie.value);
+        }
+        Ok(client)
     }
 
     async fn background(&mut self, cx: &mut AsyncApp) {
@@ -258,7 +299,7 @@ impl Test {
                 .await
                 .map_err(|e| e.to_string())
                 .and_then(|granted| expect(granted, "the permission question was answered with no"));
-            self.check("the system lets AgentHub show notifications (its own question, answered on the runner)", granted);
+            self.check("the system lets AgentHub show notifications (provisional permission: the real question is a hand check)", granted);
         }
         let (project, conversation) = match first_conversation(client).await {
             Ok(found) => found,
@@ -320,7 +361,12 @@ impl Test {
     }
 
     /// Posts a notification through the stand-in's test route; returns its id.
-    fn notify(&self, body: serde_json::Value) -> Result<String, String> {
+    fn notify(&mut self, body: serde_json::Value) -> Result<String, String> {
+        for field in ["title", "body"] {
+            if let Some(text) = body.get(field).and_then(|v| v.as_str()) {
+                self.keep_out_of_log("a notification's text", text.to_owned());
+            }
+        }
         let answer = system::request(&self.server, "POST", "/standin/notify", None, Some(&body.to_string()))?;
         if answer.status != 200 {
             return Err(format!("the stand-in answered {}: {}", answer.status, answer.body));
@@ -334,7 +380,9 @@ impl Test {
         let other = client.create_conversation(project, Some("Live test")).await.map_err(|e| e.to_string())?;
         let account = client.accounts().await.map_err(|e| e.to_string())?.into_iter().next().ok_or("the stand-in has no account")?;
         let choice = AccountChoice { account: account.id, model: None, effort: None };
-        let turn = client.send(&other.id, "chunks=3 delay=50", &[choice], &[]).await.map_err(|e| e.to_string())?;
+        let prompt = "chunks=3 delay=50 about the live test's garden";
+        self.keep_out_of_log("a message's text", prompt.to_owned());
+        let turn = client.send(&other.id, prompt, &[choice], &[]).await.map_err(|e| e.to_string())?;
         wait_delivered(&turn.id, cx).await
     }
 
@@ -494,6 +542,9 @@ impl Test {
 
     async fn app_key(&mut self, cx: &mut AsyncApp) {
         let key = std::env::var("STANDIN_APP_KEY").ok();
+        if let Some(key) = &key {
+            self.keep_out_of_log("the app key", key.clone());
+        }
         let refused = cx
             .update(|cx| {
                 let attempt =
@@ -583,9 +634,12 @@ fn is_delivered(id: &str) -> bool {
 async fn wait_delivered(id: &str, cx: &mut AsyncApp) -> Result<(), String> {
     wait_until(cx, WAIT, |_| is_delivered(id)).await.map_err(|e| {
         let handed = shown_count(id) > 0;
+        let decisions = notifications::decisions_for(id);
         let held = notify::delivered(WAIT).map(|all| all.len());
         let front = cx.update(|cx| notifications::app_in_front(cx));
-        format!("not delivered to the system: {e} (handed to the system: {handed}; it holds {held:?} alerts; AgentHub in front: {front})")
+        format!(
+            "not delivered to the system: {e} (the app decided {decisions:?}; handed to the system: {handed}; it holds {held:?} alerts; AgentHub in front: {front})"
+        )
     })
 }
 
