@@ -30,13 +30,33 @@ pub fn close_windows_after(delay: std::time::Duration, cx: &mut App) {
 /// Call before opening a window: the app comes back to the Dock and to the front.
 pub fn showing_window(cx: &mut App) {
     #[cfg(target_os = "macos")]
-    cx.set_activation_policy(gpui::ActivationPolicy::Regular);
+    set_dock_presence(true, cx);
+    #[cfg(not(target_os = "macos"))]
     cx.activate(true);
+}
+
+/// Shows or hides the app in the Dock. AppKit lays the app's windows out again while the policy changes and tells
+/// gpui about new sizes right then; inside gpui's update those reports were refused ("already borrowed") and a window
+/// kept a layout for a size it no longer had. So the switch happens on the next turn, when gpui holds nothing.
+#[cfg(target_os = "macos")]
+fn set_dock_presence(in_dock: bool, cx: &mut App) {
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    cx.spawn(async move |_: &mut gpui::AsyncApp| {
+        let Some(main_thread) = objc2::MainThreadMarker::new() else { return };
+        let policy = if in_dock { NSApplicationActivationPolicy::Regular } else { NSApplicationActivationPolicy::Accessory };
+        let app = NSApplication::sharedApplication(main_thread);
+        app.setActivationPolicy(policy);
+        if in_dock {
+            #[allow(deprecated, reason = "NSApplication.activate() needs macOS 14; the app supports 13")]
+            app.activateIgnoringOtherApps(true);
+        }
+    })
+    .detach();
 }
 
 fn all_windows_closed(cx: &mut App) {
     #[cfg(target_os = "macos")]
-    cx.set_activation_policy(gpui::ActivationPolicy::Accessory);
+    set_dock_presence(false, cx);
     // Windows are released after this callback; trim once that memory is back with the allocator.
     cx.spawn(async |_: &mut gpui::AsyncApp| release_memory()).detach();
 }

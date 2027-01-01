@@ -2,7 +2,7 @@
 //! reconnects with backoff except after the close codes that need a change first.
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -72,6 +72,8 @@ pub(crate) struct DeviceSocket {
     shared: Arc<Shared>,
 }
 
+pub(crate) type NotificationsChanged = Arc<dyn Fn() + Send + Sync>;
+
 struct Shared {
     server: Url,
     credentials: Arc<Credentials>,
@@ -88,6 +90,8 @@ struct Shared {
     devices: Mutex<Vec<Device>>,
     /// The server's master switch, from the last `welcome`.
     device_control: std::sync::atomic::AtomicBool,
+    /// Told when notifications changed status elsewhere (`notification.status`).
+    notifications_changed: OnceLock<NotificationsChanged>,
     next_req: AtomicU32,
 }
 
@@ -123,10 +127,16 @@ impl DeviceSocket {
             assists: Mutex::default(),
             devices: Mutex::default(),
             device_control: std::sync::atomic::AtomicBool::new(false),
+            notifications_changed: OnceLock::new(),
             next_req: AtomicU32::new(1),
         });
         runtime.spawn(run(shared.clone()));
         Self { shared }
+    }
+
+    /// Set once: what reads the notifications again when their status changed on another device.
+    pub(crate) fn on_notifications_changed(&self, changed: NotificationsChanged) {
+        let _ = self.shared.notifications_changed.set(changed);
     }
 
     pub(crate) fn set_host(&self, host: Option<Arc<dyn DeviceHost>>) {
@@ -617,7 +627,7 @@ fn unavailable_reason(status: u16, message: &str) -> String {
     let message = message.trim();
     match status {
         404 | 200 => format!("This server has no device link (it answered {status})"),
-        _ if message.is_empty() || message.starts_with('<') => {
+        _ if message.is_empty() => {
             format!("The server refused the device link ({status})")
         }
         _ => format!("The server refused the device link ({status}): {message}"),
@@ -660,14 +670,14 @@ fn refused_upgrade(
         // close code 4401 on an open socket) tells for certain; until then the main connection retries.
         return Error::SignedOut;
     }
-    let body = response
+    let message = response
         .body()
         .as_deref()
-        .map(String::from_utf8_lossy)
+        .and_then(crate::net::http::server_message)
         .unwrap_or_default();
     Error::Server {
         status: status.as_u16(),
-        message: body.chars().take(200).collect(),
+        message,
     }
 }
 
@@ -767,6 +777,11 @@ fn on_text(shared: &Shared, text: &str) -> bool {
         }
         Incoming::Devices(devices) => set_devices(shared, devices),
         Incoming::Notification(notification) => events.as_ref()(Event::Notification(notification)),
+        Incoming::NotificationsChanged => {
+            if let Some(changed) = shared.notifications_changed.get() {
+                changed();
+            }
+        }
         Incoming::SessionRequest {
             session,
             from,

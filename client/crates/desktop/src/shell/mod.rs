@@ -8,6 +8,8 @@ pub mod house;
 pub mod icon;
 pub mod idle;
 pub mod inbox;
+#[cfg(debug_assertions)]
+pub mod live_test;
 pub mod login;
 pub mod notifications;
 pub mod notify;
@@ -21,9 +23,12 @@ pub mod secrets;
 pub mod session;
 pub mod settings;
 pub mod signin;
+pub mod single_instance;
 #[cfg(windows)]
 mod title_bar;
 pub mod tray;
+#[cfg(target_os = "macos")]
+mod web_cookies;
 pub mod webview;
 
 use std::{path::PathBuf, rc::Rc};
@@ -260,6 +265,9 @@ fn signing_out(cx: &mut App) {
 fn on_event(id: ClientId, event: Event, cx: &mut App) {
     if !Session::is_current(id, cx) {
         return;
+    }
+    if let Event::Connection(state) = &event {
+        Session::set_connection(Some(state.clone()), cx);
     }
     crate::devices::on_event(&event, cx);
     crate::chat::on_event(&event, cx);

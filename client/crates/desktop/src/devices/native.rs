@@ -10,7 +10,8 @@ pub enum Clicks {
 }
 
 pub use imp::{give_keyboard_back, make_overlay, set_shown, unplaced, window_number};
-#[cfg(target_os = "macos")]
+/// For the overlay live test, which reads window frames itself.
+#[cfg(all(target_os = "macos", debug_assertions))]
 pub use imp::{CgPoint, CgRect};
 
 #[cfg(target_os = "macos")]

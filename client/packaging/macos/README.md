@@ -12,7 +12,8 @@ The script prints SHA-256 sums to compare two builds.
 What the bundle contains:
 
 - `Contents/MacOS/AgentHub`, the release build of `crates/desktop`.
-- `Contents/Resources/AgentHub.icns`, made from `web/public/icon-512.png`.
+- `Contents/Resources/AgentHub.icns`, made from `icon-512.png` in this folder, a copy of the website's
+  `web/public/icon-512.png` (copy it again when that changes).
 - `Contents/Info.plist` from `Info.plist.in`: the bundle identifier (default `org.agenthub.desktop`, or
   `AGENTHUB_BUNDLE_ID`), the version of `client/Cargo.toml`, macOS 13 or newer, the Screen Recording text, and
   `LSUIElement`: AgentHub is a menu-bar app. It starts without a Dock icon, takes one while a window is open, and

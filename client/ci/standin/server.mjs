@@ -13,7 +13,9 @@
 // `question` ends the answer with a question card and sends a notification; `fail` ends it with an error.
 // Test control, from this computer only: GET /standin/state; POST /standin/open {device, control},
 // /standin/input {session, events}, /standin/close {session}, /standin/call {device, op, args},
-// /standin/notify {title, body}.
+// /standin/notify {title, body, kind (question or house, as the real server's notifyUser), conversationId},
+// /standin/status-frames {on} (off: like servers before `notification.status`, devices learn of read, dismissed and
+// answered notifications only when they catch up).
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -274,6 +276,8 @@ route('POST', /^\/api\/conversations\/([^/]+)\/turns$/, async ({ req, res, m }) 
   const { prompt = '', attachmentIds = [] } = await readJson(req);
   if (typeof prompt !== 'string' || (!prompt.trim() && !attachmentIds.length)) throw new HttpError(400, 'A message or file is required');
   const turn = newTurn(store, c.id, prompt.trim() || 'Please review the attached files.', { attachmentIds });
+  // As the real server (orchestrator.js resolveConversation): a reply answers the conversation's pending questions.
+  setStatus('answered', (n) => n.conversationId === c.id && (n.status === 'unread' || n.status === 'read'));
   startAnswer(turn);
   json(res, 201, { ...turn, queued: false });
 });
@@ -328,10 +332,15 @@ route('GET', /^\/api\/notifications$/, ({ url }) => {
   const limit = Math.min(Math.max(Number(url.searchParams.get('limit')) || 50, 1), 200);
   return { items: store.notifications.filter((n) => all || n.status === 'unread').slice(0, limit), unread: unread(store) };
 });
-route('POST', /^\/api\/notifications\/read-all$/, () => { for (const n of store.notifications) if (n.status === 'unread') n.status = 'read'; return { ok: true }; });
+route('POST', /^\/api\/notifications\/read-all$/, () => {
+  setStatus('read', (n) => n.status === 'unread');
+  return { ok: true };
+});
 route('POST', /^\/api\/notifications\/([^/]+)\/(read|dismiss)$/, ({ m }) => {
   const n = store.notifications.find((x) => x.id === m[1]);
-  if (n) n.status = m[2] === 'read' ? 'read' : 'dismissed';
+  // As the real server: read only from unread, dismissed from anything else; either tells the person's devices.
+  if (m[2] === 'read') setStatus('read', (x) => x === n && x.status === 'unread');
+  else setStatus('dismissed', (x) => x === n && x.status !== 'dismissed');
   return { ok: !!n, unread: unread(store) };
 });
 route('GET', /^\/api\/devices$/, () => hub.devices());
@@ -346,7 +355,8 @@ route('GET', /^\/api\/search$/, ({ url }) => {
 
 route('GET', /^\/house\/?$/, ({ res }) => {
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-  res.end('<!doctype html><meta name="viewport" content="width=device-width"><title>The House</title><h1>The House (stand-in)</h1><p>Signed in.</p>');
+  res.end('<!doctype html><meta name="viewport" content="width=device-width"><title>The House</title><h1>The House (stand-in)</h1><p>Signed in.</p>'
+    + '<p><a id="inside" href="/house/">The House again</a> · <a id="outside" href="https://example.invalid/elsewhere">A page elsewhere</a></p>');
 });
 
 route('GET', /^\/standin\/state$/, () => hub.state(), { open: true, local: true });
@@ -355,11 +365,29 @@ route('POST', /^\/standin\/input$/, async ({ req }) => { const { session, events
 route('POST', /^\/standin\/close$/, async ({ req }) => { hub.viewerClose(Number((await readJson(req)).session)); return { ok: true }; }, { open: true, local: true });
 route('POST', /^\/standin\/call$/, async ({ req }) => { const { device, op, args } = await readJson(req); return hub.callDevice(String(device), op, args || {}); }, { open: true, local: true });
 route('POST', /^\/standin\/notify$/, async ({ req }) => {
-  const { title = 'Stand-in', body = 'A notification from the stand-in' } = await readJson(req);
-  const n = { id: uid(), kind: 'question', title, body, options: [], projectId: null, conversationId: null, turnId: null, responseId: null, url: '/', status: 'unread', createdAt: now() };
+  const { title = 'Stand-in', body = 'A notification from the stand-in', kind = 'question', conversationId = null } = await readJson(req);
+  if (kind !== 'question' && kind !== 'house') throw new HttpError(400, 'kind is question or house');
+  const projectId = conversationId ? own(store.conversations, conversationId, 'Conversation').project_id : null;
+  // The address the real server gives it (server/src/notifications.js urlOf).
+  const url = kind === 'house' ? '/house/' : conversationId ? `/p/${projectId}/c/${conversationId}` : '/';
+  const n = { id: uid(), kind, title, body, options: [], projectId, conversationId, turnId: null, responseId: null, url, status: 'unread', createdAt: now() };
   store.notifications.unshift(n);
   hub.notify(n);
   return n;
+}, { open: true, local: true });
+
+// Sets `status` on the notifications `matches` selects and tells the person's devices which changed
+// (server/src/notifications.js setStatus), unless the stand-in plays an older server.
+let statusFrames = true;
+function setStatus(status, matches) {
+  const changed = store.notifications.filter(matches);
+  for (const n of changed) n.status = status;
+  if (statusFrames) hub.notifyStatus(changed.map((n) => ({ id: n.id, status })));
+}
+
+route('POST', /^\/standin\/status-frames$/, async ({ req }) => {
+  statusFrames = (await readJson(req)).on !== false;
+  return { on: statusFrames };
 }, { open: true, local: true });
 
 function typeOf(name) {

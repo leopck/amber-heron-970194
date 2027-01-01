@@ -5,6 +5,7 @@ mod chat;
 mod devices;
 mod downloads;
 mod images;
+mod logging;
 mod metrics;
 mod pictures;
 mod shell;
@@ -31,6 +32,8 @@ enum Command {
     Tour(app::tour::TourOptions),
     #[cfg(debug_assertions)]
     OverlayLiveTest,
+    #[cfg(debug_assertions)]
+    ShellLiveTest(shell::live_test::Variant),
 }
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -92,6 +95,8 @@ struct Parsed {
     tour: TourArgs,
     #[cfg(debug_assertions)]
     overlay_live_test: bool,
+    #[cfg(debug_assertions)]
+    shell_live_test: Option<shell::live_test::Variant>,
 }
 
 fn parse_args(
@@ -99,7 +104,7 @@ fn parse_args(
     #[cfg_attr(not(debug_assertions), expect(unused_variables, reason = "only debug builds sign in at start"))] password: Option<String>,
 ) -> Result<Command, ArgsError> {
     let mut parsed = Parsed::default();
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().peekable();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--bench-scroll" => parsed.bench_scroll = true,
@@ -132,6 +137,14 @@ fn parse_args(
             }
             #[cfg(debug_assertions)]
             "--overlay-live-test" => parsed.overlay_live_test = true,
+            #[cfg(debug_assertions)]
+            "--shell-live-test" => {
+                let variant = match args.next_if(|word| word == "app-key") {
+                    Some(_) => shell::live_test::Variant::AppKey,
+                    None => shell::live_test::Variant::Plain,
+                };
+                parsed.shell_live_test = Some(variant);
+            }
             #[cfg(all(debug_assertions, feature = "window-pictures"))]
             "--tour" => parsed.tour.pictures = Some(app::tour::Pictures::Offscreen(path(args.next(), "--tour")?)),
             #[cfg(all(debug_assertions, feature = "window-pictures"))]
@@ -187,6 +200,10 @@ fn command(parsed: Parsed) -> Result<Command, ArgsError> {
     if parsed.overlay_live_test {
         return Ok(Command::OverlayLiveTest);
     }
+    #[cfg(debug_assertions)]
+    if let Some(variant) = parsed.shell_live_test {
+        return Ok(Command::ShellLiveTest(variant));
+    }
     Ok(match parsed {
         #[cfg(feature = "window-pictures")]
         Parsed { shell_pictures: Some(dir), .. } => Command::ShellPictures(dir),
@@ -202,6 +219,37 @@ fn start_password() -> Option<String> {
     if cfg!(debug_assertions) { std::env::var(PASSWORD_VARIABLE).ok() } else { None }
 }
 
+impl Command {
+    /// `--data-dir`, for the commands that keep data.
+    fn data_dir(&self) -> Option<&std::path::Path> {
+        match self {
+            Command::App(options) => options.data_dir.as_deref(),
+            #[cfg(all(debug_assertions, feature = "window-pictures"))]
+            Command::Tour(options) => Some(&options.data_dir),
+            _ => None,
+        }
+    }
+}
+
+/// One AgentHub per person and data folder. `Err` is the exit code of a second start, which hands over to the
+/// first and ends; when the check itself fails, the app starts anyway.
+fn claim_instance(data_dir: Option<&std::path::Path>) -> Result<Option<shell::single_instance::First>, ExitCode> {
+    match shell::single_instance::claim(data_dir) {
+        Ok(shell::single_instance::Instance::First(first)) => Ok(Some(first)),
+        Ok(shell::single_instance::Instance::Second(second)) => match second.hand_over() {
+            Ok(()) => Err(ExitCode::SUCCESS),
+            Err(e) => {
+                eprintln!("agenthub: {e}");
+                Err(ExitCode::from(1))
+            }
+        },
+        Err(e) => {
+            log::error!("{e}");
+            Ok(None)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let command = match parse_args(std::env::args().skip(1), start_password()) {
         Ok(c) => c,
@@ -210,17 +258,26 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Err(e) = logging::folder(command.data_dir()).and_then(|folder| logging::install(&folder)) {
+        eprintln!("agenthub: no log file: {e}");
+    }
     match command {
         Command::App(options) => {
+            let instance = match claim_instance(options.data_dir.as_deref()) {
+                Ok(instance) => instance,
+                Err(code) => return code,
+            };
             let application = gpui_platform::application();
             application.on_reopen(app::open_main_window);
-            application.run(move |cx| app::run(*options, cx));
+            application.run(move |cx| app::run(*options, instance, cx));
         }
         Command::BenchScroll(options) => gpui_platform::application().run(move |cx| bench::run(options, cx)),
         Command::BenchRemoteScreen { frames } => gpui_platform::application().run(move |cx| devices::bench::run(frames, cx)),
         Command::DevicePictures(dir) => gpui_platform::application().run(move |cx| devices::pictures::run(dir, cx)),
         #[cfg(debug_assertions)]
         Command::OverlayLiveTest => devices::live_test::start(),
+        #[cfg(debug_assertions)]
+        Command::ShellLiveTest(variant) => shell::live_test::start(variant),
         #[cfg(feature = "window-pictures")]
         Command::ShellPictures(dir) => {
             if let Err(e) = shell::pictures::run(&dir) {
@@ -277,5 +334,17 @@ mod tests {
         assert_eq!(options.sign_in.map(|s| s.password), Some("secret".to_owned()));
         let without = parse_args(["--sign-in", "http://127.0.0.1:9", "admin"].map(String::from), None);
         assert_eq!(without.err(), Some(ArgsError::NoPassword));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_shell_live_test_takes_an_optional_app_key_word() {
+        use shell::live_test::Variant;
+        assert!(matches!(parse(&["--shell-live-test"]), Ok(Command::ShellLiveTest(Variant::Plain))));
+        assert!(matches!(parse(&["--shell-live-test", "app-key"]), Ok(Command::ShellLiveTest(Variant::AppKey))));
+        assert!(
+            matches!(parse(&["--shell-live-test", "--data-dir", "/tmp/x"]), Ok(Command::ShellLiveTest(Variant::Plain))),
+            "a following flag is not taken for the variant"
+        );
     }
 }

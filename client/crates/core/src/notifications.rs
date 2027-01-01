@@ -108,6 +108,11 @@ impl Poller {
         self.wake.notify_one();
     }
 
+    /// Reads the list at once, link up or not: the frame only says that statuses changed, the list says which.
+    pub(crate) fn catch_up_now(&self) {
+        spawn_catch_up(self.http.clone(), self.store.clone(), self.events.clone());
+    }
+
     pub(crate) fn set_power_saving(&self, saving: bool) {
         if self.power_saving.swap(saving, Ordering::SeqCst) != saving {
             self.wake.notify_one();

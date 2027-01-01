@@ -181,6 +181,13 @@ impl Shell {
         self.signed_in.as_ref().map(|s| (s.library.clone(), s.list.clone(), s.page.clone()))
     }
 
+    /// The id of the conversation on screen: the Chats page is shown and has one open.
+    #[cfg(debug_assertions)]
+    pub fn shown_conversation(&self, cx: &App) -> Option<String> {
+        let parts = self.signed_in.as_ref().filter(|_| self.page == Page::Chats)?;
+        parts.page.read(cx).open_id().map(str::to_owned)
+    }
+
     /// Shows the Chats page on the conversation with this id.
     pub fn open_conversation(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(parts) = &self.signed_in else { return };

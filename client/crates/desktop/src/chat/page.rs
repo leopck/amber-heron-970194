@@ -199,7 +199,8 @@ impl ConversationPage {
         matches!(&self.opened, Opened::Conversation(c) if c.id == conversation)
     }
 
-    fn open_id(&self) -> Option<&str> {
+    /// The id of the conversation shown, if one is.
+    pub fn open_id(&self) -> Option<&str> {
         match &self.opened {
             Opened::Conversation(c) => Some(&c.id),
             _ => None,

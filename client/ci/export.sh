@@ -25,6 +25,7 @@ BINARY_FILES=(
   client/android/gradle/wrapper/gradle-wrapper.jar
   client/ci/standin/tile-0.jpg
   client/ci/standin/tile-1.jpg
+  client/packaging/macos/icon-512.png
   client/packaging/windows/agenthub.ico
 )
 # Private addresses the code and tests use as examples (the Android emulator's host, made-up servers).

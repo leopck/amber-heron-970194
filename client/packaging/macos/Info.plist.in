@@ -31,6 +31,13 @@
 	     (crates/desktop/src/shell/idle.rs switches the activation policy). -->
 	<key>LSUIElement</key>
 	<true/>
+	<!-- The House opens in a web view, which App Transport Security holds to https except for local addresses when
+	     this is set: the app allows plain http only for servers on a private network (shell/address.rs). -->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSSupportsAutomaticGraphicsSwitching</key>

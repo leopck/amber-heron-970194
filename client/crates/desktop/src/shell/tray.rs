@@ -137,6 +137,20 @@ pub fn show_unread(unread: u32, cx: &mut App) {
     cx.global_mut::<Tray>().shown_unread = unread;
 }
 
+/// Whether the icon is in the menu bar or notification area now, as the system reports it (for the live test).
+#[cfg(debug_assertions)]
+pub fn is_shown(cx: &App) -> bool {
+    let Some(tray) = cx.try_global::<Tray>() else { return false };
+    #[cfg(target_os = "macos")]
+    {
+        tray.icon.ns_status_item().is_some_and(|item| item.isVisible())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tray.icon.rect().is_some()
+    }
+}
+
 fn menu() -> Result<Menu, tray_icon::menu::Error> {
     let item = |action: TrayAction| MenuItem::with_id(action.id(), action.label(), true, None);
     let (open, assistant, stop, quit) =

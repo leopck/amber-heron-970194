@@ -62,9 +62,32 @@ pub fn alert_for_finished_turn(turn: &Turn, status: &Status) -> Option<Alert> {
     })
 }
 
-/// Whether one of the app's windows has the keyboard focus, i.e. the person is looking at AgentHub.
-fn app_in_front(cx: &App) -> bool {
-    cx.active_window().is_some()
+/// Whether the person is looking at AgentHub: one of its windows is in front.
+pub(super) fn app_in_front(cx: &App) -> bool {
+    cx.active_window().is_some() && platform_in_front()
+}
+
+/// gpui's active window on Windows is the thread's, which can stay set while another app is in front; the
+/// foreground window must be one of this process's.
+#[cfg(windows)]
+fn platform_in_front() -> bool {
+    use windows_sys::Win32::{
+        System::Threading::GetCurrentProcessId,
+        UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
+    };
+    let mut process = 0u32;
+    // SAFETY: plain queries; `process` is written by the call.
+    unsafe {
+        let foreground = GetForegroundWindow();
+        !foreground.is_null() && GetWindowThreadProcessId(foreground, &mut process) != 0 && process == GetCurrentProcessId()
+    }
+}
+
+/// gpui's active window on the Mac is NSApp's main window, which may stay set while another app is in front; the app
+/// itself must be the active one.
+#[cfg(target_os = "macos")]
+fn platform_in_front() -> bool {
+    objc2::MainThreadMarker::new().is_some_and(|main_thread| objc2_app_kit::NSApplication::sharedApplication(main_thread).isActive())
 }
 
 /// The alerts of the current sign-in.
@@ -97,16 +120,49 @@ pub fn arrived(notification: &Notification, cx: &mut App) {
     if !super::on_desktop(cx) {
         return;
     }
+    let decision = decide(notification, cx);
+    #[cfg(debug_assertions)]
+    DECISIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((notification.id.clone(), format!("{decision:?}")));
+    match decision {
+        Decision::Withdraw => notify::withdraw(&notification.id),
+        Decision::Show(alert) => notify::show(&alert),
+        Decision::InFront | Decision::Seen | Decision::NotShown => {}
+    }
+}
+
+/// What to do with a notification that arrived.
+#[derive(Debug)]
+enum Decision {
+    /// No longer unread: its alert goes.
+    Withdraw,
+    InFront,
+    /// Older than the sign-in, or alerted before.
+    Seen,
+    /// A kind or shape this app does not alert for.
+    NotShown,
+    Show(Alert),
+}
+
+fn decide(notification: &Notification, cx: &mut App) -> Decision {
     if !notification.status.is_unread() {
-        notify::withdraw(&notification.id);
-        return;
+        return Decision::Withdraw;
     }
-    if app_in_front(cx) || !first_news(notification, cx) {
-        return;
+    if app_in_front(cx) {
+        return Decision::InFront;
     }
-    if let Some(alert) = alert_for_notification(notification) {
-        notify::show(&alert);
+    if !first_news(notification, cx) {
+        return Decision::Seen;
     }
+    alert_for_notification(notification).map_or(Decision::NotShown, Decision::Show)
+}
+
+/// Every decision of this run by notification id, in order (for the live test).
+#[cfg(debug_assertions)]
+static DECISIONS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(debug_assertions)]
+pub fn decisions_for(id: &str) -> Vec<String> {
+    DECISIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter(|(d, _)| d == id).map(|(_, what)| what.clone()).collect()
 }
 
 pub fn turn_finished(turn: &Turn, status: &Status, cx: &mut App) {

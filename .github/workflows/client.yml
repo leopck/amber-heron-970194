@@ -146,7 +146,7 @@ jobs:
   windows-device:
     name: Windows device (desktop duplication, SendInput, hooks, UI Automation)
     runs-on: windows-2025
-    timeout-minutes: 40
+    timeout-minutes: 75
     defaults:
       run: { shell: pwsh, working-directory: client }
     steps:
@@ -181,6 +181,14 @@ jobs:
         timeout-minutes: 20
         env: { AGENTHUB_DEVICE_LIVE_TESTS: disposable-runner }
         run: cargo run -p agenthub -- --overlay-live-test
+      # Notifications, tray/menu bar, a second start, the House and start at sign-in on the real desktop
+      # (client/ci/shell-live-test.sh); its pictures go to $RUNNER_TEMP/pictures/shell, inside the uploaded folder.
+      - name: The app around the conversations on the real desktop
+        if: always()
+        timeout-minutes: 20
+        shell: bash
+        env: { AGENTHUB_DEVICE_LIVE_TESTS: disposable-runner }
+        run: ci/shell-live-test.sh
       - name: Screenshot
         if: always()
         run: |
@@ -401,7 +409,7 @@ jobs:
   macos-desktop:
     name: Mac desktop (ScreenCaptureKit, CGEvent, event tap, Accessibility)
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 75
     defaults:
       run: { shell: bash, working-directory: client }
     steps:
@@ -436,6 +444,14 @@ jobs:
         timeout-minutes: 20
         env: { AGENTHUB_DEVICE_LIVE_TESTS: disposable-runner }
         run: cargo run -p agenthub -- --overlay-live-test
+      # Notifications, tray/menu bar, a second start, the House and start at sign-in on the real desktop
+      # (client/ci/shell-live-test.sh); its pictures go to $RUNNER_TEMP/pictures/shell, inside the uploaded folder.
+      - name: The app around the conversations on the real desktop
+        if: always()
+        timeout-minutes: 20
+        shell: bash
+        env: { AGENTHUB_DEVICE_LIVE_TESTS: disposable-runner }
+        run: ci/shell-live-test.sh
       - name: Screenshot
         if: always()
         run: mkdir -p "$RUNNER_TEMP/pictures" && screencapture -x "$RUNNER_TEMP/pictures/desktop.png"
