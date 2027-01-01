@@ -260,8 +260,8 @@ impl Test {
                 .and_then(|granted| expect(granted, "the permission question was answered with no"));
             self.check("the system lets AgentHub show notifications (its own question, answered on the runner)", granted);
         }
-        let conversation = match first_conversation(client).await {
-            Ok(id) => id,
+        let (project, conversation) = match first_conversation(client).await {
+            Ok(found) => found,
             Err(e) => return self.check("the stand-in has a conversation", Err(e)),
         };
 
@@ -280,7 +280,7 @@ impl Test {
         };
         self.check("House news reaches the system", arrived);
 
-        let answered = self.finished_answer(client, &conversation, cx).await;
+        let answered = self.finished_answer(client, &project, cx).await;
         self.check("a finished answer reaches the system", answered);
         self.picture("notification-answer", cx).await;
 
@@ -328,10 +328,13 @@ impl Test {
         system::id_of(&answer.body).ok_or_else(|| "the stand-in's answer has no id".into())
     }
 
-    async fn finished_answer(&mut self, client: &Client, conversation: &str, cx: &mut AsyncApp) -> Result<(), String> {
+    /// Sends a message in a new conversation of `project` (a reply in the question's own conversation would answer
+    /// the question) and waits for its finished answer to reach the system.
+    async fn finished_answer(&mut self, client: &Client, project: &str, cx: &mut AsyncApp) -> Result<(), String> {
+        let other = client.create_conversation(project, Some("Live test")).await.map_err(|e| e.to_string())?;
         let account = client.accounts().await.map_err(|e| e.to_string())?.into_iter().next().ok_or("the stand-in has no account")?;
         let choice = AccountChoice { account: account.id, model: None, effort: None };
-        let turn = client.send(conversation, "chunks=3 delay=50", &[choice], &[]).await.map_err(|e| e.to_string())?;
+        let turn = client.send(&other.id, "chunks=3 delay=50", &[choice], &[]).await.map_err(|e| e.to_string())?;
         wait_delivered(&turn.id, cx).await
     }
 
@@ -358,21 +361,19 @@ impl Test {
             Ok(other) => other,
             Err(e) => return self.check("a second device signs in", Err(e)),
         };
-        // Read elsewhere after the alert: withdrawn once the app catches up (the server sends no frame for a status).
+        // Read elsewhere after the alert: the server tells the person's devices (`notification.status`) and the alert
+        // goes at once. (A server without that frame gets the same at the next catch-up, core's other path.)
         let withdrawn = match self.notify(serde_json::json!({"title": "Read elsewhere", "body": "Answered on the phone"})) {
             Ok(id) => match wait_delivered(&id, cx).await {
                 Ok(()) => match other.read_notification(&id).await {
-                    Ok(()) => {
-                        let reconnected = reconnect(client, cx).await;
-                        reconnected.and(wait_until(cx, WAIT, |_| !is_delivered(&id)).await)
-                    }
+                    Ok(()) => wait_until(cx, WAIT, |_| !is_delivered(&id)).await,
                     Err(e) => Err(e.to_string()),
                 },
                 Err(e) => Err(e),
             },
             Err(e) => Err(e),
         };
-        self.check("an alert read on another device is withdrawn at the next catch-up", withdrawn);
+        self.check("an alert read on another device is withdrawn at once", withdrawn);
         // Read elsewhere before the app heard of it: no alert at all.
         cx.update(|_| client.set_device_connection(false));
         let quiet = match self.notify(serde_json::json!({"title": "Already read", "body": "Read on the phone first"})) {
@@ -529,10 +530,11 @@ fn close_windows(cx: &mut AsyncApp) {
     });
 }
 
-async fn first_conversation(client: &Client) -> Result<String, String> {
+/// The project and id of a conversation of the stand-in's.
+async fn first_conversation(client: &Client) -> Result<(String, String), String> {
     for project in client.projects().await.map_err(|e| e.to_string())? {
         if let Some(conversation) = client.conversations(&project.id).await.map_err(|e| e.to_string())?.into_iter().next() {
-            return Ok(conversation.id);
+            return Ok((project.id, conversation.id));
         }
     }
     Err("the stand-in has no conversation".into())

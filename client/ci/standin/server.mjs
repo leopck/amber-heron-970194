@@ -274,6 +274,8 @@ route('POST', /^\/api\/conversations\/([^/]+)\/turns$/, async ({ req, res, m }) 
   const { prompt = '', attachmentIds = [] } = await readJson(req);
   if (typeof prompt !== 'string' || (!prompt.trim() && !attachmentIds.length)) throw new HttpError(400, 'A message or file is required');
   const turn = newTurn(store, c.id, prompt.trim() || 'Please review the attached files.', { attachmentIds });
+  // As the real server (orchestrator.js resolveConversation): a reply answers the conversation's pending questions.
+  setStatus('answered', (n) => n.conversationId === c.id && (n.status === 'unread' || n.status === 'read'));
   startAnswer(turn);
   json(res, 201, { ...turn, queued: false });
 });
@@ -328,10 +330,15 @@ route('GET', /^\/api\/notifications$/, ({ url }) => {
   const limit = Math.min(Math.max(Number(url.searchParams.get('limit')) || 50, 1), 200);
   return { items: store.notifications.filter((n) => all || n.status === 'unread').slice(0, limit), unread: unread(store) };
 });
-route('POST', /^\/api\/notifications\/read-all$/, () => { for (const n of store.notifications) if (n.status === 'unread') n.status = 'read'; return { ok: true }; });
+route('POST', /^\/api\/notifications\/read-all$/, () => {
+  setStatus('read', (n) => n.status === 'unread');
+  return { ok: true };
+});
 route('POST', /^\/api\/notifications\/([^/]+)\/(read|dismiss)$/, ({ m }) => {
   const n = store.notifications.find((x) => x.id === m[1]);
-  if (n) n.status = m[2] === 'read' ? 'read' : 'dismissed';
+  // As the real server: read only from unread, dismissed from anything else; either tells the person's devices.
+  if (m[2] === 'read') setStatus('read', (x) => x === n && x.status === 'unread');
+  else setStatus('dismissed', (x) => x === n && x.status !== 'dismissed');
   return { ok: !!n, unread: unread(store) };
 });
 route('GET', /^\/api\/devices$/, () => hub.devices());
@@ -366,6 +373,14 @@ route('POST', /^\/standin\/notify$/, async ({ req }) => {
   hub.notify(n);
   return n;
 }, { open: true, local: true });
+
+// Sets `status` on the notifications `matches` selects and tells the person's devices which changed
+// (server/src/notifications.js setStatus).
+function setStatus(status, matches) {
+  const changed = store.notifications.filter(matches);
+  for (const n of changed) n.status = status;
+  hub.notifyStatus(changed.map((n) => ({ id: n.id, status })));
+}
 
 function typeOf(name) {
   const ext = path.extname(name).toLowerCase();

@@ -953,3 +953,48 @@ async fn a_running_turn_read_from_the_store_is_never_older_than_its_live_events(
     assert!(answer_text(&page.turns[0]).starts_with(&answer_text(&live)));
     client.cancel(&turn.id).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_notification_read_on_another_device_turns_read_here_at_once() {
+    let server = Server::start();
+    let online = |e: &Event| {
+        matches!(e, Event::Connection(agenthub_core::ConnectionState::Online)).then_some(())
+    };
+    let (here, here_events, _) = client(&server, "here", device("core-test-here", "Here"));
+    sign_in(&here).await;
+    here_events.wait_for("this device's socket", TURN_TIMEOUT, online);
+    let (other, other_events, _) = client(&server, "other", device("core-test-other", "Other"));
+    sign_in(&other).await;
+    other_events.wait_for("the other device's socket", TURN_TIMEOUT, online);
+
+    let project = here.create_project("Elsewhere").await.unwrap();
+    let conversation = here.create_conversation(&project.id, None).await.unwrap();
+    here.send(&conversation.id, "chunks=2 delay=5 e2e:question", &[], &[])
+        .await
+        .unwrap();
+    let question = here_events.wait_for("the question", TURN_TIMEOUT, |e| match e {
+        Event::Notification(n)
+            if n.conversation_id.as_deref() == Some(conversation.id.as_str()) =>
+        {
+            Some(n.clone())
+        }
+        _ => None,
+    });
+    assert_eq!(question.status, NotificationStatus::Unread);
+
+    // Read on the other device: this one hears it over its open link, not at its next reconnect.
+    other.read_notification(&question.id).await.unwrap();
+    let status = here_events.wait_for(
+        "the read status from the other device",
+        Duration::from_secs(5),
+        |e| match e {
+            Event::Notification(n)
+                if n.id == question.id && n.status != NotificationStatus::Unread =>
+            {
+                Some(n.status.clone())
+            }
+            _ => None,
+        },
+    );
+    assert_eq!(status, NotificationStatus::Read);
+}

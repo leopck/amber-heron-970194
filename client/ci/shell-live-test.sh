@@ -16,7 +16,8 @@ cd "$client_dir"
 work="${RUNNER_TEMP:-$(mktemp -d)}"
 export AGENTHUB_LIVE_PICTURES="${AGENTHUB_LIVE_PICTURES:-$work/pictures/shell}"
 export STANDIN_PORT=47810
-export AGENTHUB_LIVE_SERVER="http://127.0.0.1:$STANDIN_PORT/"
+standin_url="http://127.0.0.1:$STANDIN_PORT"
+export AGENTHUB_LIVE_SERVER="$standin_url/"
 app_key="live-test-app-key-$RANDOM$RANDOM$RANDOM"
 standin_pid=""
 clicker_pid=""
@@ -46,9 +47,8 @@ start_standin() {
   node ci/standin/server.mjs >"$work/standin-$1.log" 2>&1 &
   standin_pid=$!
   for _ in $(seq 100); do
-    curl -sf "$AGENTHUB_LIVE_SERVER/api/health" >/dev/null 2>&1 && return
-    # With the browser check on, every request without the key gets 403: the stand-in is up all the same.
-    [ "$(curl -s -o /dev/null -w '%{http_code}' "$AGENTHUB_LIVE_SERVER/api/health")" = 403 ] && return
+    # 200, or 403 with the browser check on (every request without the key gets it): the stand-in is up.
+    case "$(curl -s -o /dev/null -w '%{http_code}' "$standin_url/api/health")" in 200 | 403) return ;; esac
     sleep 0.1
   done
   echo "the stand-in did not start:" >&2
@@ -72,10 +72,12 @@ tell application "System Events"
   repeat with processName in {"NotificationCenter", "UserNotificationCenter"}
     if exists process processName then
       tell process processName
-        repeat with candidate in (entire contents of every window)
-          try
-            if (class of candidate is button) and (name of candidate is in {"Allow", "Allow Notifications"}) then click candidate
-          end try
+        repeat with theWindow in windows
+          repeat with candidate in (entire contents of theWindow)
+            try
+              if (class of candidate is button) and (name of candidate is in {"Allow", "Allow Notifications"}) then click candidate
+            end try
+          end repeat
         end repeat
       end tell
     end if

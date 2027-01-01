@@ -52,14 +52,15 @@ sed -e "s/@VERSION@/$version/g" -e "s/@BUNDLE_ID@/$bundle_id/g" "$here/Info.plis
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 printf 'APPL????' >"$app/Contents/PkgInfo"
 
-# The icon of the website (web/public/icon-512.png) at every size the Finder and the Dock ask for.
+# The app's icon (a copy of the website's web/public/icon-512.png, kept in this folder so the public client repository
+# has it too) at every size the Finder and the Dock ask for.
 iconset="$(mktemp -d)/AgentHub.iconset"
 mkdir -p "$iconset"
 for size in 16 32 128 256 512; do
-  sips -z "$size" "$size" "$repo_dir/web/public/icon-512.png" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+  sips -z "$size" "$size" "$here/icon-512.png" --out "$iconset/icon_${size}x${size}.png" >/dev/null
   double=$((size * 2))
   if [[ $double -le 512 ]]; then
-    sips -z "$double" "$double" "$repo_dir/web/public/icon-512.png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+    sips -z "$double" "$double" "$here/icon-512.png" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
   fi
 done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/AgentHub.icns"

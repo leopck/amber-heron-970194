@@ -233,6 +233,8 @@ impl Client {
             config.notification_poll,
         );
         let _ = poller_slot.set(poller.clone());
+        let reader = poller.clone();
+        socket.on_notifications_changed(Arc::new(move || reader.catch_up_now()));
         runtime.spawn(poller.clone().run());
         let live = Arc::new(LiveContext {
             http,
