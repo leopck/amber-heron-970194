@@ -69,11 +69,12 @@ fn second_start_command() -> Result<Command, String> {
     Ok(Command::new(std::env::current_exe().map_err(|e| e.to_string())?))
 }
 
-/// How many AgentHub processes with this app's bundle identifier run now (the Mac).
+/// How many AgentHub processes run now, as the system lists processes (the Mac). LaunchServices' own list of
+/// running apps is not used: it is updated asynchronously and once missed this very process.
 #[cfg(target_os = "macos")]
-pub fn running_instances() -> usize {
-    let Some(bundle_id) = objc2_foundation::NSBundle::mainBundle().bundleIdentifier() else { return 1 };
-    objc2_app_kit::NSRunningApplication::runningApplicationsWithBundleIdentifier(&bundle_id).count()
+pub fn running_instances() -> Result<usize, String> {
+    let output = Command::new("/usr/bin/pgrep").args(["-x", "AgentHub"]).output().map_err(|e| format!("pgrep: {e}"))?;
+    Ok(String::from_utf8_lossy(&output.stdout).lines().count())
 }
 
 /// An answer of the stand-in.

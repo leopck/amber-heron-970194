@@ -283,8 +283,8 @@ impl Test {
         self.check("after a second start there is exactly one window", one_window);
         #[cfg(target_os = "macos")]
         {
-            let instances = system::running_instances();
-            self.check("after a second start one AgentHub runs", expect(instances == 1, &format!("{instances} run")));
+            let instances = system::running_instances().and_then(|n| expect(n == 1, &format!("{n} AgentHub processes run")));
+            self.check("after a second start one AgentHub runs", instances);
         }
         self.picture("background-second-start", cx).await;
         close_windows(cx);
@@ -434,9 +434,12 @@ impl Test {
         self.check("an alert read on another device is withdrawn at once", withdrawn);
         let caught_up = self.withdrawn_at_catch_up(client, &other, cx).await;
         self.check("with a server that sends no status frame, it is withdrawn at the next catch-up", caught_up);
-        // Read elsewhere before the app heard of it: no alert at all.
-        cx.update(|_| client.set_device_connection(false));
-        let quiet = match self.question("Already read", "Read on the phone first") {
+        // Read elsewhere before the app heard of it: no alert at all. The app is off the live connection first (and
+        // past the look it takes at notifications when the connection drops), so it can only learn of it at the catch-up.
+        client.set_device_connection(false);
+        let offline = wait_until(cx, WAIT, |cx| Session::connection(cx) != Some(ConnectionState::Online)).await;
+        cx.background_executor().timer(QUIET).await;
+        let quiet = match offline.and_then(|()| self.question("Already read", "Read on the phone first")) {
             Ok(id) => match other.read_notification(&id).await {
                 Ok(()) => {
                     let reconnected = reconnect(client, cx).await;
