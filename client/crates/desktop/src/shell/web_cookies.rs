@@ -56,6 +56,8 @@ pub fn find(webview: &WebView, name: &str, domain: &str, done: impl FnOnce(Optio
     unsafe { store_of(webview).getAllCookies(&block) };
 }
 
+/// The cookie WebKit stores. `Secure` and `HttpOnly` are flags: present means set, whatever their value, so a cookie
+/// for a plain-http server (a home network address) must not carry `Secure` at all, or it is never sent there.
 fn to_ns_cookie(cookie: &WebCookie) -> Option<Retained<NSHTTPCookie>> {
     let (name, value, path, domain) = (
         NSString::from_str(&cookie.name),
@@ -63,14 +65,51 @@ fn to_ns_cookie(cookie: &WebCookie) -> Option<Retained<NSHTTPCookie>> {
         NSString::from_str(&cookie.path),
         NSString::from_str(&cookie.domain),
     );
-    let secure: &NSString = if cookie.secure { ns_string!("TRUE") } else { ns_string!("FALSE") };
-    let http_only: &NSString = if cookie.http_only { ns_string!("TRUE") } else { ns_string!("FALSE") };
+    let yes: &NSString = ns_string!("TRUE");
     // SAFETY: the property keys are immutable Foundation constants.
-    let keys: [&NSHTTPCookiePropertyKey; 6] = unsafe {
-        [NSHTTPCookieName, NSHTTPCookieValue, NSHTTPCookiePath, NSHTTPCookieDomain, NSHTTPCookieSecure, ns_string!("HttpOnly")]
-    };
-    let values: [&AnyObject; 6] = [&name, &value, &path, &domain, secure, http_only];
+    let mut keys: Vec<&NSHTTPCookiePropertyKey> = unsafe { vec![NSHTTPCookieName, NSHTTPCookieValue, NSHTTPCookiePath, NSHTTPCookieDomain] };
+    let mut values: Vec<&AnyObject> = vec![&name, &value, &path, &domain];
+    if cookie.secure {
+        // SAFETY: as above.
+        keys.push(unsafe { NSHTTPCookieSecure });
+        values.push(yes);
+    }
+    if cookie.http_only {
+        keys.push(ns_string!("HttpOnly"));
+        values.push(yes);
+    }
     let properties = NSDictionary::from_slices(&keys, &values);
     // SAFETY: the dictionary maps cookie property keys to strings, as the method expects.
     unsafe { NSHTTPCookie::cookieWithProperties(&properties) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cookie(secure: bool) -> WebCookie {
+        WebCookie {
+            name: "ah_session".into(),
+            value: "abc".into(),
+            domain: "192.168.77.20".into(),
+            path: "/".into(),
+            secure,
+            http_only: true,
+        }
+    }
+
+    #[test]
+    fn a_cookie_for_a_plain_http_server_is_not_marked_secure() {
+        let built = to_ns_cookie(&cookie(false)).expect("a valid cookie");
+        assert!(!built.isSecure(), "WebKit would never send it over http");
+        assert!(built.isHTTPOnly());
+        assert_eq!(built.domain().to_string(), "192.168.77.20");
+        assert_eq!(built.path().to_string(), "/");
+        assert_eq!(built.value().to_string(), "abc");
+    }
+
+    #[test]
+    fn a_cookie_for_an_https_server_stays_secure() {
+        assert!(to_ns_cookie(&cookie(true)).expect("a valid cookie").isSecure());
+    }
 }

@@ -1,7 +1,13 @@
 //! Toast notifications. An app without a package needs an AppUserModelID that Windows knows: the app registers
 //! one under HKEY_CURRENT_USER\Software\Classes\AppUserModelId with its display name and uses it for its process.
+//!
+//! Toasts are shown and withdrawn on a thread of their own: the calls cross into another process, and on the UI thread
+//! COM then runs the window's message loop while gpui holds the app, which fails every frame until they return.
 
-use std::{collections::VecDeque, sync::Mutex};
+use std::{
+    collections::VecDeque,
+    sync::{Mutex, OnceLock, mpsc},
+};
 
 use windows::{
     Data::Xml::Dom::XmlDocument,
@@ -45,7 +51,52 @@ pub fn install(clicks: async_channel::Sender<Target>) -> Result<(), NotifyError>
     Ok(())
 }
 
+/// What the toast thread does.
+enum Job {
+    Show(Alert),
+    Withdraw(String),
+}
+
+/// The toast thread, started on first use; it lives as long as the app.
+fn toast_thread() -> &'static Mutex<mpsc::Sender<Job>> {
+    static THREAD: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
+    THREAD.get_or_init(|| {
+        let (sender, receiver) = mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("agenthub-toasts".into())
+            .spawn(move || {
+                // SAFETY: initialises the Windows Runtime for this thread once, before any toast call.
+                if let Err(e) = unsafe { windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED) } {
+                    log::error!("toasts: initialising the Windows Runtime: {e}");
+                }
+                for job in receiver {
+                    let result = match job {
+                        Job::Show(alert) => show_now(&alert),
+                        Job::Withdraw(id) => withdraw_now(&id),
+                    };
+                    if let Err(e) = result {
+                        log::error!("{e}");
+                    }
+                }
+            })
+            .expect("a thread can be started");
+        Mutex::new(sender)
+    })
+}
+
+fn send(job: Job) -> Result<(), NotifyError> {
+    toast_thread().lock().unwrap_or_else(|e| e.into_inner()).send(job).map_err(|_| NotifyError("the toast thread has ended".into()))
+}
+
 pub fn show(alert: &Alert) -> Result<(), NotifyError> {
+    send(Job::Show(alert.clone()))
+}
+
+pub fn withdraw(id: &str) -> Result<(), NotifyError> {
+    send(Job::Withdraw(id.to_owned()))
+}
+
+fn show_now(alert: &Alert) -> Result<(), NotifyError> {
     let document = XmlDocument::new().map_err(|e| error("creating the toast", e))?;
     document.LoadXml(&HSTRING::from(toast_xml(alert))).map_err(|e| error("writing the toast", e))?;
     let toast = ToastNotification::CreateToastNotification(&document).map_err(|e| error("creating the toast", e))?;
@@ -67,7 +118,7 @@ pub fn show(alert: &Alert) -> Result<(), NotifyError> {
     Ok(())
 }
 
-pub fn withdraw(id: &str) -> Result<(), NotifyError> {
+fn withdraw_now(id: &str) -> Result<(), NotifyError> {
     ToastNotificationManager::History()
         .and_then(|history| history.RemoveGroupedTagWithId(&HSTRING::from(tag(id)), &HSTRING::from(GROUP), &HSTRING::from(APP_ID)))
         .map_err(|e| error("withdrawing the toast", e))

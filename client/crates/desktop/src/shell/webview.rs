@@ -10,6 +10,7 @@ use gpui::{
     TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, div, prelude::FluentBuilder, px,
 };
 use gpui_component::button::Button;
+use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle};
 use url::Url;
 #[cfg(not(target_os = "macos"))]
 use wry::cookie::Cookie;
@@ -70,6 +71,8 @@ pub enum WebEvent {
 }
 
 enum Content {
+    /// The window is open; its web view is being made.
+    Opening,
     /// `laid_out`: the viewport and top inset the web view was last placed for.
     Shown { webview: WebView, laid_out: Option<(Size<Pixels>, Pixels)> },
     Failed(SharedString),
@@ -225,14 +228,6 @@ pub fn open(
         ..Default::default()
     };
     let opened = cx.open_window(options, move |window, cx| {
-        let loader = sender.clone();
-        let content = match build(&spec, sender, window) {
-            Ok(webview) => {
-                start_loading(&webview, &spec, loader);
-                Content::Shown { webview, laid_out: None }
-            }
-            Err(e) => Content::Failed(format!("The page cannot be shown: {e}").into()),
-        };
         cx.new(|cx: &mut Context<WebWindow>| {
             cx.on_release(|_, cx| on_closed(cx)).detach();
             cx.spawn_in(window, async move |this, cx| {
@@ -249,16 +244,54 @@ pub fn open(
                 }
             })
             .detach();
-            WebWindow { content, challenge: Challenge::None }
+            WebWindow { content: Content::Opening, challenge: Challenge::None }
         })
     });
-    cx.spawn(async move |_: &mut AsyncApp| match opened.await {
-        Ok(handle) => Some(handle),
-        Err(e) => {
-            log::error!("opening the window {title}: {e}");
-            None
-        }
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let handle = match opened.await {
+            Ok(handle) => handle,
+            Err(e) => {
+                log::error!("opening the window {title}: {e}");
+                return None;
+            }
+        };
+        // The web view is made while gpui does not hold the app: WebView2 runs the window's message loop while it
+        // starts, and every frame gpui tried meanwhile failed ("already borrowed") until it returned.
+        let (parent, viewport) = handle.update(cx, |_, window, _| (Parent::of(window), window.viewport_size())).ok()?;
+        let content = match parent.ok_or("the window has no native handle").map_err(String::from).and_then(|parent| {
+            build(&spec, sender.clone(), &parent, viewport).map_err(|e| e.to_string())
+        }) {
+            Ok(webview) => {
+                start_loading(&webview, &spec, sender);
+                Content::Shown { webview, laid_out: None }
+            }
+            Err(e) => Content::Failed(format!("The page cannot be shown: {e}").into()),
+        };
+        handle
+            .update(cx, |this, _, cx| {
+                this.content = content;
+                cx.notify();
+            })
+            .ok()?;
+        Some(handle)
     })
+}
+
+/// The native window a web view is made in, taken from a gpui window and used after gpui let go of the app.
+struct Parent(RawWindowHandle);
+
+impl Parent {
+    fn of(window: &Window) -> Option<Self> {
+        HasWindowHandle::window_handle(window).ok().map(|handle| Self(handle.as_raw()))
+    }
+}
+
+impl HasWindowHandle for Parent {
+    fn window_handle(&self) -> Result<raw_window_handle::WindowHandle<'_>, HandleError> {
+        // SAFETY: the handle belongs to a window that is open while the web view is made (on the UI thread, before
+        // the window can close) and the web view lives inside that window.
+        Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(self.0) })
+    }
 }
 
 /// Where a link the view may not show goes, if anywhere.
@@ -266,7 +299,7 @@ fn outside_request(url: Url, outside: Outside) -> Option<Request> {
     (outside == Outside::Browser && matches!(url.scheme(), "http" | "https" | "mailto")).then_some(Request::Browser(url))
 }
 
-fn build(spec: &WebWindowSpec, sender: async_channel::Sender<Request>, window: &Window) -> wry::Result<WebView> {
+fn build(spec: &WebWindowSpec, sender: async_channel::Sender<Request>, parent: &Parent, viewport: Size<Pixels>) -> wry::Result<WebView> {
     let (navigation, new_window, loaded, titles) = (sender.clone(), sender.clone(), sender.clone(), sender);
     let (allowed_navigation, allowed_new_window, allowed_loaded) = (spec.allowed.clone(), spec.allowed.clone(), spec.allowed.clone());
     let outside = spec.outside;
@@ -308,8 +341,8 @@ fn build(spec: &WebWindowSpec, sender: async_channel::Sender<Request>, window: &
         .with_document_title_changed_handler(move |title| {
             let _ = titles.try_send(Request::Title(title));
         })
-        .with_bounds(page_area(window.viewport_size(), px(0.)));
-    let webview = with_profile(builder, spec.profile).build_as_child(window)?;
+        .with_bounds(page_area(viewport, px(0.)));
+    let webview = with_profile(builder, spec.profile).build_as_child(parent)?;
     // Without the handler the page could be clicked past a certificate error: then the page is not opened at all.
     #[cfg(windows)]
     refuse_certificate_errors(&webview).map_err(|e| wry::Error::WebView2Error(webview2_com::Error::WindowsError(e)))?;
@@ -422,6 +455,7 @@ impl Render for WebWindow {
                     )
                 })
             }
+            Content::Opening => div().size_full().bg(t.bg),
             Content::Failed(message) => div()
                 .size_full()
                 .flex()

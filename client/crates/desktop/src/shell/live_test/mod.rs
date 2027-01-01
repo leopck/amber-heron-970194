@@ -165,6 +165,8 @@ struct Test {
     checks: Vec<Check>,
     /// What must never reach the log file, by what it is: the password, keys, cookies, texts the test sent.
     secrets: Vec<(&'static str, String)>,
+    /// The conversation the test's questions belong to (a question without one raises no alert: nothing to open).
+    conversation: String,
 }
 
 impl Test {
@@ -180,6 +182,7 @@ impl Test {
             pictures,
             checks: Vec::new(),
             secrets: Vec::new(),
+            conversation: String::new(),
         })
     }
 
@@ -305,6 +308,7 @@ impl Test {
             Ok(found) => found,
             Err(e) => return self.check("the stand-in has a conversation", Err(e)),
         };
+        self.conversation = conversation.clone();
 
         let question = self.notify(serde_json::json!({"title": "Garden planner", "body": "Raised bed or pots?", "conversationId": conversation}));
         let arrived = match &question {
@@ -360,6 +364,12 @@ impl Test {
         self.read_elsewhere(client, cx).await;
     }
 
+    /// Posts a question in the test's conversation; returns its id.
+    fn question(&mut self, title: &str, body: &str) -> Result<String, String> {
+        let conversation = self.conversation.clone();
+        self.notify(serde_json::json!({"title": title, "body": body, "conversationId": conversation}))
+    }
+
     /// Posts a notification through the stand-in's test route; returns its id.
     fn notify(&mut self, body: serde_json::Value) -> Result<String, String> {
         for field in ["title", "body"] {
@@ -390,7 +400,7 @@ impl Test {
         cx.update(crate::app::open_main_window);
         let front = wait_until(cx, WAIT, |cx| cx.active_window().is_some()).await;
         let outcome = match front {
-            Ok(()) => match self.notify(serde_json::json!({"title": "While in front", "body": "Seen in the app"})) {
+            Ok(()) => match self.question("While in front", "Seen in the app") {
                 Ok(id) => {
                     cx.background_executor().timer(QUIET).await;
                     expect(shown_count(&id) == 0, "an alert was raised although AgentHub was in front")
@@ -411,10 +421,10 @@ impl Test {
         };
         // Read elsewhere after the alert: the server tells the person's devices (`notification.status`) and the alert
         // goes at once. (A server without that frame gets the same at the next catch-up, core's other path.)
-        let withdrawn = match self.notify(serde_json::json!({"title": "Read elsewhere", "body": "Answered on the phone"})) {
+        let withdrawn = match self.question("Read elsewhere", "Answered on the phone") {
             Ok(id) => match wait_delivered(&id, cx).await {
                 Ok(()) => match other.read_notification(&id).await {
-                    Ok(()) => wait_until(cx, WAIT, |_| !is_delivered(&id)).await,
+                    Ok(()) => wait_outside(cx, WAIT, || !is_delivered(&id)).await,
                     Err(e) => Err(e.to_string()),
                 },
                 Err(e) => Err(e),
@@ -426,7 +436,7 @@ impl Test {
         self.check("with a server that sends no status frame, it is withdrawn at the next catch-up", caught_up);
         // Read elsewhere before the app heard of it: no alert at all.
         cx.update(|_| client.set_device_connection(false));
-        let quiet = match self.notify(serde_json::json!({"title": "Already read", "body": "Read on the phone first"})) {
+        let quiet = match self.question("Already read", "Read on the phone first") {
             Ok(id) => match other.read_notification(&id).await {
                 Ok(()) => {
                     let reconnected = reconnect(client, cx).await;
@@ -444,13 +454,13 @@ impl Test {
     async fn withdrawn_at_catch_up(&mut self, client: &Client, other: &Client, cx: &mut AsyncApp) -> Result<(), String> {
         self.status_frames(false)?;
         let outcome = async {
-            let id = self.notify(serde_json::json!({"title": "Read elsewhere, older server", "body": "Answered on the phone"}))?;
+            let id = self.question("Read elsewhere, older server", "Answered on the phone")?;
             wait_delivered(&id, cx).await?;
             other.read_notification(&id).await.map_err(|e| e.to_string())?;
             cx.background_executor().timer(QUIET).await;
             expect(is_delivered(&id), "withdrawn without a status frame, so the test does not play an older server")?;
             reconnect(client, cx).await?;
-            wait_until(cx, WAIT, |_| !is_delivered(&id)).await
+            wait_outside(cx, WAIT, || !is_delivered(&id)).await
         }
         .await;
         self.status_frames(true)?;
@@ -486,13 +496,22 @@ impl Test {
 
     async fn house(&mut self, client: &Client, cx: &mut AsyncApp) {
         let caught = cx.update(webview::catch_browser_requests);
+        let watch = UiWatch::start(cx);
+        let started = Instant::now();
         cx.update(house::open);
         let window = wait_for_house(cx).await;
         let signed_in = match &window {
             Ok(window) => wait_for_text(*window, "Signed in.", cx).await,
             Err(e) => Err(e.clone()),
         };
+        let opened_in = started.elapsed();
+        let longest_stall = watch.stop();
+        println!("the House showed its page after {opened_in:?}; the app's longest stall meanwhile: {longest_stall:?}");
         self.check("the House opens in its own window, signed in", signed_in);
+        self.check(
+            "the app stays responsive while the House opens (no stall over 0.5 s)",
+            expect(longest_stall <= MAX_STALL, &format!("it stalled for {longest_stall:?} (the House took {opened_in:?})")),
+        );
         self.picture("house-signed-in", cx).await;
 
         let outside = match &window {
@@ -609,6 +628,56 @@ fn app_windows(cx: &App) -> usize {
     cx.windows().into_iter().filter(|w| is_app_window(*w)).count()
 }
 
+/// The longest the app's UI thread may be busy while a window opens.
+const MAX_STALL: Duration = Duration::from_millis(500);
+/// How often [`UiWatch`] looks.
+const TICK: Duration = Duration::from_millis(50);
+
+/// Measures the longest gap between ticks of a task on the UI thread: how long the app could not react.
+struct UiWatch {
+    running: std::rc::Rc<std::cell::Cell<bool>>,
+    longest: std::rc::Rc<std::cell::Cell<Duration>>,
+}
+
+impl UiWatch {
+    fn start(cx: &mut AsyncApp) -> Self {
+        let running = std::rc::Rc::new(std::cell::Cell::new(true));
+        let longest = std::rc::Rc::new(std::cell::Cell::new(Duration::ZERO));
+        let (still, worst) = (running.clone(), longest.clone());
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let mut last = Instant::now();
+            while still.get() {
+                cx.background_executor().timer(TICK).await;
+                let gap = last.elapsed().saturating_sub(TICK);
+                worst.set(worst.get().max(gap));
+                last = Instant::now();
+            }
+        })
+        .detach();
+        Self { running, longest }
+    }
+
+    fn stop(self) -> Duration {
+        self.running.set(false);
+        self.longest.get()
+    }
+}
+
+/// Waits until `done` holds, asking it without holding the app: for questions to the system that may run the
+/// window's message loop (COM on Windows), which must not happen while gpui holds the app.
+async fn wait_outside(cx: &mut AsyncApp, limit: Duration, mut done: impl FnMut() -> bool) -> Result<(), String> {
+    let started = Instant::now();
+    loop {
+        if done() {
+            return Ok(());
+        }
+        if started.elapsed() > limit {
+            return Err(format!("not within {limit:?}"));
+        }
+        cx.background_executor().timer(POLL).await;
+    }
+}
+
 fn close_windows(cx: &mut AsyncApp) {
     cx.update(|cx| {
         for window in cx.windows().into_iter().filter(|w| is_app_window(*w)) {
@@ -632,7 +701,7 @@ fn is_delivered(id: &str) -> bool {
 }
 
 async fn wait_delivered(id: &str, cx: &mut AsyncApp) -> Result<(), String> {
-    wait_until(cx, WAIT, |_| is_delivered(id)).await.map_err(|e| {
+    wait_outside(cx, WAIT, || is_delivered(id)).await.map_err(|e| {
         let handed = shown_count(id) > 0;
         let decisions = notifications::decisions_for(id);
         let held = notify::delivered(WAIT).map(|all| all.len());

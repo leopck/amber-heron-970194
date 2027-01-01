@@ -98,6 +98,12 @@ fn is_logged(level: Level, target: &str) -> bool {
     level <= Level::Warn || (level == Level::Info && target == CONNECTION_TARGET)
 }
 
+/// gpui's warnings about fonts it looks for and does not need at start (a probe font that is never installed,
+/// duplicate system fonts): debug-level news that would open every log file.
+fn is_font_noise(level: Level, target: &str, message: &str) -> bool {
+    level == Level::Warn && target.starts_with("gpui") && target.ends_with("text_system") && message.contains("font")
+}
+
 struct FileLogger {
     sink: LogSink,
 }
@@ -111,11 +117,11 @@ impl Log for FileLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        let line = format_line(record.level(), record.target(), &record.args().to_string());
-        if cfg!(debug_assertions) {
-            eprint!("{line}");
+        let message = record.args().to_string();
+        if is_font_noise(record.level(), record.target(), &message) {
+            return;
         }
-        self.sink.send(line);
+        self.sink.send(format_line(record.level(), record.target(), &message));
     }
 
     fn flush(&self) {
@@ -123,12 +129,24 @@ impl Log for FileLogger {
     }
 }
 
+/// A line of the file: when, and what (level, app version, module, message), kept apart so repeats of the same
+/// thing can be told apart from their times.
+struct LogLine {
+    time: String,
+    body: String,
+}
+
+impl LogLine {
+    fn text(&self) -> String {
+        format!("{} {}\n", self.time, self.body)
+    }
+}
+
 /// One line: UTC time, level, app version, module, and the redacted message on a single line.
-fn format_line(level: Level, target: &str, message: &str) -> String {
+fn format_line(level: Level, target: &str, message: &str) -> LogLine {
     let now = time::OffsetDateTime::now_utc();
-    let message = redact(message).replace('\n', "\\n");
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z {level:<5} {} {target}: {message}\n",
+    let time = format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
         now.year(),
         u8::from(now.month()),
         now.day(),
@@ -136,8 +154,9 @@ fn format_line(level: Level, target: &str, message: &str) -> String {
         now.minute(),
         now.second(),
         now.millisecond(),
-        env!("CARGO_PKG_VERSION"),
-    )
+    );
+    let message = redact(message).replace('\n', "\\n");
+    LogLine { time, body: format!("{level:<5} {} {target}: {message}", env!("CARGO_PKG_VERSION")) }
 }
 
 /// Web addresses with their scheme, optional sign-in and host, and whatever path or query follows.
@@ -166,7 +185,7 @@ pub fn redact(message: &str) -> Cow<'_, str> {
 }
 
 enum Message {
-    Line(String),
+    Line(LogLine),
     /// Answers once every line before it is written.
     Flush(SyncSender<()>),
 }
@@ -193,7 +212,7 @@ impl LogSink {
     }
 
     /// Queues `line`; drops it when the queue is full, so the caller never waits.
-    fn send(&self, line: String) {
+    fn send(&self, line: LogLine) {
         match self.lines.try_send(Message::Line(line)) {
             Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
         }
@@ -208,14 +227,53 @@ impl LogSink {
     }
 }
 
-fn write_lines(mut file: RotatingFile, received: Receiver<Message>) {
+fn write_lines(file: RotatingFile, received: Receiver<Message>) {
+    let mut writer = CollapsingWriter { file, last: None, repeats: 0 };
     for message in received {
         match message {
-            Message::Line(line) => file.write_line(&line),
+            Message::Line(line) => writer.write(line),
             Message::Flush(done) => {
+                writer.end_run();
                 let _ = done.send(());
             }
         }
+    }
+}
+
+/// Writes lines, a run of identical ones (times aside) as its first line and a count once the run ends, so one
+/// fault repeating thousands of times cannot push everything else out of the files.
+struct CollapsingWriter {
+    file: RotatingFile,
+    last: Option<LogLine>,
+    /// Lines like `last` left out since it was written.
+    repeats: u64,
+}
+
+impl CollapsingWriter {
+    fn write(&mut self, line: LogLine) {
+        if self.last.as_ref().is_some_and(|last| last.body == line.body) {
+            self.repeats += 1;
+            self.last = Some(line);
+            return;
+        }
+        self.end_run();
+        self.emit(&line.text());
+        self.last = Some(line);
+    }
+
+    /// Writes how often the last line repeated, if it did.
+    fn end_run(&mut self) {
+        let Some(last) = self.last.as_ref().filter(|_| self.repeats > 0) else { return };
+        let note = format!("{} {} (repeated {} more times)\n", last.time, last.body, self.repeats);
+        self.repeats = 0;
+        self.emit(&note);
+    }
+
+    fn emit(&mut self, text: &str) {
+        if cfg!(debug_assertions) {
+            eprint!("{text}");
+        }
+        self.file.write_line(text);
     }
 }
 
@@ -288,6 +346,10 @@ fn record_panic(sink: &LogSink, info: &std::panic::PanicHookInfo) {
 mod tests {
     use super::*;
 
+    fn line(time: &str, body: &str) -> LogLine {
+        LogLine { time: time.into(), body: body.into() }
+    }
+
     fn temp_folder(name: &str) -> PathBuf {
         let folder = std::env::temp_dir().join(format!("agenthub-log-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
@@ -326,7 +388,7 @@ mod tests {
         let folder = temp_folder("rotation");
         let sink = LogSink::open(&folder, 100).expect("log file");
         for n in 0..30 {
-            sink.send(format!("line {n:02} with some padding to fill\n"));
+            sink.send(line("T", &format!("line {n:02} with some padding to fill")));
         }
         sink.flush(Duration::from_secs(5));
         let current = std::fs::read_to_string(folder.join(FILE_NAME)).expect("current file");
@@ -337,6 +399,38 @@ mod tests {
         let files = std::fs::read_dir(&folder).expect("folder").count();
         assert_eq!(files, 2);
         std::fs::remove_dir_all(&folder).ok();
+    }
+
+    #[test]
+    fn a_run_of_identical_lines_is_written_once_with_its_count() {
+        let folder = temp_folder("repeats");
+        let sink = LogSink::open(&folder, MAX_FILE_BYTES).expect("log file");
+        sink.send(line("T1", "ERROR 0.1.0 gpui: already borrowed"));
+        for n in 2..=500 {
+            sink.send(line(&format!("T{n}"), "ERROR 0.1.0 gpui: already borrowed"));
+        }
+        sink.send(line("T501", "WARN  0.1.0 agenthub: something else"));
+        sink.send(line("T502", "WARN  0.1.0 agenthub: something else"));
+        sink.flush(Duration::from_secs(5));
+        let written = std::fs::read_to_string(folder.join(FILE_NAME)).expect("log file");
+        assert_eq!(
+            written,
+            "T1 ERROR 0.1.0 gpui: already borrowed\n\
+             T500 ERROR 0.1.0 gpui: already borrowed (repeated 499 more times)\n\
+             T501 WARN  0.1.0 agenthub: something else\n\
+             T502 WARN  0.1.0 agenthub: something else (repeated 1 more times)\n",
+            "a different line and a flush end a run"
+        );
+        std::fs::remove_dir_all(&folder).ok();
+    }
+
+    #[test]
+    fn gpuis_start_up_font_warnings_stay_out() {
+        let probe = "failed to load font Font { family: \"gpui-kit-font-that-is-not-installed\" }: no font found";
+        assert!(is_font_noise(Level::Warn, "gpui::text_system", probe));
+        assert!(is_font_noise(Level::Warn, "gpui_platform_apple::text_system", "skipping duplicate font \"System Font\""));
+        assert!(!is_font_noise(Level::Error, "gpui::text_system", probe), "errors stay");
+        assert!(!is_font_noise(Level::Warn, "gpui::window", "the font atlas is full"), "other gpui warnings stay");
     }
 
     #[test]
