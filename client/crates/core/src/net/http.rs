@@ -219,7 +219,7 @@ impl Http {
     pub(crate) fn url(&self, path: &str) -> Result<Url> {
         self.server
             .join(path)
-            .map_err(|e| Error::Protocol(format!("bad address {path:?}: {e}")))
+            .map_err(|e| Error::Protocol(format!("bad address {:?}: {e}", without_query(path))))
     }
 
     fn is_same_origin(&self, url: &Url) -> bool {
@@ -293,7 +293,11 @@ impl Http {
                 }));
                 return Err(Error::NeedsAccessLogin(target));
             }
-            return Err(Error::Protocol(format!("unexpected redirect to {target}")));
+            return Err(Error::Protocol(format!(
+                "unexpected redirect to {}{}",
+                target.origin().ascii_serialization(),
+                target.path()
+            )));
         }
         if self.is_same_origin(response.url()) {
             let cookies = response
@@ -337,12 +341,16 @@ impl Http {
             // Reading changes nothing, so a lost answer is asked for once more at once, on a new connection (the
             // pooled one may have died while the computer slept or the phone changed networks).
             Err(e) if method == Method::GET && e.is_no_answer() => {
-                log::info!("{path}: {e}; asking again on a new connection");
+                log::info!(
+                    "{}: {e}; asking again on a new connection",
+                    without_query(path)
+                );
                 self.json_on(&self.fresh, method, &url, body).await?
             }
             answer => answer?,
         };
-        serde_json::from_slice(&bytes).map_err(|e| Error::Protocol(format!("{path}: {e}")))
+        serde_json::from_slice(&bytes)
+            .map_err(|e| Error::Protocol(format!("{}: {}", without_query(path), Error::from(e))))
     }
 
     async fn json_on(
@@ -372,23 +380,48 @@ impl Http {
     }
 }
 
-/// The `error` of a JSON answer, or its text.
+/// The `error` of a JSON answer, or the status ("502 Bad Gateway").
 async fn error_message(response: reqwest::Response) -> String {
     let status = response.status();
-    let text = response.text().await.unwrap_or_default();
-    let from_json = serde_json::from_str::<serde_json::Value>(&text)
-        .ok()
-        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string));
-    match from_json {
-        Some(message) => message,
-        None if text.trim().is_empty() => status.to_string(),
-        None => text.chars().take(300).collect(),
-    }
+    let body = response.bytes().await.unwrap_or_default();
+    server_message(&body).unwrap_or_else(|| status.to_string())
+}
+
+/// The message AgentHub wrote into an error answer (`{"error": …}`). Any other body (a proxy's page, an echo of
+/// the request) is never quoted: it may hold what must not be shown or logged.
+pub(crate) fn server_message(body: &[u8]) -> Option<String> {
+    let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    let message = value.get("error")?.as_str()?;
+    Some(message.chars().take(MAX_MESSAGE_CHARS).collect())
+}
+
+const MAX_MESSAGE_CHARS: usize = 300;
+
+/// A path without its query, which can carry what the person typed (a search).
+fn without_query(path: &str) -> &str {
+    path.split_once('?').map_or(path, |(path, _)| path)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::stays_with;
+    use super::{server_message, stays_with, without_query};
+    use crate::error::Error;
+
+    #[test]
+    fn error_texts_never_quote_a_body_or_a_query() {
+        let wrong: serde_json::Error =
+            serde_json::from_str::<u32>(r#""my secret answer""#).unwrap_err();
+        let text = Error::from(wrong).to_string();
+        assert!(!text.contains("secret"), "{text}");
+        assert!(text.contains("line 1"), "{text}");
+        assert_eq!(
+            server_message(br#"{"error":"Project not found"}"#).as_deref(),
+            Some("Project not found")
+        );
+        assert_eq!(server_message(b"<html>my secret answer</html>"), None);
+        assert_eq!(server_message(br#"{"echo":"my secret answer"}"#), None);
+        assert_eq!(without_query("/api/search?q=my+secret"), "/api/search");
+    }
 
     #[test]
     fn redirects_stay_with_the_server() {

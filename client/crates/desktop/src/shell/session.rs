@@ -1,7 +1,7 @@
 //! Who is signed in, to which server, and the core [`Client`] that belongs to it. [`Session`] is a gpui global;
 //! observe it to hear about sign-in, sign-out and the server ending the login.
 
-use agenthub_core::{Capability, Client, ClientConfig, DeviceInfo, Event, Platform, PushRegistration, api::{Meta, User}};
+use agenthub_core::{Capability, Client, ClientConfig, ConnectionState, DeviceInfo, Event, Platform, PushRegistration, api::{Meta, User}};
 use gpui::{App, AsyncApp, Global, Task};
 use url::Url;
 
@@ -45,6 +45,8 @@ pub struct Session {
     unread: u32,
     /// While signed in, Cloudflare's browser check stops the connection; `true`: although the app key was sent.
     cloudflare_challenge: Option<bool>,
+    /// The live connection as the client last reported it.
+    connection: Option<ConnectionState>,
 }
 
 impl Global for Session {}
@@ -56,6 +58,7 @@ impl Session {
             client_id: ClientId(0),
             unread: 0,
             cloudflare_challenge: None,
+            connection: None,
         });
     }
 
@@ -95,6 +98,17 @@ impl Session {
     /// Whether Cloudflare's browser check stops the signed-in connection: `Some(true)` although the app key was sent.
     pub fn cloudflare_challenge(cx: &App) -> Option<bool> {
         cx.try_global::<Session>()?.cloudflare_challenge
+    }
+
+    /// The live connection (device link) as the client last reported it; `None` before the first report.
+    pub fn connection(cx: &App) -> Option<ConnectionState> {
+        cx.try_global::<Session>()?.connection.clone()
+    }
+
+    pub(super) fn set_connection(state: Option<ConnectionState>, cx: &mut App) {
+        if Session::connection(cx) != state {
+            cx.global_mut::<Session>().connection = state;
+        }
     }
 
     pub(super) fn set_cloudflare_challenge(challenge: Option<bool>, cx: &mut App) {
@@ -408,5 +422,6 @@ fn leave(reason: SignedOutReason, cx: &mut App) {
     Session::next_client_id(cx);
     Session::set_unread(0, cx);
     Session::set_cloudflare_challenge(None, cx);
+    Session::set_connection(None, cx);
     Session::set_phase(Phase::SignedOut(reason), cx);
 }

@@ -22,7 +22,9 @@ final class Hub {
     private(set) var deviceControlAllowed = false
     private(set) var meta: HubMeta?
     /// Set when Cloudflare Access wants a login before the server can be reached.
-    var accessLogin: URL?
+    var accessLogin: AccessLogin?
+    /// Counts the Access logins that gave the core a cookie; the sign-in form then signs in again by itself.
+    private(set) var accessLoginsFinished = 0
     /// Set when Cloudflare's browser check stopped the app; the sign-in screen and Settings then ask for the app key.
     private(set) var appKeyProblem: AppKeyProblem?
     /// Where a tapped notification leads; the root view consumes it.
@@ -32,6 +34,8 @@ final class Hub {
     let notifications = NotificationsModel()
     let devices: DevicesModel
     private(set) var client: HubClient?
+    /// The server `client` talks to. `settings.server` names it only after the first successful sign-in.
+    private var clientServer: URL?
     private var openConversations: [String: WeakConversation] = [:]
     private var eventTask: Task<Void, Never>?
     @ObservationIgnored private var powerObserver: NSObjectProtocol?
@@ -49,17 +53,14 @@ final class Hub {
 
     /// Restores the saved login, if any. Called once at launch.
     func start() async {
+        // Leaves the "not reachable" screen at once, so its Try again button cannot start a second client.
+        phase = .starting
         #if DEBUG
-        // UI tests start from the sign-in screen with nothing kept from an earlier test, such as a saved app key
-        // (UITests/ScreenshotTests.swift).
-        if UserDefaults.standard.bool(forKey: "AgentHubResetLogin") {
-            settings.server = nil
-            try? Keychain(accessGroup: settings.keychainGroup).removeAll()
-        }
+        if await followUITestLaunchOptions() { return }
         #endif
         guard let server = settings.server else { phase = .signedOut; return }
         do {
-            let client = try makeClient(server: server)
+            let client = try await makeClient(server: server)
             meta = try await client.meta()
             if let user = meta?.user { signedIn(user, with: client) } else { phase = .signedOut }
         } catch CoreError.SignedOut {
@@ -72,9 +73,32 @@ final class Hub {
         }
     }
 
+    #if DEBUG
+    /// UI tests (UITests/ScreenshotTests.swift) start with nothing kept from an earlier test, such as a saved app key,
+    /// and may pass a login to use without the sign-in form. After a sign-in through the form iOS offers to save the
+    /// password, and its sheet arrives at an unforeseeable moment over the app and takes the next tap.
+    /// Returns true when the launch options signed in (or failed to), so `start` has nothing left to do.
+    private func followUITestLaunchOptions() async -> Bool {
+        let options = UserDefaults.standard
+        if options.bool(forKey: "AgentHubResetLogin") {
+            settings.server = nil
+            try? Keychain(accessGroup: settings.keychainGroup).removeAll()
+        }
+        guard let server = options.string(forKey: "AgentHubTestServer").flatMap(URL.init(string:)),
+              let username = options.string(forKey: "AgentHubTestUsername"),
+              let password = options.string(forKey: "AgentHubTestPassword") else { return false }
+        do {
+            try await signIn(server: server, username: username, password: password, appKey: nil)
+        } catch {
+            phase = .unreachable(message: error.userMessage)
+        }
+        return true
+    }
+    #endif
+
     /// `appKey`: for Cloudflare's browser check; nil keeps the one the core holds.
     func signIn(server: URL, username: String, password: String, appKey: String?) async throws {
-        let client = try makeClient(server: server)
+        let client = try await makeClient(server: server)
         if let appKey { try await client.setAppKey(key: appKey) }
         let user: HubUser
         do {
@@ -102,10 +126,18 @@ final class Hub {
         guard let client else { return }
         do {
             try await client.setAccessCookie(value: cookie)
-            await refreshMeta()
+            accessLoginsFinished += 1
+            if isSignedIn { await refreshMeta() }
         } catch {
             phase = .unreachable(message: error.userMessage)
         }
+    }
+
+    /// Each refused request names a new login address. An open login stays as it is: loading the new address would
+    /// drop the emailed code's form while the person is fetching the code from their mail app.
+    private func showAccessLogin(_ address: String) {
+        guard accessLogin == nil, let server = clientServer, let loginURL = URL(string: address) else { return }
+        accessLogin = AccessLogin(loginURL: loginURL, server: server)
     }
 
     /// Keeps (or with nil forgets) the app key; live answers and the device link try again with it.
@@ -129,7 +161,7 @@ final class Hub {
 
     // MARK: Setup
 
-    private func makeClient(server: URL) throws -> HubClient {
+    private func makeClient(server: URL) async throws -> HubClient {
         tearDown()
         let (stream, continuation) = AsyncStream.makeStream(of: HubEvent.self)
         let config = HubConfig(
@@ -137,10 +169,15 @@ final class Hub {
             dataDir: settings.dataDirectory.path(percentEncoded: false),
             device: devices.thisDevice(push: .keep)
         )
-        let client = try HubClient(
-            config: config, listener: EventRelay(continuation: continuation),
-            secrets: CoreSecrets(keychain: Keychain(accessGroup: settings.keychainGroup)))
+        let listener = EventRelay(continuation: continuation)
+        let secrets = CoreSecrets(keychain: Keychain(accessGroup: settings.keychainGroup))
+        // The core opens its store and reads the login from the keychain here, which takes long on a cold device;
+        // the main thread keeps taking touches meanwhile.
+        let client = try await Task.detached {
+            try HubClient(config: config, listener: listener, secrets: secrets)
+        }.value
         self.client = client
+        clientServer = server
         eventTask = Task { [weak self] in
             for await event in stream { self?.handle(event) }
         }
@@ -184,7 +221,7 @@ final class Hub {
         case .connection(let state):
             connection = state
             deviceControlAllowed = client?.serverAllowsDeviceControl() ?? false
-            if case .needsAccessLogin(let url) = state { accessLogin = URL(string: url) }
+            if case .needsAccessLogin(let url) = state { showAccessLogin(url) }
             if case .cloudflareChallenge(let appKeySent) = state { appKeyProblem = AppKeyProblem(appKeySent: appKeySent) }
             if case .online = state { appKeyProblem = nil }
         case .conversation(let id, let page):

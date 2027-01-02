@@ -22,6 +22,14 @@ class ServerAddressTest {
     }
 
     @Test
+    fun `only Cloudflare's own https host counts as its browser check`() {
+        assertTrue(AccessLogin.isCloudflareCheck("https://challenges.cloudflare.com/cdn-cgi/challenge-platform/turnstile"))
+        assertFalse(AccessLogin.isCloudflareCheck("http://challenges.cloudflare.com/"))
+        assertFalse(AccessLogin.isCloudflareCheck("https://challenges.cloudflare.com.example.invalid/"))
+        assertFalse(AccessLogin.isCloudflareCheck("about:blank"))
+    }
+
+    @Test
     fun `the Access login names the site shown and loads plain http only in the own network`() {
         assertEquals("Sign in · team.cloudflareaccess.com", AccessLogin.title("https://team.cloudflareaccess.com/cdn-cgi/access/login"))
         assertTrue(AccessLogin.mayOpen("https://team.cloudflareaccess.com/login"))

@@ -90,7 +90,13 @@ struct ComposerView: View {
                         .accessibilityIdentifier("send")
                 }
             }
-            if !accounts.isEmpty { agentMenu }
+            if focused || !accounts.isEmpty {
+                HStack {
+                    if !accounts.isEmpty { agentMenu }
+                    Spacer()
+                    if focused { hideKeyboardButton }
+                }
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -103,6 +109,14 @@ struct ComposerView: View {
             photos = []
             for item in items { attachPhoto(item) }
         }
+    }
+
+    private var hideKeyboardButton: some View {
+        Button("Hide keyboard", systemImage: "keyboard.chevron.compact.down") { focused = false }
+            .labelStyle(.iconOnly).font(.title3)
+            .frame(minWidth: 44, minHeight: 32)
+            .contentShape(.rect)
+            .accessibilityIdentifier("hide-keyboard")
     }
 
     private var attachMenu: some View {
@@ -156,7 +170,9 @@ struct ComposerView: View {
         return [account.label, modelName, choice.effort].compactMap { $0 }.joined(separator: " · ")
     }
 
+    /// The keyboard makes room for the answer.
     private func send() {
+        focused = false
         Task { await model.send() }
     }
 

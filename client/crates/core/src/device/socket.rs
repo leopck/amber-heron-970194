@@ -2,7 +2,7 @@
 //! reconnects with backoff except after the close codes that need a change first.
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -72,6 +72,11 @@ pub(crate) struct DeviceSocket {
     shared: Arc<Shared>,
 }
 
+pub(crate) type NotificationsChanged = Arc<dyn Fn() + Send + Sync>;
+/// Asks the server something over plain HTTP; true when the server itself answers.
+pub(crate) type ServerAnswers =
+    Arc<dyn Fn() -> futures_util::future::BoxFuture<'static, bool> + Send + Sync>;
+
 struct Shared {
     server: Url,
     credentials: Arc<Credentials>,
@@ -88,6 +93,10 @@ struct Shared {
     devices: Mutex<Vec<Device>>,
     /// The server's master switch, from the last `welcome`.
     device_control: std::sync::atomic::AtomicBool,
+    /// Told when notifications changed status elsewhere (`notification.status`).
+    notifications_changed: OnceLock<NotificationsChanged>,
+    /// Tells a server without the device link from one that is down, when a proxy in between answers for both.
+    server_answers: OnceLock<ServerAnswers>,
     next_req: AtomicU32,
 }
 
@@ -123,10 +132,22 @@ impl DeviceSocket {
             assists: Mutex::default(),
             devices: Mutex::default(),
             device_control: std::sync::atomic::AtomicBool::new(false),
+            notifications_changed: OnceLock::new(),
+            server_answers: OnceLock::new(),
             next_req: AtomicU32::new(1),
         });
         runtime.spawn(run(shared.clone()));
         Self { shared }
+    }
+
+    /// Set once: what reads the notifications again when their status changed on another device.
+    pub(crate) fn on_notifications_changed(&self, changed: NotificationsChanged) {
+        let _ = self.shared.notifications_changed.set(changed);
+    }
+
+    /// Set once. Without it a proxy's "bad gateway" always counts as a server that is down.
+    pub(crate) fn on_bad_gateway_ask(&self, server_answers: ServerAnswers) {
+        let _ = self.shared.server_answers.set(server_answers);
     }
 
     pub(crate) fn set_host(&self, host: Option<Arc<dyn DeviceHost>>) {
@@ -613,11 +634,23 @@ fn is_temporary(status: u16) -> bool {
     (500..600).contains(&status)
 }
 
+/// What a proxy such as Cloudflare answers when the server behind it closed the connection without a word.
+fn is_bad_gateway(status: u16) -> bool {
+    matches!(status, 502 | 520)
+}
+
+async fn server_answers(shared: &Shared) -> bool {
+    match shared.server_answers.get() {
+        Some(ask) => ask().await,
+        None => false,
+    }
+}
+
 fn unavailable_reason(status: u16, message: &str) -> String {
     let message = message.trim();
     match status {
         404 | 200 => format!("This server has no device link (it answered {status})"),
-        _ if message.is_empty() || message.starts_with('<') => {
+        _ if message.is_empty() => {
             format!("The server refused the device link ({status})")
         }
         _ => format!("The server refused the device link ({status}): {message}"),
@@ -660,14 +693,14 @@ fn refused_upgrade(
         // close code 4401 on an open socket) tells for certain; until then the main connection retries.
         return Error::SignedOut;
     }
-    let body = response
+    let message = response
         .body()
         .as_deref()
-        .map(String::from_utf8_lossy)
+        .and_then(crate::net::http::server_message)
         .unwrap_or_default();
     Error::Server {
         status: status.as_u16(),
-        message: body.chars().take(200).collect(),
+        message,
     }
 }
 
@@ -682,6 +715,11 @@ async fn connect_and_serve(shared: &Arc<Shared>, failures: &mut u32) -> Ended {
         Ok(Err(Error::NeedsAccessLogin(_))) => return Ended::NeedsAccess,
         Ok(Err(Error::CloudflareChallenge { .. })) => return Ended::Challenged,
         Ok(Err(Error::Refused(reason))) => return Ended::HungUp(reason),
+        Ok(Err(Error::Server { status, .. }))
+            if is_bad_gateway(status) && server_answers(shared).await =>
+        {
+            return Ended::HungUp(HUNG_UP.into());
+        }
         Ok(Err(Error::Server { status, message })) if !is_temporary(status) => {
             return Ended::Unavailable(unavailable_reason(status, &message));
         }
@@ -767,6 +805,11 @@ fn on_text(shared: &Shared, text: &str) -> bool {
         }
         Incoming::Devices(devices) => set_devices(shared, devices),
         Incoming::Notification(notification) => events.as_ref()(Event::Notification(notification)),
+        Incoming::NotificationsChanged => {
+            if let Some(changed) = shared.notifications_changed.get() {
+                changed();
+            }
+        }
         Incoming::SessionRequest {
             session,
             from,

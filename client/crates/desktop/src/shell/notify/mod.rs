@@ -63,9 +63,33 @@ pub fn install(on_click: fn(Target, &mut App), cx: &mut App) -> Result<(), Notif
 }
 
 pub fn show(alert: &Alert) {
+    #[cfg(debug_assertions)]
+    SHOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(alert.id.clone());
     if let Err(e) = platform::show(alert) {
         log::error!("{e}");
     }
+}
+
+/// The ids of every alert handed to the system in this run, in order (for the live test).
+#[cfg(debug_assertions)]
+static SHOWN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The alerts the system holds now (Notification Center, the Action Center), by id with what a click opens, waiting
+/// up to `wait` for the system's answer (for the live test).
+#[cfg(debug_assertions)]
+pub fn delivered(wait: std::time::Duration) -> Result<Vec<(String, Option<Target>)>, NotifyError> {
+    platform::delivered(wait)
+}
+
+/// Gets provisional permission to show alerts (no question asked) and waits up to `wait` for it (live test).
+#[cfg(all(debug_assertions, target_os = "macos"))]
+pub fn ask_permission(wait: std::time::Duration) -> Result<bool, NotifyError> {
+    platform::ask_permission(wait)
+}
+
+#[cfg(debug_assertions)]
+pub fn shown_ids() -> Vec<String> {
+    SHOWN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 }
 
 /// Removes the alert with this id from Notification Center or the Action Center, if it is still there.

@@ -44,6 +44,8 @@ pub(crate) enum Incoming {
     },
     Devices(Vec<Device>),
     Notification(Notification),
+    /// Some of the person's notifications changed status elsewhere (read, dismissed, answered).
+    NotificationsChanged,
     SessionRequest {
         session: u32,
         from: String,
@@ -131,6 +133,7 @@ fn parse_frame(kind: &str, frame: &Value) -> Option<Incoming> {
         },
         "devices" => Incoming::Devices(devices(frame.get("devices")?)),
         "notification" => Incoming::Notification(notification(frame.get("notification")?)),
+        "notification.status" => Incoming::NotificationsChanged,
         "session.request" => Incoming::SessionRequest {
             session: session()?,
             from: str_field(frame, "from").unwrap_or_default(),

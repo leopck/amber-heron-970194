@@ -127,6 +127,19 @@ struct ServerAddressTests {
         #expect(!ServerAddress.mayLoad(try #require(URL(string: "javascript:alert(1)"))))
     }
 
+    @Test func onlyFramesAPageWritesItselfCountAsInline() throws {
+        #expect(ServerAddress.isInlineFrame(try #require(URL(string: "about:blank"))))
+        #expect(ServerAddress.isInlineFrame(try #require(URL(string: "about:srcdoc"))))
+        #expect(!ServerAddress.isInlineFrame(try #require(URL(string: "https://team.cloudflareaccess.com/login"))))
+        #expect(!ServerAddress.isInlineFrame(try #require(URL(string: "javascript:alert(1)"))))
+    }
+
+    @Test func onlyCloudflaresOwnHostCountsAsItsCheck() throws {
+        #expect(ServerAddress.isCloudflareCheck(try #require(URL(string: "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/turnstile"))))
+        #expect(!ServerAddress.isCloudflareCheck(try #require(URL(string: "http://challenges.cloudflare.com/"))))
+        #expect(!ServerAddress.isCloudflareCheck(try #require(URL(string: "https://challenges.cloudflare.com.example.invalid/"))))
+    }
+
     @Test func plainHTTPIsMarkedUnencrypted() throws {
         #expect(ServerAddress.isUnencrypted(try ServerAddress.parse("http://192.168.1.20:3000")))
         #expect(!ServerAddress.isUnencrypted(try ServerAddress.parse("hub.example.invalid")))

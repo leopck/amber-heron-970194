@@ -88,6 +88,17 @@ public enum ServerAddress {
         }
     }
 
+    /// Frames a page writes itself: about:blank and about:srcdoc load nothing from the network. Sign-in pages and
+    /// Cloudflare's browser check are built from them.
+    public static func isInlineFrame(_ url: URL) -> Bool {
+        ["about:blank", "about:srcdoc"].contains(url.absoluteString.lowercased())
+    }
+
+    /// The frame of Cloudflare's browser check, which may stand in front of the server's pages.
+    public static func isCloudflareCheck(_ url: URL) -> Bool {
+        url.scheme?.lowercased() == "https" && url.host()?.lowercased() == "challenges.cloudflare.com"
+    }
+
     /// The password and login travel unencrypted to this address.
     public static func isUnencrypted(_ url: URL) -> Bool {
         url.scheme?.lowercased() == "http"

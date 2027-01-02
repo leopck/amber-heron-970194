@@ -91,8 +91,15 @@ impl Error {
     }
 }
 
+/// Only the kind and place: serde's own text can quote a value from the body (a message, an answer), which must
+/// not reach an error shown or logged.
 impl From<serde_json::Error> for Error {
     fn from(e: serde_json::Error) -> Self {
-        Error::Protocol(e.to_string())
+        Error::Protocol(format!(
+            "the answer is not the expected JSON ({:?} error at line {}, column {})",
+            e.classify(),
+            e.line(),
+            e.column()
+        ))
     }
 }

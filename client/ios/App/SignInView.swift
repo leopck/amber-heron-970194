@@ -70,10 +70,13 @@ struct SignInView: View {
             .hubPageBackground()
             .navigationTitle("AgentHub")
             .onAppear { server = hub.server?.absoluteString ?? server }
+            .onChange(of: hub.accessLoginsFinished) { signIn() }
         }
     }
 
     private func signIn() {
+        // Return in the password field still submits while the button is disabled.
+        guard !busy else { return }
         let url: URL
         do { url = try ServerAddress.parse(server) } catch {
             problem = error.localizedDescription

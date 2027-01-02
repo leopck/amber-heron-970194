@@ -78,6 +78,12 @@ pub fn open(cx: &mut App) {
     .detach();
 }
 
+/// Whether the House window is open (or opening), for the live test.
+#[cfg(debug_assertions)]
+pub fn is_open(cx: &App) -> bool {
+    cx.has_global::<HouseWindow>()
+}
+
 /// Closes the House window, e.g. on sign-out.
 pub fn close(cx: &mut App) {
     let Some(window) = cx.try_global::<HouseWindow>().and_then(|h| h.window) else { return };

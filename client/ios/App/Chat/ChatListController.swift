@@ -36,7 +36,12 @@ final class ChatListController: UIViewController, UICollectionViewDelegate, UITe
         collectionView = UICollectionView(frame: view.bounds, collectionViewLayout: Self.layout())
         collectionView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         collectionView.backgroundColor = Palette.background
-        collectionView.keyboardDismissMode = .interactive
+        // Scrolling or tapping the chat puts the keyboard away, also in a chat too short to scroll.
+        collectionView.keyboardDismissMode = .onDrag
+        collectionView.alwaysBounceVertical = true
+        let tap = UITapGestureRecognizer(target: self, action: #selector(hideComposerKeyboard))
+        tap.cancelsTouchesInView = false
+        collectionView.addGestureRecognizer(tap)
         collectionView.delegate = self
         collectionView.selfSizingInvalidation = .enabledIncludingConstraints
         collectionView.accessibilityIdentifier = "chat"
@@ -46,6 +51,12 @@ final class ChatListController: UIViewController, UICollectionViewDelegate, UITe
         #if DEBUG
         if UserDefaults.standard.bool(forKey: "AgentHubFrameLog") { frameRecorder = FrameRecorder(reportingIn: view) }
         #endif
+    }
+
+    /// A tap on a question's own answer field gives that field the keyboard, which must then stay.
+    @objc private func hideComposerKeyboard() {
+        guard !collectionView.holdsFirstResponder else { return }
+        view.window?.endEditing(true)
     }
 
     /// Lines stay readable on an iPad or a wide window: the chat column is at most this wide, centred.
@@ -289,4 +300,8 @@ struct ChatList: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ controller: ChatListController, context: Context) {}
+}
+
+private extension UIView {
+    var holdsFirstResponder: Bool { isFirstResponder || subviews.contains(where: \.holdsFirstResponder) }
 }

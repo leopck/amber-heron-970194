@@ -1061,6 +1061,87 @@ async fn a_server_that_hangs_up_on_the_device_link_is_unavailable_after_two_trie
     let _ = std::fs::remove_dir_all(data_dir);
 }
 
+/// Connection states of a client whose server sits behind a proxy: the proxy answers every WebSocket upgrade with 502
+/// (the server behind it hangs up), and `/api/meta` with `meta_status`. Ends after `wanted` or `patience`.
+async fn states_behind_a_proxy(
+    meta_status: &'static str,
+    patience: Duration,
+    wanted: impl Fn(&ConnectionState) -> bool,
+) -> Vec<ConnectionState> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 4096];
+                let n = stream.read(&mut buffer).await.unwrap_or(0);
+                let status = if is_upgrade(&buffer[..n]) {
+                    "502 Bad Gateway"
+                } else {
+                    meta_status
+                };
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+            });
+        }
+    });
+    let data_dir =
+        std::env::temp_dir().join(format!("agenthub-proxy-{}-{port}", std::process::id()));
+    agenthub_core::SecretStore::set(
+        &agenthub_core::FileSecretStore::new(data_dir.join("secrets")),
+        "session",
+        "saved.login",
+    )
+    .unwrap();
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let config = agenthub_core::ClientConfig::new(
+        format!("http://127.0.0.1:{port}/").parse().unwrap(),
+        data_dir.clone(),
+        device("core-test-proxy", "Proxy"),
+    );
+    let client = agenthub_core::Client::new(config, move |event| {
+        if let Event::Connection(state) = event {
+            let _ = sender.send(state);
+        }
+    })
+    .unwrap();
+    let mut seen = Vec::new();
+    let _ = tokio::time::timeout(patience, async {
+        while let Some(state) = receiver.recv().await {
+            let done = wanted(&state);
+            seen.push(state);
+            if done {
+                break;
+            }
+        }
+    })
+    .await;
+    drop(client);
+    let _ = std::fs::remove_dir_all(data_dir);
+    seen
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proxys_502_for_the_device_link_alone_means_chat_only() {
+    let unavailable = |s: &ConnectionState| matches!(s, ConnectionState::Unavailable { .. });
+    let seen = states_behind_a_proxy("200 OK", WAIT, unavailable).await;
+    assert!(seen.last().is_some_and(unavailable), "{seen:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proxys_502_for_everything_means_offline() {
+    let unavailable = |s: &ConnectionState| matches!(s, ConnectionState::Unavailable { .. });
+    let seen = states_behind_a_proxy("502 Bad Gateway", Duration::from_secs(4), unavailable).await;
+    let offline = seen
+        .iter()
+        .filter(|s| matches!(s, ConnectionState::Offline { .. }));
+    assert!(offline.count() >= 2, "it keeps trying: {seen:?}");
+    assert!(!seen.iter().any(unavailable), "{seen:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_login_redirected_to_another_address_is_not_followed() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
