@@ -38,12 +38,20 @@ final class OriginGuard: NSObject, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
         guard let target = action.request.url else { return .cancel }
-        if ServerAddress.isSameOrigin(target, as: server) { return .allow }
+        if ServerAddress.isSameOrigin(target, as: server) || ServerAddress.isInlineFrame(target)
+            || ServerAddress.isCloudflareCheck(target) { return .allow }
         if action.targetFrame?.isMainFrame != false, let external = ServerAddress.linkTarget(target, server: server) {
             await UIApplication.shared.open(external)
         }
         return .cancel
     }
+}
+
+/// A Cloudflare Access login to show: the page Access named, and the server it protects.
+struct AccessLogin: Identifiable {
+    let loginURL: URL
+    let server: URL
+    var id: URL { loginURL }
 }
 
 /// Cloudflare Access in front of the server wants a login in a browser. Any site may be visited on the way (Access
@@ -111,8 +119,7 @@ private struct AccessLoginView: UIViewRepresentable {
         /// errors are not handled here, so WebKit refuses such pages and offers no way past them.
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
             guard let url = action.request.url else { return .cancel }
-            // Sign-in pages build frames from about:blank; it loads nothing from the network.
-            return ServerAddress.mayLoad(url) || url.absoluteString == "about:blank" ? .allow : .cancel
+            return ServerAddress.mayLoad(url) || ServerAddress.isInlineFrame(url) ? .allow : .cancel
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

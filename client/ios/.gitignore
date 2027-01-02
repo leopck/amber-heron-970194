@@ -3,3 +3,4 @@ Core/AgentHubCore.xcframework/
 build/
 xcuserdata/
 *.xcresult
+AgentHubKit/.build/

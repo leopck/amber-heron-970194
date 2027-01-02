@@ -142,6 +142,7 @@ private fun ServerWebView(
                         if (scheme != "https" && scheme != "http") return true
                         if (onPageCookies != null) return !AccessLogin.mayOpen(target)
                         if (server?.isSameOrigin(target) == true) return false
+                        if (!request.isForMainFrame) return !AccessLogin.isCloudflareCheck(target)
                         context.startActivity(Intent(Intent.ACTION_VIEW, request.url))
                         return true
                     }

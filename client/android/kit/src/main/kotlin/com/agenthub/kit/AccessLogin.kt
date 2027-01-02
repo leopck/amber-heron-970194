@@ -23,6 +23,10 @@ object AccessLogin {
         }
     }
 
+    /** The frame of Cloudflare's browser check, which may stand in front of the server's pages. */
+    fun isCloudflareCheck(url: String): Boolean =
+        parse(url)?.let { it.scheme.equals("https", ignoreCase = true) && it.host.equals("challenges.cloudflare.com", ignoreCase = true) } ?: false
+
     private fun hostOf(url: String): String? = parse(url)?.host?.removeSurrounding("[", "]")
 
     private fun parse(url: String): URI? = try {

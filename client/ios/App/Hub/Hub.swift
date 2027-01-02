@@ -22,7 +22,9 @@ final class Hub {
     private(set) var deviceControlAllowed = false
     private(set) var meta: HubMeta?
     /// Set when Cloudflare Access wants a login before the server can be reached.
-    var accessLogin: URL?
+    var accessLogin: AccessLogin?
+    /// Counts the Access logins that gave the core a cookie; the sign-in form then signs in again by itself.
+    private(set) var accessLoginsFinished = 0
     /// Set when Cloudflare's browser check stopped the app; the sign-in screen and Settings then ask for the app key.
     private(set) var appKeyProblem: AppKeyProblem?
     /// Where a tapped notification leads; the root view consumes it.
@@ -32,6 +34,8 @@ final class Hub {
     let notifications = NotificationsModel()
     let devices: DevicesModel
     private(set) var client: HubClient?
+    /// The server `client` talks to. `settings.server` names it only after the first successful sign-in.
+    private var clientServer: URL?
     private var openConversations: [String: WeakConversation] = [:]
     private var eventTask: Task<Void, Never>?
     @ObservationIgnored private var powerObserver: NSObjectProtocol?
@@ -122,10 +126,18 @@ final class Hub {
         guard let client else { return }
         do {
             try await client.setAccessCookie(value: cookie)
-            await refreshMeta()
+            accessLoginsFinished += 1
+            if isSignedIn { await refreshMeta() }
         } catch {
             phase = .unreachable(message: error.userMessage)
         }
+    }
+
+    /// Each refused request names a new login address. An open login stays as it is: loading the new address would
+    /// drop the emailed code's form while the person is fetching the code from their mail app.
+    private func showAccessLogin(_ address: String) {
+        guard accessLogin == nil, let server = clientServer, let loginURL = URL(string: address) else { return }
+        accessLogin = AccessLogin(loginURL: loginURL, server: server)
     }
 
     /// Keeps (or with nil forgets) the app key; live answers and the device link try again with it.
@@ -165,6 +177,7 @@ final class Hub {
             try HubClient(config: config, listener: listener, secrets: secrets)
         }.value
         self.client = client
+        clientServer = server
         eventTask = Task { [weak self] in
             for await event in stream { self?.handle(event) }
         }
@@ -208,7 +221,7 @@ final class Hub {
         case .connection(let state):
             connection = state
             deviceControlAllowed = client?.serverAllowsDeviceControl() ?? false
-            if case .needsAccessLogin(let url) = state { accessLogin = URL(string: url) }
+            if case .needsAccessLogin(let url) = state { showAccessLogin(url) }
             if case .cloudflareChallenge(let appKeySent) = state { appKeyProblem = AppKeyProblem(appKeySent: appKeySent) }
             if case .online = state { appKeyProblem = nil }
         case .conversation(let id, let page):

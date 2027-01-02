@@ -70,6 +70,7 @@ struct SignInView: View {
             .hubPageBackground()
             .navigationTitle("AgentHub")
             .onAppear { server = hub.server?.absoluteString ?? server }
+            .onChange(of: hub.accessLoginsFinished) { signIn() }
         }
     }
 

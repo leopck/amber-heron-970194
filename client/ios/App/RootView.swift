@@ -28,12 +28,10 @@ struct RootView: View {
                 }
             }
         }
-        .sheet(item: Binding(get: { hub.accessLogin.map(AccessURL.init) }, set: { hub.accessLogin = $0?.url })) { access in
+        .sheet(item: Binding(get: { hub.accessLogin }, set: { hub.accessLogin = $0 })) { login in
             NavigationStack {
-                if let server = hub.server {
-                    AccessLoginWindow(loginURL: access.url, server: server) { cookie in
-                        Task { await hub.finishAccessLogin(cookie: cookie) }
-                    }
+                AccessLoginWindow(loginURL: login.loginURL, server: login.server) { cookie in
+                    Task { await hub.finishAccessLogin(cookie: cookie) }
                 }
             }
         }
@@ -50,11 +48,6 @@ struct RootView: View {
             }
         }
     }
-}
-
-private struct AccessURL: Identifiable {
-    let url: URL
-    var id: URL { url }
 }
 
 /// Signed in: chats, devices, the House, notifications and settings.

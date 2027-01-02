@@ -235,6 +235,11 @@ impl Client {
         let _ = poller_slot.set(poller.clone());
         let reader = poller.clone();
         socket.on_notifications_changed(Arc::new(move || reader.catch_up_now()));
+        let asked = http.clone();
+        socket.on_bad_gateway_ask(Arc::new(move || {
+            let http = asked.clone();
+            Box::pin(async move { http.get::<Value>("/api/meta").await.is_ok() })
+        }));
         runtime.spawn(poller.clone().run());
         let live = Arc::new(LiveContext {
             http,

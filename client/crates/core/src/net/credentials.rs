@@ -10,6 +10,9 @@ use crate::secret::SecretStore;
 
 pub(crate) const SESSION_COOKIE: &str = "ah_session";
 pub(crate) const ACCESS_COOKIE: &str = "CF_Authorization";
+/// Carries the app key for the server's pages in a web view, whose requests cannot carry the app key's header. The
+/// Cloudflare rule of the server's owner accepts either.
+const APP_KEY_COOKIE: &str = "ah_app_key";
 const SESSION_KEY: &str = "session";
 const ACCESS_KEY: &str = "cf-access";
 const AGENTS_STOP_KEY: &str = "agents-stop";
@@ -200,6 +203,7 @@ impl Credentials {
         [
             (SESSION_COOKIE, lock(&self.session).clone(), true),
             (ACCESS_COOKIE, lock(&self.access).clone(), false),
+            (APP_KEY_COOKIE, self.app_key_for(server), true),
         ]
         .into_iter()
         .filter_map(|(name, value, http_only)| {
@@ -290,6 +294,17 @@ mod tests {
         ] {
             assert_eq!(key_for(clear), None, "{clear}");
         }
+        let page_cookie = |url: &str| {
+            credentials
+                .web_cookies(&url.parse().unwrap())
+                .into_iter()
+                .find(|c| c.name == APP_KEY_COOKIE)
+        };
+        let cookie = page_cookie("https://hub.example.com/").expect("web views get the key too");
+        assert_eq!(cookie.value, "secret");
+        assert_eq!(cookie.domain, "hub.example.com");
+        assert!(cookie.secure && cookie.http_only);
+        assert_eq!(page_cookie("http://192.168.77.20/"), None);
         let reloaded = Credentials::load(Arc::new(FileSecretStore::new(&dir))).unwrap();
         assert!(reloaded.has_app_key(), "kept with the login");
         reloaded.set_app_key(None).unwrap();
